@@ -9,67 +9,64 @@ The project follows Clean Architecture. The domain layer owns the PDF concepts a
 Dependency direction:
 
 ```text
-Infrastructure -> Interface -> Use Case -> Domain
+Infrastructure -> Use Case -> Domain
 ```
 
-The domain layer must not depend on infrastructure packages.
+The intended rule is that the domain layer does not depend on infrastructure packages. In practice, `internal/domain/renderer` and `internal/domain/content` currently import concrete font, image, and PDF stream/parser packages from `internal/infrastructure` (for example `font/standard`, `font/truetype`, `image`, `pdf/stream`). Treat these as known violations to be inverted behind domain interfaces over time. Nothing in `internal/interface` exists yet; the layer was dropped from this document.
 
 ## Layer Diagram
 
 ```mermaid
 graph TB
     subgraph "Presentation"
-        CMD["cmd/*"]
-        CLI["CLI tools"]
-    end
-
-    subgraph "Interface"
-        Controller["internal/interface/controller"]
-        Presenter["internal/interface/presenter"]
+        CMD["cmd/* (pdfrender, pdftext, pdfinfo, pdfcompare, pdfwasm, ...)"]
+        API["pkg/pdf (public API facade)"]
     end
 
     subgraph "Use Case"
-        ParserUC["internal/usecase/parser"]
-        RendererUC["internal/usecase/renderer"]
-        ExtractorUC["internal/usecase/extractor"]
+        Loader["internal/usecase/pdf (document loader)"]
     end
 
     subgraph "Domain"
         Entity["internal/domain/entity"]
         Repository["internal/domain/repository"]
         Canvas["internal/domain/canvas"]
-        Font["internal/domain/font"]
+        Colorspace["internal/domain/colorspace"]
         Content["internal/domain/content"]
         Annotation["internal/domain/annotation"]
-        Renderer["internal/domain/renderer"]
+        Renderer["internal/domain/renderer (content evaluator)"]
+        Text["internal/domain/text"]
         Cache["internal/domain/cache"]
     end
 
     subgraph "Infrastructure"
-        PDF["internal/infrastructure/pdf"]
-        FontImpl["internal/infrastructure/font"]
-        ImageImpl["internal/infrastructure/image"]
+        PDF["internal/infrastructure/pdf (parser, xref, stream, crypto, pattern)"]
+        FontImpl["internal/infrastructure/font (cff, cid, cmap, truetype, type1, ...)"]
+        ImageImpl["internal/infrastructure/image (jbig2, jpx, decoder)"]
         CanvasImpl["internal/infrastructure/canvas"]
+        Splash["internal/infrastructure/splash (Poppler Splash port)"]
         ContentImpl["internal/infrastructure/content"]
         AnnotationImpl["internal/infrastructure/annotation"]
-        Splash["internal/infrastructure/splash"]
+        TextImpl["internal/infrastructure/text"]
         CacheImpl["internal/infrastructure/cache"]
     end
 
-    CMD --> Controller
-    CLI --> Controller
-    Controller --> ParserUC
-    Controller --> RendererUC
-    Controller --> ExtractorUC
-    ParserUC --> Entity
-    RendererUC --> Renderer
-    ExtractorUC --> Content
+    CMD --> API
+    API --> Loader
+    API --> Renderer
+    Loader --> Entity
+    Loader --> PDF
+    Renderer --> Entity
+    Renderer --> Canvas
+    Renderer --> Colorspace
     Repository --> PDF
-    Font --> FontImpl
+    Renderer --> FontImpl
+    Renderer --> ImageImpl
     Canvas --> CanvasImpl
+    Canvas --> Splash
     Content --> ContentImpl
     Annotation --> AnnotationImpl
-    Renderer --> Splash
+    Text --> TextImpl
     Cache --> CacheImpl
 ```
 
@@ -78,8 +75,7 @@ graph TB
 - `cmd/`: CLI entry points and diagnostic tools.
 - `pkg/pdf`: public API facade for document opening, page access, rendering, text extraction, and annotations.
 - `internal/domain`: core model, contracts, rendering decisions, cache abstractions, and PDF concepts.
-- `internal/usecase`: application workflows that coordinate parsing, rendering, and extraction.
-- `internal/interface`: adapters between CLI/API inputs and use case boundaries.
+- `internal/usecase`: application workflows (currently the document loader in `usecase/pdf`).
 - `internal/infrastructure`: concrete PDF parsing, font, image, canvas, splash, and cache implementations.
 - `test/`: integration and end-to-end tests plus fixture data.
 

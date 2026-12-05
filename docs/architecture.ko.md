@@ -16,66 +16,58 @@
 
 ## 계층 구조
 
-## 계층 구조
-
 ```mermaid
 graph TB
-    subgraph "Presentation Layer"
-        CMD[cmd/]
-        CLI[CLI Tools]
+    subgraph "Presentation"
+        CMD["cmd/* (pdfrender, pdftext, pdfinfo, pdfcompare, pdfwasm, ...)"]
+        API["pkg/pdf (공개 API 파사드)"]
     end
 
-    subgraph "Interface Layer"
-        Presenter[internal/interface/presenter]
-        Controller[internal/interface/controller]
+    subgraph "Use Case"
+        Loader["internal/usecase/pdf (문서 로더)"]
     end
 
-    subgraph "Use Case Layer"
-        Parser[internal/usecase/parser]
-        Renderer[internal/usecase/renderer]
-        Extractor[internal/usecase/extractor]
+    subgraph "Domain"
+        Entity["internal/domain/entity"]
+        Repository["internal/domain/repository"]
+        Canvas["internal/domain/canvas"]
+        Colorspace["internal/domain/colorspace"]
+        Content["internal/domain/content"]
+        Annotation["internal/domain/annotation"]
+        Renderer["internal/domain/renderer (컨텐츠 평가기)"]
+        Text["internal/domain/text"]
+        Cache["internal/domain/cache"]
     end
 
-    subgraph "Domain Layer"
-        Entity[internal/domain/entity]
-        Repository[internal/domain/repository]
-        Canvas[internal/domain/canvas]
-        Font[internal/domain/font]
-        Content[internal/domain/content]
-        Annotation[internal/domain/annotation]
-        Renderer2[internal/domain/renderer]
-        Cache[internal/domain/cache]
+    subgraph "Infrastructure"
+        PDF["internal/infrastructure/pdf (parser, xref, stream, crypto, pattern)"]
+        FontImpl["internal/infrastructure/font (cff, cid, cmap, truetype, type1, ...)"]
+        ImageImpl["internal/infrastructure/image (jbig2, jpx, decoder)"]
+        CanvasImpl["internal/infrastructure/canvas"]
+        Splash["internal/infrastructure/splash (Poppler Splash 포트)"]
+        ContentImpl["internal/infrastructure/content"]
+        AnnotationImpl["internal/infrastructure/annotation"]
+        TextImpl["internal/infrastructure/text"]
+        CacheImpl["internal/infrastructure/cache"]
     end
 
-    subgraph "Infrastructure Layer"
-        PDF[internal/infrastructure/pdf]
-        FontImpl[internal/infrastructure/font]
-        Image[internal/infrastructure/image]
-        CanvasImpl[internal/infrastructure/canvas]
-        ContentImpl[internal/infrastructure/content]
-        AnnotationImpl[internal/infrastructure/annotation]
-        RendererImpl[internal/infrastructure/renderer]
-        CacheImpl[internal/infrastructure/cache]
-    end
-
-    CMD --> Controller
-    Controller --> Presenter
-    Presenter --> Use Case
-    Parser --> Entity
+    CMD --> API
+    API --> Loader
+    API --> Renderer
+    Loader --> Entity
+    Loader --> PDF
+    Renderer --> Entity
     Renderer --> Canvas
-    Extractor --> Content
-
-    Entity --> Repository
+    Renderer --> Colorspace
+    Repository --> PDF
+    Renderer --> FontImpl
+    Renderer --> ImageImpl
     Canvas --> CanvasImpl
-    Font --> FontImpl
+    Canvas --> Splash
     Content --> ContentImpl
     Annotation --> AnnotationImpl
-    Renderer2 --> RendererImpl
+    Text --> TextImpl
     Cache --> CacheImpl
-
-    Repository --> PDF
-    Repository --> FontImpl
-    Repository --> Image
 ```
 
 ## 핵심 컴포넌트

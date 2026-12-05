@@ -46,7 +46,7 @@ Text 명령은 font resource, text matrix, text line matrix, glyph advance, ToUn
 
 ## 이미지 디코딩과 샘플링
 
-이미지 XObject와 inline image는 filter, color space, bits per component, decode array, image mask, soft mask를 해석해 bitmap으로 변환한다. `DCTDecode`는 JPEG decoder 경로를 사용하며, `GO_PDF_ENABLE_DJPEG_GO=1`이면 `github.com/dh-kam/djpeg-go`의 Poppler PDF compatibility decoder를 우선 시도한다.
+이미지 XObject와 inline image는 filter, color space, bits per component, decode array, image mask, soft mask를 해석해 bitmap으로 변환한다. `DCTDecode`는 `github.com/dh-kam/djpeg-go/codec` 단일 인터페이스를 사용하며, 기본은 `djpeg` → `stdlib` 폴백 체인과 `CompatibilityPopplerPDF` 프로파일이다. `GO_PDF_JPEG_BACKENDS`로 백엔드 순서를 바꿀 수 있고, `--pure-go-jpeg` / `GO_PDF_JPEG_BACKENDS=djpeg`이면 순수 Go 백엔드만 사용한다.
 
 마지막 filter가 `DCTDecode`, `JPXDecode`, `JBIG2Decode`인 filter array는 앞단 prefix filter만 먼저 해제하고 encoded image bytes를 이미지 decoder에 넘긴다. 이 방식은 Poppler처럼 JPEG/JPEG2000/JBIG2 자체 decoder가 원본 encoded stream을 처리하도록 하기 위한 동작이다.
 
