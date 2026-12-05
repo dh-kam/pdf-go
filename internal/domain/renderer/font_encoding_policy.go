@@ -2,9 +2,9 @@ package renderer
 
 import (
 	"encoding/binary"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
-	"github.com/dh-kam/pdf-go/internal/infrastructure/font/cff"
 )
 
 func (e *Evaluator) applyFontEncodingFromDict(dict *entity.Dict, font entity.Font) entity.Font {
@@ -176,16 +176,42 @@ func encodingNamesFromFont(font entity.Font) map[byte]string {
 	return nil
 }
 
+var (
+	sharedEmbeddedCFFEncodingCacheMu sync.RWMutex
+	sharedEmbeddedCFFEncodingCache   = make(map[embeddedFontCacheKey]map[byte]string)
+)
+
+func cloneByteStringMap(src map[byte]string) map[byte]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[byte]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 func embeddedCFFEncodingNames(fontData []byte) map[byte]string {
+	key, cacheable := embeddedFontDataCacheKey(fontData)
+	if cacheable {
+		sharedEmbeddedCFFEncodingCacheMu.RLock()
+		cached, ok := sharedEmbeddedCFFEncodingCache[key]
+		sharedEmbeddedCFFEncodingCacheMu.RUnlock()
+		if ok {
+			return cloneByteStringMap(cached)
+		}
+	}
+
 	rawEncoding := parseEmbeddedCFFEncodingNames(fontData)
-	font, err := cff.NewFont(fontData)
+	font, err := embeddedCFFFontFromBytes(fontData)
 	if err != nil {
 		return nil
 	}
 
 	// Poppler uses FoFiType1C's built-in encoding and fills empty slots from
 	// StandardEncoding for simple embedded Type1C fonts.
-	out := simpleASCIIEncodingNames()
+	out := cloneEncodingNames(standardEncodingBaseNames)
 	for code, name := range rawEncoding {
 		out[code] = name
 	}
@@ -205,6 +231,14 @@ func embeddedCFFEncodingNames(fontData []byte) map[byte]string {
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	if cacheable {
+		sharedEmbeddedCFFEncodingCacheMu.Lock()
+		if len(sharedEmbeddedCFFEncodingCache) >= maxSharedEmbeddedFontCacheEntries {
+			clear(sharedEmbeddedCFFEncodingCache)
+		}
+		sharedEmbeddedCFFEncodingCache[key] = cloneByteStringMap(out)
+		sharedEmbeddedCFFEncodingCacheMu.Unlock()
 	}
 	return out
 }
@@ -544,8 +578,14 @@ var (
 
 func simpleEncodingBaseNames(name string) map[byte]string {
 	switch name {
-	case "", "StandardEncoding", "MacRomanEncoding", "WinAnsiEncoding":
-		return simpleASCIIEncodingBaseNames
+	case "WinAnsiEncoding":
+		return winAnsiEncodingBaseNames
+	case "MacRomanEncoding":
+		return macRomanEncodingBaseNames
+	case "MacExpertEncoding":
+		return macExpertEncodingBaseNames
+	case "", "StandardEncoding":
+		return standardEncodingBaseNames
 	default:
 		return emptyEncodingBaseNames
 	}

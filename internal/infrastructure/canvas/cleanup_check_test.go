@@ -32,12 +32,6 @@ var allowedExternalImageCanvasConsumers = []string{
 	"internal/infrastructure/renderer/annotation_rendering.go",
 	"internal/infrastructure/renderer/concurrent_renderer.go",
 	"cmd/pdfrender/main.go",
-
-	// Dev probe tools — slated for retirement alongside Phase 5b/5c.
-	"cmd/match_matrix.go",
-	"cmd/match_matrix2.go",
-	"cmd/formula_compare.go",
-	"cmd/testglyph/main.go",
 }
 
 var imageCanvasCouplingRe = regexp.MustCompile(`\bcanvas\.(NewImageCanvas|ImageCanvas)\b`)

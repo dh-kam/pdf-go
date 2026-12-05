@@ -268,3 +268,34 @@ func TestPipeRunAARGB8BlendsMid(t *testing.T) {
 		t.Fatalf("aa midblend: got %d, expected ~128", got)
 	}
 }
+
+func TestSplashTransferTablesCopyOnWriteIsolation(t *testing.T) {
+	s, err := New(makeBitmapForTest(2, 2, ModeRGB8), false)
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if s.state.transferTables != &identityTransferTables {
+		t.Fatalf("initial state must reference shared identityTransferTables")
+	}
+
+	s.SaveState()
+	red, green, blue, gray := identityTransferTablesForTest()
+	red[42] = 200
+	s.SetTransfer(red, green, blue, gray)
+	if s.state.transferTables == &identityTransferTables {
+		t.Fatalf("SetTransfer must allocate a copy-on-write transferTables instance")
+	}
+	if s.state.rgbTransferR[42] != 200 {
+		t.Fatalf("child state rgbTransferR[42] = %d, want 200", s.state.rgbTransferR[42])
+	}
+	if identityTransferTables.rgbTransferR[42] != 42 {
+		t.Fatalf("shared identityTransferTables was mutated: got %d, want 42", identityTransferTables.rgbTransferR[42])
+	}
+
+	if err := s.RestoreState(); err != nil {
+		t.Fatalf("RestoreState failed: %v", err)
+	}
+	if s.state.transferTables != &identityTransferTables || s.state.rgbTransferR[42] != 42 {
+		t.Fatalf("restored parent state must retain identity transfer tables")
+	}
+}

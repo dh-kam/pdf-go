@@ -1,11 +1,7 @@
 package splash
 
 import (
-	"fmt"
 	"math"
-	"os"
-	"strconv"
-	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
@@ -54,7 +50,6 @@ func (s *Splash) fillWithPattern(p *xpath.Path, eo bool, pat Pattern, alpha floa
 	s.applyTinyGroupedFillYMinBoundaryTie(xPath)
 	s.applyTextGlyphPathIntegerSlopeBias(xPath)
 	xPath.Sort() // Splash.cc:2376
-	s.debugTraceSplashXPath(xPath)
 
 	// 3. Resolve clip-space yMin/yMax for the scanner (Splash.cc:2377-2382).
 	clip, _ := s.state.clip.(*xpath.Clip)
@@ -85,14 +80,6 @@ func (s *Splash) fillWithPattern(p *xpath.Path, eo bool, pat Pattern, alpha floa
 		xMinI, yMinI, xMaxI, yMaxI = scanner.BBoxAA()
 	} else {
 		xMinI, yMinI, xMaxI, yMaxI = scanner.BBox()
-	}
-	if os.Getenv("PDF_DEBUG_TYPE3_TEMPBITMAP_DUMP") != "" && s.bitmap != nil && s.bitmap.width < 64 {
-		nSeg := 0
-		if xPath != nil {
-			nSeg = len(xPath.Segs)
-		}
-		fmt.Fprintf(os.Stderr, "T3FILLIMPL bbox=(%d,%d,%d,%d) clip=(%d,%d,%d,%d) bitmap=%dx%d nSeg=%d aaBuf=%d\n",
-			xMinI, yMinI, xMaxI, yMaxI, clipXMinI, clipYMinI, clipXMaxI, clipYMaxI, s.bitmap.width, s.bitmap.height, nSeg, len(s.aaBuf))
 	}
 	// Empty bbox (scanner saw no segs) → nothing to paint, but C++ still returns Ok.
 	if yMinI > yMaxI || xMinI > xMaxI {
@@ -161,9 +148,6 @@ func (s *Splash) applyTextGlyphPathIntegerSlopeBias(xPath *xpath.XPath) {
 	if s == nil || !s.textGlyphPathIntegerSlopeBias || xPath == nil {
 		return
 	}
-	if debugSplashDisableTextGlyphIntegerSlopeBias {
-		return
-	}
 	for i := range xPath.Segs {
 		seg := &xPath.Segs[i]
 		if seg.Flags&(xpath.XPathHoriz|xpath.XPathVert) != 0 || seg.DXDY == 0 {
@@ -182,36 +166,8 @@ func (s *Splash) applyTextGlyphPathIntegerSlopeBias(xPath *xpath.XPath) {
 	}
 }
 
-func (s *Splash) debugTraceSplashXPath(x *xpath.XPath) {
-	if debugSplashXpathTrace == "" || x == nil {
-		return
-	}
-	if raw := strings.TrimSpace(debugSplashXpathTraceStroke); raw != "" {
-		want, err := strconv.Atoi(raw)
-		if err != nil || s == nil || s.debugStrokeIndex != want {
-			return
-		}
-	}
-	if raw := strings.TrimSpace(debugSplashXpathTraceFill); raw != "" {
-		want, err := strconv.Atoi(raw)
-		if err != nil || s == nil || s.debugFillIndex != want {
-			return
-		}
-	}
-	strokeIndex, fillIndex := -1, -1
-	if s != nil {
-		strokeIndex = s.debugStrokeIndex
-		fillIndex = s.debugFillIndex
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_XPATH_TRACE segs=%d strokeIndex=%d fillIndex=%d\n", x.Length(), strokeIndex, fillIndex)
-	for i, seg := range x.Segs {
-		fmt.Fprintf(os.Stderr, "  seg[%03d]=(%.8f,%.8f)->(%.8f,%.8f) flags=0x%02x\n",
-			i, seg.X0, seg.Y0, seg.X1, seg.Y1, seg.Flags)
-	}
-}
-
 func (s *Splash) applyTinyGroupedFillYMinBoundaryTie(xPath *xpath.XPath) {
-	if xPath == nil || debugSplashDisableTinyGroupYMinTie {
+	if xPath == nil {
 		return
 	}
 	if s == nil || len(s.groupStack) == 0 {
@@ -272,37 +228,15 @@ func recomputeXPathSegDerived(seg *xpath.XPathSeg) {
 }
 
 // fillAARows runs the antialiased per-row AA pipeline (Splash.cc:2411-2428).
-func (s *Splash) fillAARows(pipe *pipe, scanner *xpath.Scanner, clip *xpath.Clip, xMinI, yMinI, xMaxI, yMaxI int) {
+func (s *Splash) fillAARows(pipe *pipe, scanner *xpath.Scanner, clip *xpath.Clip, _, yMinI, _, yMaxI int) {
 	if s.aaBuf == nil {
 		return
 	}
-	if !debugSplashDisableFullWidthAabuf {
-		s.fillAARowsFullWidth(pipe, scanner, clip, yMinI, yMaxI)
-		return
-	}
-	width := (xMaxI - xMinI + 1) * splashAASize
-	if width <= 0 {
-		return
-	}
-	rowSize := (width + 7) >> 3
-
-	for y := yMinI; y <= yMaxI; y++ {
-		// 9a. RenderAALine zeros aaBuf and rasterises the path's coverage row.
-		scanner.RenderAALine(y, s.aaBuf, xMinI, xMaxI)
-		s.traceAABufPixels("preclip", xMinI, xMaxI, y, rowSize)
-		// 9b. ClipAALine for each clip scanner (Splash.cc:2414-2416).
-		if clip != nil {
-			s.clipAALineThroughClip(clip, y, xMinI, xMaxI)
-		}
-		s.traceAABufPixels("postclip", xMinI, xMaxI, y, rowSize)
-		// 9c. Popcount + gamma + pipe per output column (Splash.cc:1397-1426).
-		s.runAALine(pipe, xMinI, xMaxI, y, rowSize)
-	}
+	s.fillAARowsFullWidth(pipe, scanner, clip, yMinI, yMaxI)
 }
 
 // fillAARowsFullWidth uses Poppler's full-destination AA bitmap contract
-// (Splash.cc:2411-2428 with SplashXPathScanner.cc:353-519). The local buffer
-// path remains available only as a debug fallback.
+// (Splash.cc:2411-2428 with SplashXPathScanner.cc:353-519).
 func (s *Splash) fillAARowsFullWidth(pipe *pipe, scanner *xpath.Scanner, clip *xpath.Clip, yMinI, yMaxI int) {
 	if s.bitmap == nil || s.bitmap.width <= 0 {
 		return
@@ -314,26 +248,11 @@ func (s *Splash) fillAARowsFullWidth(pipe *pipe, scanner *xpath.Scanner, clip *x
 	}
 	for y := yMinI; y <= yMaxI; y++ {
 		x0, x1 := scanner.RenderAALineFullWidth(y, s.aaBuf, s.bitmap.width)
-		if os.Getenv("PDF_DEBUG_TYPE3_TEMPBITMAP_DUMP") != "" && s.bitmap.width < 64 && y == yMinI {
-			asum := 0
-			for _, b := range s.aaBuf {
-				asum += int(b)
-			}
-			fmt.Fprintf(os.Stderr, "T3AA y=%d renderSpan=[%d,%d] aaBufSum=%d\n", y, x0, x1, asum)
-		}
 		if clip != nil {
 			x0, x1 = clip.ClipAALineFullWidth(y, s.aaBuf, x0, x1, s.bitmap.width)
 		}
 		s.runAALineFullWidth(pipe, x0, x1, y, rowSize)
 	}
-}
-
-// clipAALineThroughClip drives every clip scanner's ClipAALine in turn over the
-// shared aaBuf (matches state->clip->clipAALine at Splash.cc:2415; SplashClip's
-// clipAALine internally walks all path scanners — we surface that here by
-// iterating the parallel scanners[] array exposed by xpath.Clip).
-func (s *Splash) clipAALineThroughClip(clip *xpath.Clip, y, xMinI, xMaxI int) {
-	clip.ClipAALine(y, s.aaBuf, xMinI, xMaxI)
 }
 
 // runAALine implements the C++ drawAALine inner loop (Splash.cc:1378-1427).
@@ -365,13 +284,7 @@ func (s *Splash) runAALine(p *pipe, xMinI, xMaxI, y, rowSize int) {
 		}
 		if t != 0 {
 			p.shape = s.aaGamma[t]
-			if shouldTraceAALinePixel(x, y) {
-				traceAALinePixelBefore(p, x, y, t)
-			}
 			p.run(p)
-			if shouldTraceAALinePixel(x, y) {
-				traceAALinePixelAfter(p, x, y)
-			}
 		} else {
 			s.pipeIncX(p)
 		}
@@ -380,27 +293,12 @@ func (s *Splash) runAALine(p *pipe, xMinI, xMaxI, y, rowSize int) {
 
 func (s *Splash) runAALineFullWidth(p *pipe, xMinI, xMaxI, y, rowSize int) {
 	s.pipeSetXY(p, xMinI, y)
-	dbg := os.Getenv("PDF_DEBUG_TYPE3_TEMPBITMAP_DUMP") != "" && s.bitmap != nil && s.bitmap.width < 64
 	for x := xMinI; x <= xMaxI; x++ {
 		p.sampleXOff = 0
 		t := s.aaLineCoverage(x, rowSize)
-		if dbg {
-			fmt.Fprintf(os.Stderr, "T3RUN x=%d t=%d pattern=%T shapeInit=%v\n", x, t, p.pattern, p.shape)
-		}
 		if t != 0 {
 			p.shape = s.aaGamma[t]
-			if debugSplashAxialRightEdgeSamplePrev() && isDebugAxialRightEdgeSamplePrevCoverage(t) && pipeCanUseAxialRightEdgeSamplePrev(p) {
-				if _, ok := p.pattern.(*AxialShader); ok && s.aaLineCoverage(x+1, rowSize) == 0 {
-					p.sampleXOff = -1
-				}
-			}
-			if shouldTraceAALinePixel(x, y) {
-				traceAALinePixelBefore(p, x, y, t)
-			}
 			p.run(p)
-			if shouldTraceAALinePixel(x, y) {
-				traceAALinePixelAfter(p, x, y)
-			}
 		} else {
 			s.pipeIncX(p)
 		}
@@ -450,137 +348,6 @@ func (s *Splash) aaBufCoverageAtSlow(cell, rowSize int) int {
 	return t
 }
 
-type aaLineTracePixel struct {
-	x int
-	y int
-}
-
-var aaLineTracePixels = parseAALineTracePixels()
-
-func parseAALineTracePixels() []aaLineTracePixel {
-	return parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_AALINE_TRACE"))
-}
-
-func parseSplashTracePixels(raw string) []aaLineTracePixel {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	parts := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ';' || r == ' ' || r == '\n' || r == '\t'
-	})
-	pixels := make([]aaLineTracePixel, 0, len(parts))
-	for _, part := range parts {
-		xy := strings.Split(part, ",")
-		if len(xy) != 2 {
-			continue
-		}
-		x, errX := strconv.Atoi(strings.TrimSpace(xy[0]))
-		y, errY := strconv.Atoi(strings.TrimSpace(xy[1]))
-		if errX != nil || errY != nil {
-			continue
-		}
-		pixels = append(pixels, aaLineTracePixel{x: x, y: y})
-	}
-	return pixels
-}
-
-func shouldTraceAALinePixel(x, y int) bool {
-	for _, pixel := range aaLineTracePixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Splash) traceAABufPixels(phase string, xMinI, xMaxI, y, rowSize int) {
-	if len(aaLineTracePixels) == 0 {
-		return
-	}
-	for _, pixel := range aaLineTracePixels {
-		if pixel.y != y || pixel.x < xMinI || pixel.x > xMaxI {
-			continue
-		}
-		cell := (pixel.x - xMinI) * splashAASize
-		t := 0
-		for yy := 0; yy < splashAASize; yy++ {
-			rowOff := yy * rowSize
-			byteIdx := rowOff + (cell >> 3)
-			if byteIdx >= len(s.aaBuf) {
-				continue
-			}
-			b := s.aaBuf[byteIdx]
-			if cell&7 == 0 {
-				t += bitCount4[(b>>4)&0x0f]
-			} else {
-				t += bitCount4[b&0x0f]
-			}
-		}
-		if t != 0 {
-			fmt.Fprintf(os.Stderr, "SPLASH_AABUF_TRACE phase=%s x=%d y=%d t=%d shape=%d xMin=%d xMax=%d\n",
-				phase, pixel.x, y, t, s.aaGamma[t], xMinI, xMaxI)
-		}
-	}
-}
-
-func traceAALinePixelBefore(p *pipe, x, y, subcellCount int) {
-	if p.colorBytesPerPixel < 3 || p.destOff+2 >= len(p.destRow) {
-		return
-	}
-	aDest := byte(0xff)
-	if p.aDestRow != nil && p.aDestOff < len(p.aDestRow) {
-		aDest = p.aDestRow[p.aDestOff]
-	}
-	src := p.cSrc
-	if p.pattern != nil {
-		var patternSrc Color
-		if p.pattern.GetColor(pipePatternX(p), y, &patternSrc) {
-			src = patternSrc
-		}
-	}
-	strokeIndex := -1
-	fillIndex := -1
-	if p.s != nil {
-		strokeIndex = p.s.debugStrokeIndex
-		fillIndex = p.s.debugFillIndex
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_AALINE_TRACE before x=%d y=%d t=%d shape=%d aInput=%d usesShape=%t src=(%d,%d,%d) dst=(%d,%d,%d) aDest=%d strokeIndex=%d fillIndex=%d\n",
-		x, y, subcellCount, p.shape, p.aInput, p.usesShape,
-		src[0], src[1], src[2],
-		p.destRow[p.destOff], p.destRow[p.destOff+1], p.destRow[p.destOff+2], aDest,
-		strokeIndex, fillIndex)
-}
-
-func debugSplashAxialRightEdgeSamplePrev() bool {
-	return debugSplashAxialRightEdgeSamplePrevVal
-}
-
-func isDebugAxialRightEdgeSamplePrevCoverage(t int) bool {
-	switch t {
-	case 2, 3, 4, 5, 8:
-		return true
-	default:
-		return false
-	}
-}
-
-func pipeCanUseAxialRightEdgeSamplePrev(p *pipe) bool {
-	if p == nil || p.s == nil {
-		return false
-	}
-	if p.softMask != nil || p.blendFunc != nil || p.alpha0 != nil {
-		return false
-	}
-	if len(p.s.groupStack) != 0 {
-		return false
-	}
-	if p.aDestRow == nil {
-		return true
-	}
-	return p.aDestOff >= 0 && p.aDestOff < len(p.aDestRow) && p.aDestRow[p.aDestOff] == 255
-}
-
 func tinyGroupedFillYMinBoundaryTieCandidate(xPath *xpath.XPath, eps float64) bool {
 	if xPath == nil || xPath.Length() != 6 || eps <= 0 {
 		return false
@@ -622,22 +389,6 @@ func tinyGroupedFillYMinBoundaryTieCandidate(xPath *xpath.XPath, eps float64) bo
 	}
 	nearest := math.Round(yMin)
 	return yMin > nearest && yMin-nearest <= eps
-}
-
-func traceAALinePixelAfter(p *pipe, x, y int) {
-	off := p.destOff - p.colorBytesPerPixel
-	if p.colorBytesPerPixel < 3 || off < 0 || off+2 >= len(p.destRow) {
-		return
-	}
-	aDest := byte(0xff)
-	if p.aDestRow != nil {
-		aOff := p.aDestOff - 1
-		if aOff >= 0 && aOff < len(p.aDestRow) {
-			aDest = p.aDestRow[aOff]
-		}
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_AALINE_TRACE after x=%d y=%d dst=(%d,%d,%d) aDest=%d\n",
-		x, y, p.destRow[off], p.destRow[off+1], p.destRow[off+2], aDest)
 }
 
 // fillNoAARows is the non-AA branch (Splash.cc:2429-2447). Iterates the

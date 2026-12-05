@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 package pdf
 
 import (
@@ -6,11 +8,6 @@ import (
 	"time"
 	"unicode"
 )
-
-type legacyStreamState struct {
-	data   []byte
-	offset int
-}
 
 // LegacySignData is a Java-compatibility sign payload used by legacy alias methods.
 type LegacySignData struct {

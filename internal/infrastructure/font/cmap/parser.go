@@ -316,12 +316,8 @@ func (p *Parser) parseCIDRange(cmap *BaseCMap) error {
 
 					if nextTok.Type == TokenInteger {
 						cidStart, _ := strconv.ParseUint(nextTok.Value, 10, 32)
-						cid := uint32(cidStart)
-
-						// Map range of codes to consecutive CIDs
-						for code := codeLow; code <= codeHigh; code++ {
-							cmap.cidMapping[code] = cid
-							cid++
+						if err := addCIDRangeBounded(cmap, codeLow, codeHigh, uint32(cidStart)); err != nil {
+							return err
 						}
 					}
 				}
@@ -348,12 +344,8 @@ func (p *Parser) parseCIDRange(cmap *BaseCMap) error {
 
 				if nextTok.Type == TokenInteger {
 					cidStart, _ := strconv.ParseUint(nextTok.Value, 10, 32)
-					cid := uint32(cidStart)
-
-					// Map range of codes to consecutive CIDs
-					for code := codeLow; code <= codeHigh; code++ {
-						cmap.cidMapping[code] = cid
-						cid++
+					if err := addCIDRangeBounded(cmap, codeLow, codeHigh, uint32(cidStart)); err != nil {
+						return err
 					}
 				}
 			}
@@ -364,6 +356,27 @@ func (p *Parser) parseCIDRange(cmap *BaseCMap) error {
 	p.skipDef()
 
 	cmap.isCIDBased = true
+	return nil
+}
+
+const (
+	maxCMapRangeSpan    = 65536
+	maxCMapTotalEntries = 262144
+)
+
+func addCIDRangeBounded(cmap *BaseCMap, codeLow, codeHigh, cidStart uint32) error {
+	if codeLow > codeHigh {
+		return nil
+	}
+	span := uint64(codeHigh) - uint64(codeLow) + 1
+	if span > maxCMapRangeSpan || uint64(len(cmap.cidMapping))+span > maxCMapTotalEntries {
+		return fmt.Errorf("cmap range [%#x..%#x] exceeds allowed entry budget", codeLow, codeHigh)
+	}
+	cid := cidStart
+	for code := uint64(codeLow); code <= uint64(codeHigh); code++ {
+		cmap.cidMapping[uint32(code)] = cid
+		cid++
+	}
 	return nil
 }
 

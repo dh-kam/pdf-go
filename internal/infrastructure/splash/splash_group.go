@@ -1,10 +1,10 @@
 package splash
 
 import (
-	"fmt"
 	"math"
 	"os"
 	"strings"
+	"sync"
 
 	domainrenderer "github.com/dh-kam/pdf-go/internal/domain/renderer"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
@@ -21,6 +21,9 @@ type groupState struct {
 	blendMode                 BlendFunc
 	isolated                  bool
 	knockout                  bool
+	knockoutActive            bool    // SplashOutputDev::SplashTransparencyGroup::knockout
+	knockoutOpacity           float64 // SplashOutputDev::SplashTransparencyGroup::knockoutOpacity
+	shape                     *Bitmap // SplashOutputDev::SplashTransparencyGroup::shape (copy of parent when knockout && !isolated)
 	groupBitmap               *Bitmap
 	savedBitmap               *Bitmap
 	savedAaBuf                []byte
@@ -61,15 +64,13 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 		return ErrBadArg
 	}
 	freshPatternAlpha := s.consumeFreshPatternAlphaForGroup()
-	s.traceFreshPatternAlphaGroup("begin", freshPatternAlpha, bbox)
-	s.traceGroupBegin("begin", bbox, [4]int{}, 0, 0, isolated, knockout, blendMode)
 	parent := s.bitmap
 	w := parent.Width()
 	h := parent.Height()
 	// Allocate a same-size sub-bitmap. Phase-4 simple model: groups always
 	// cover the parent canvas (bbox kept for parity / future cropping).
-	gb := NewBitmap(w, h, parent.mode, true)
 	useAlpha0 := !isolated && usePopplerNonIsolatedAlpha0()
+	gb := acquireTransientGroupBitmap(w, h, parent.mode, true, isolated, isolated || useAlpha0)
 	if isolated {
 		// PDF spec 11.4.7.5: isolated groups start with transparent backdrop.
 		// gb.data and gb.alpha already zero from make, which is transparent
@@ -86,12 +87,23 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 			copy(gb.alpha, parent.alpha)
 		}
 	}
+	var parentGroup *groupState
+	if len(s.groupStack) > 0 {
+		parentGroup = s.groupStack[len(s.groupStack)-1]
+	}
+	var shapeCopy *Bitmap
+	if knockout && !isolated {
+		shapeCopy = cloneBitmapForKnockoutShape(parent)
+	}
 	gs := &groupState{
 		bbox:                      bbox,
 		compositeBounds:           transparencyGroupCompositeBounds(bbox, w, h),
 		blendMode:                 blendMode,
 		isolated:                  isolated,
 		knockout:                  knockout,
+		knockoutActive:            knockout && isolated,
+		knockoutOpacity:           1.0,
+		shape:                     shapeCopy,
 		groupBitmap:               gb,
 		savedBitmap:               parent,
 		savedAaBuf:                s.aaBuf,
@@ -113,9 +125,18 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 	s.bitmap = gb
 	gs.freshPatternAlphaApplied = s.applyFreshGroupPatternAlpha(freshPatternAlpha)
 	if useAlpha0 {
-		s.nonIsoAlpha0 = parent
-		s.nonIsoAlpha0X = 0
-		s.nonIsoAlpha0Y = 0
+		shape := parent
+		shapeTx, shapeTy := 0, 0
+		if knockout && shapeCopy != nil {
+			shape = shapeCopy
+		} else if parentGroup != nil && parentGroup.shape != nil {
+			shape = parentGroup.shape
+			shapeTx = parentGroup.tx
+			shapeTy = parentGroup.ty
+		}
+		s.nonIsoAlpha0 = shape
+		s.nonIsoAlpha0X = shapeTx
+		s.nonIsoAlpha0Y = shapeTy
 		s.state.inNonIsolatedGroup = true
 	}
 	s.resetNestedIsolatedGroupStateForSoftMask(isolated)
@@ -130,7 +151,6 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 	groupClip := xpath.NewClip(cb[0], cb[1], cb[2]-1, cb[3]-1, s.vectorAA)
 	gs.groupClip = groupClip
 	s.state.clip = groupClip
-	s.traceGroupClipInstalled("begin", groupClip, cb, 0, 0)
 	// SplashState defaults strokeAdjust to false and SplashOutputDev does not
 	// copy the page-level setting into the group renderer.
 	s.state.strokeAdjust = false
@@ -145,8 +165,6 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 		return 0, 0, ErrBadArg
 	}
 	freshPatternAlpha := s.consumeFreshPatternAlphaForGroup()
-	s.traceFreshPatternAlphaGroup("begin-cropped", freshPatternAlpha, bbox)
-	s.traceGroupBegin("begin-cropped", bbox, [4]int{}, 0, 0, isolated, knockout, blendMode)
 	parent := s.bitmap
 	parentW := parent.Width()
 	parentH := parent.Height()
@@ -155,16 +173,23 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 	ty := bounds[1]
 	w := bounds[2] - bounds[0]
 	h := bounds[3] - bounds[1]
-	s.traceGroupBegin("begin-cropped-bounds", bbox, bounds, tx, ty, isolated, knockout, blendMode)
 	if w <= 0 || h <= 0 {
 		return 0, 0, ErrBadArg
 	}
-	gb := NewBitmap(w, h, parent.mode, true)
 	useAlpha0 := !isolated && usePopplerNonIsolatedAlpha0()
+	gb := acquireTransientGroupBitmap(w, h, parent.mode, true, isolated, isolated || useAlpha0)
 	if !isolated {
 		copyBitmapRect(parent, gb, tx, ty, 0, 0, w, h, !useAlpha0)
 	}
 
+	var parentGroup *groupState
+	if len(s.groupStack) > 0 {
+		parentGroup = s.groupStack[len(s.groupStack)-1]
+	}
+	var shapeCopy *Bitmap
+	if knockout && !isolated {
+		shapeCopy = cloneBitmapForKnockoutShape(parent)
+	}
 	gs := &groupState{
 		bbox:                      bbox,
 		compositeBounds:           [4]int{0, 0, w, h},
@@ -174,6 +199,9 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 		blendMode:                 blendMode,
 		isolated:                  isolated,
 		knockout:                  knockout,
+		knockoutActive:            knockout && isolated,
+		knockoutOpacity:           1.0,
+		shape:                     shapeCopy,
 		groupBitmap:               gb,
 		savedBitmap:               parent,
 		savedAaBuf:                s.aaBuf,
@@ -195,9 +223,18 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 	s.bitmap = gb
 	gs.freshPatternAlphaApplied = s.applyFreshGroupPatternAlpha(freshPatternAlpha)
 	if useAlpha0 {
-		s.nonIsoAlpha0 = parent
-		s.nonIsoAlpha0X = tx
-		s.nonIsoAlpha0Y = ty
+		shape := parent
+		shapeTx, shapeTy := tx, ty
+		if knockout && shapeCopy != nil {
+			shape = shapeCopy
+		} else if parentGroup != nil && parentGroup.shape != nil {
+			shape = parentGroup.shape
+			shapeTx = parentGroup.tx + tx
+			shapeTy = parentGroup.ty + ty
+		}
+		s.nonIsoAlpha0 = shape
+		s.nonIsoAlpha0X = shapeTx
+		s.nonIsoAlpha0Y = shapeTy
 		s.state.inNonIsolatedGroup = true
 	}
 	s.resetNestedIsolatedGroupStateForSoftMask(isolated)
@@ -207,7 +244,6 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 	groupClip := xpath.NewClip(0, 0, w-1, h-1, s.vectorAA)
 	gs.groupClip = groupClip
 	s.state.clip = groupClip
-	s.traceGroupClipInstalled("begin-cropped", groupClip, [4]int{0, 0, w, h}, tx, ty)
 	s.state.strokeAdjust = false
 	return tx, ty, nil
 }
@@ -224,7 +260,19 @@ func (s *Splash) PaintTransparencyGroup() error {
 	s.groupStack = s.groupStack[:len(s.groupStack)-1]
 
 	src := top.groupBitmap
+	top.groupBitmap = nil
+	defer releaseTransientGroupBitmap(src)
+	if top.shape != nil {
+		shape := top.shape
+		top.shape = nil
+		defer releaseTransientGroupBitmap(shape)
+	}
 	dst := top.savedBitmap
+
+	var parentGroup *groupState
+	if len(s.groupStack) > 0 {
+		parentGroup = s.groupStack[len(s.groupStack)-1]
+	}
 
 	// Restore parent as current target before compositing so any per-pixel
 	// helper that reads s.bitmap sees the correct (parent) target.
@@ -244,23 +292,29 @@ func (s *Splash) PaintTransparencyGroup() error {
 	clip, _ := s.state.clip.(*xpath.Clip)
 	var alpha0 *Bitmap
 	alpha0X, alpha0Y := 0, 0
-	if useGroupAlpha0CompositeDebug() && s.state.inNonIsolatedGroup && s.nonIsoAlpha0 != nil && s.nonIsoAlpha0.alpha != nil {
+	if useGroupAlpha0CompositeDebug() && s.state.inNonIsolatedGroup && s.nonIsoAlpha0 != nil {
 		alpha0 = s.nonIsoAlpha0
 		alpha0X = s.nonIsoAlpha0X
 		alpha0Y = s.nonIsoAlpha0Y
 	}
-	if top.cropped {
-		compositeGroupRectAt(s, src, dst, blendMode, s.state.softMask, s.state.fillAlpha, !top.isolated, top.compositeBounds, clip, top.tx, top.ty, alpha0, alpha0X, alpha0Y)
-		if os.Getenv("PDF_DEBUG_EVAL_GS") != "" {
-			fmt.Fprintf(os.Stderr, "GROUPPOP cropped=%t isolated=%t compositeAlpha=%.4f blendSet=%t remainingDepth=%d\n",
-				top.cropped, top.isolated, s.state.fillAlpha, blendMode != nil, len(s.groupStack))
-		}
-		return nil
+	knockoutFlag := parentGroup != nil && parentGroup.knockoutActive
+	knockoutOpacity := top.knockoutOpacity
+	if parentGroup != nil {
+		knockoutOpacity = parentGroup.knockoutOpacity
 	}
-	compositeGroupRectAt(s, src, dst, blendMode, s.state.softMask, s.state.fillAlpha, !top.isolated, top.compositeBounds, clip, 0, 0, alpha0, alpha0X, alpha0Y)
-	if os.Getenv("PDF_DEBUG_EVAL_GS") != "" {
-		fmt.Fprintf(os.Stderr, "GROUPPOP cropped=%t isolated=%t compositeAlpha=%.4f blendSet=%t remainingDepth=%d\n",
-			top.cropped, top.isolated, s.state.fillAlpha, blendMode != nil, len(s.groupStack))
+	if top.cropped {
+		compositeGroupRectAtKnockout(s, src, dst, blendMode, s.state.softMask, s.state.fillAlpha, !top.isolated, knockoutFlag, knockoutOpacity, top.compositeBounds, clip, top.tx, top.ty, alpha0, alpha0X, alpha0Y)
+	} else {
+		compositeGroupRectAtKnockout(s, src, dst, blendMode, s.state.softMask, s.state.fillAlpha, !top.isolated, knockoutFlag, knockoutOpacity, top.compositeBounds, clip, 0, 0, alpha0, alpha0X, alpha0Y)
+	}
+	// Poppler SplashOutputDev::paintTransparencyGroup (SplashOutputDev.cc:4012-4022).
+	if parentGroup != nil {
+		if parentGroup.shape != nil {
+			parentGroup.knockoutActive = true
+		}
+		if top.knockoutOpacity < parentGroup.knockoutOpacity {
+			parentGroup.knockoutOpacity = top.knockoutOpacity
+		}
 	}
 	return nil
 }
@@ -324,6 +378,13 @@ func (s *Splash) EndTransparencyGroupAsSoftMaskWithOptions(options domainrendere
 	s.groupStack = s.groupStack[:len(s.groupStack)-1]
 
 	src := top.groupBitmap
+	top.groupBitmap = nil
+	defer releaseTransientGroupBitmap(src)
+	if top.shape != nil {
+		shape := top.shape
+		top.shape = nil
+		defer releaseTransientGroupBitmap(shape)
+	}
 	dst := top.savedBitmap
 	s.restoreTransparencyGroupState(top, top.savedClip)
 	if src == nil || dst == nil {
@@ -342,11 +403,6 @@ func (s *Splash) EndTransparencyGroupAsSoftMaskWithOptions(options domainrendere
 	if useSoftMaskCompositeBackground() && !options.Alpha && options.HasBackdrop {
 		compositeSoftMaskBackground(src, options)
 		srcAlpha = src.Alpha()
-	}
-	tracePixels := softMaskTracePixels()
-	if len(tracePixels) > 0 {
-		traceSoftMaskHeader("begin", top, options, src, mask)
-		traceSoftMaskInitialPixels(tracePixels, top, options, mask)
 	}
 	if options.HasBackdrop {
 		for i := range maskData {
@@ -386,12 +442,8 @@ func (s *Splash) EndTransparencyGroupAsSoftMaskWithOptions(options domainrendere
 					value = options.Transfer[value]
 				}
 				maskData[maskOff+dstX] = value
-				if shouldTraceSoftMaskPixel(tracePixels, dstX, dstY) {
-					traceSoftMaskPixel("write", dstX, dstY, x, y, mode, srcData[srcOff+x*bpp:], alphaValue, value, options)
-				}
 			}
 		}
-		traceSoftMaskFinalPixels(tracePixels, mask)
 		return mask, nil
 	}
 	x0, y0, x1, y1 := top.compositeBounds[0], top.compositeBounds[1], top.compositeBounds[2], top.compositeBounds[3]
@@ -437,12 +489,8 @@ func (s *Splash) EndTransparencyGroupAsSoftMaskWithOptions(options domainrendere
 				value = options.Transfer[value]
 			}
 			maskData[maskOff+x] = value
-			if shouldTraceSoftMaskPixel(tracePixels, x, y) {
-				traceSoftMaskPixel("write", x, y, x, y, mode, srcData[srcOff+x*bpp:], alphaValue, value, options)
-			}
 		}
 	}
-	traceSoftMaskFinalPixels(tracePixels, mask)
 	return mask, nil
 }
 
@@ -457,7 +505,15 @@ func (s *Splash) EndTransparencyGroup() error {
 	}
 	top := s.groupStack[len(s.groupStack)-1]
 	s.groupStack = s.groupStack[:len(s.groupStack)-1]
+	src := top.groupBitmap
+	top.groupBitmap = nil
+	if top.shape != nil {
+		shape := top.shape
+		top.shape = nil
+		releaseTransientGroupBitmap(shape)
+	}
 	s.restoreTransparencyGroupState(top, top.savedClip)
+	releaseTransientGroupBitmap(src)
 	return nil
 }
 
@@ -485,57 +541,11 @@ func (s *Splash) applyFreshGroupPatternAlpha(enabled bool) bool {
 	return true
 }
 
-func (s *Splash) traceFreshPatternAlphaGroup(kind string, enabled bool, bbox [4]float64) {
-	if os.Getenv("PDF_DEBUG_SPLASH_GROUP_ALPHA_TRACE") == "" || s == nil || s.state == nil {
-		return
-	}
-	fmt.Fprintf(os.Stderr,
-		"SPLASH_GROUP_ALPHA_TRACE kind=%s depth=%d enabled=%t multiply=%t fillAlpha=%.6f strokeAlpha=%.6f patternFillAlpha=%.6f patternStrokeAlpha=%.6f bbox=[%.3f %.3f %.3f %.3f]\n",
-		kind, len(s.groupStack), enabled, s.state.multiplyPatternAlpha, s.state.fillAlpha, s.state.strokeAlpha,
-		s.state.patternFillAlpha, s.state.patternStrokeAlpha, bbox[0], bbox[1], bbox[2], bbox[3])
-}
-
 func (s *Splash) markTopGroupForSoftMask() {
 	if s == nil || len(s.groupStack) == 0 {
 		return
 	}
 	s.groupStack[len(s.groupStack)-1].forSoftMask = true
-	if os.Getenv("PDF_DEBUG_SPLASH_GROUP_BEGIN_TRACE") != "" {
-		fmt.Fprintf(os.Stderr, "SPLASH_GROUP_BEGIN_TRACE layer=splash kind=mark-softmask depth=%d\n", len(s.groupStack))
-	}
-}
-
-func (s *Splash) traceGroupBegin(kind string, bbox [4]float64, bounds [4]int, tx, ty int, isolated, knockout bool, blendMode BlendFunc) {
-	if os.Getenv("PDF_DEBUG_SPLASH_GROUP_BEGIN_TRACE") == "" || s == nil || s.state == nil {
-		return
-	}
-	clipDesc := splashClipTraceDescription(s.state.clip)
-	fmt.Fprintf(os.Stderr,
-		"SPLASH_GROUP_BEGIN_TRACE layer=splash kind=%s depth=%d isolated=%t knockout=%t hasBlend=%t bbox=[%.12f %.12f %.12f %.12f] bounds=[%d %d %d %d] tx=%d ty=%d parentClip=%s bitmap=%dx%d\n",
-		kind, len(s.groupStack), isolated, knockout, blendMode != nil,
-		bbox[0], bbox[1], bbox[2], bbox[3], bounds[0], bounds[1], bounds[2], bounds[3], tx, ty,
-		clipDesc, s.bitmap.Width(), s.bitmap.Height())
-}
-
-func (s *Splash) traceGroupClipInstalled(kind string, clip any, bounds [4]int, tx, ty int) {
-	if os.Getenv("PDF_DEBUG_SPLASH_GROUP_BEGIN_TRACE") == "" || s == nil || s.bitmap == nil {
-		return
-	}
-	fmt.Fprintf(os.Stderr,
-		"SPLASH_GROUP_BEGIN_TRACE layer=splash kind=%s-installed depth=%d bounds=[%d %d %d %d] tx=%d ty=%d groupClip=%s bitmap=%dx%d\n",
-		kind, len(s.groupStack), bounds[0], bounds[1], bounds[2], bounds[3], tx, ty,
-		splashClipTraceDescription(clip), s.bitmap.Width(), s.bitmap.Height())
-}
-
-func splashClipTraceDescription(clip any) string {
-	c, ok := clip.(*xpath.Clip)
-	if !ok || c == nil {
-		return "none"
-	}
-	vx0, vy0, vx1, vy1, vok := c.VectorEffectiveBounds()
-	ex0, ey0, ex1, ey1, eok := c.EffectiveBounds()
-	return fmt.Sprintf("vectorOK=%t vector=[%.12f %.12f %.12f %.12f] effectiveOK=%t effective=[%.12f %.12f %.12f %.12f]",
-		vok, vx0, vy0, vx1, vy1, eok, ex0, ey0, ex1, ey1)
 }
 
 func (s *Splash) resetNestedIsolatedGroupStateForSoftMask(isolated bool) {
@@ -597,8 +607,7 @@ func (s *Splash) restoreTransparencyGroupState(top *groupState, clip any) {
 }
 
 func usePopplerNonIsolatedAlpha0() bool {
-	v := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_NON_ISOLATED_ALPHA0"))
-	return v == "" || (v != "0" && !strings.EqualFold(v, "false"))
+	return true
 }
 
 func useFreshPatternAlphaInGroups() bool {
@@ -632,13 +641,7 @@ func useSoftMaskNestedIsolatedFreshState() bool {
 }
 
 func useGroupAlpha0CompositeDebug() bool {
-	v := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_GROUP_ALPHA0_COMPOSITE"))
-	return v == "" || (v != "0" && !strings.EqualFold(v, "false"))
-}
-
-func useGroupPopplerSoftMaskAlphaOrder() bool {
-	v := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_GROUP_POPPLER_SMASK_ALPHA_ORDER"))
-	return v == "" || (v != "0" && !strings.EqualFold(v, "false"))
+	return true
 }
 
 // compositeGroup blits src onto dst per PDF spec 11.4.5 (Compositing). For
@@ -657,6 +660,10 @@ func compositeGroupRect(src, dst *Bitmap, blendMode BlendFunc, softMask *Bitmap,
 }
 
 func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, softMask *Bitmap, alpha float64, nonIsolated bool, bounds [4]int, clip *xpath.Clip, dstX, dstY int, alpha0 *Bitmap, alpha0X, alpha0Y int) {
+	compositeGroupRectAtKnockout(sp, src, dst, blendMode, softMask, alpha, nonIsolated, false, 1.0, bounds, clip, dstX, dstY, alpha0, alpha0X, alpha0Y)
+}
+
+func compositeGroupRectAtKnockout(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, softMask *Bitmap, alpha float64, nonIsolated bool, knockout bool, knockoutOpacity float64, bounds [4]int, clip *xpath.Clip, dstX, dstY int, alpha0 *Bitmap, alpha0X, alpha0Y int) {
 	if src == nil || dst == nil || src.mode != dst.mode {
 		return
 	}
@@ -668,6 +675,13 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 			alpha = 0
 		}
 		a8 = byte(Round(alpha * 255.0))
+	}
+	koByte := byte(255)
+	if knockoutOpacity < 1 {
+		if knockoutOpacity < 0 {
+			knockoutOpacity = 0
+		}
+		koByte = byte(Round(knockoutOpacity * 255.0))
 	}
 	x0, y0, x1, y1 := bounds[0], bounds[1], bounds[2], bounds[3]
 	if x0 < 0 {
@@ -685,7 +699,6 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 	if x0 >= x1 || y0 >= y1 {
 		return
 	}
-	tracePixels := groupCompositeTracePixels()
 	for y := y0; y < y1; y++ {
 		dy := dstY + y
 		if dy < 0 || dy >= dst.height {
@@ -699,11 +712,6 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 				continue
 			}
 			if clip != nil && !clip.Test(dx, dy) {
-				if shouldTraceGroupCompositePixel(tracePixels, dx, dy) {
-					xMin, yMin, xMax, yMax := clip.Bounds()
-					fmt.Fprintf(os.Stderr, "SPLASH_GROUP_COMPOSITE_TRACE dst=(%d,%d) CLIP-REJECT bounds=(%.17g,%.17g)-(%.17g,%.17g) hasPath=%t\n",
-						dx, dy, xMin, yMin, xMax, yMax, clip.HasPathClip())
-				}
 				continue
 			}
 			// Source alpha from group bitmap.
@@ -714,25 +722,11 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 			aSrc := byte(Div255(int(sAlpha) * int(a8)))
 			if softMask != nil {
 				maskAlpha := softMaskByte(softMask, dx, dy)
-				if useGroupPopplerSoftMaskAlphaOrder() {
-					// Splash::pipeRun applies the soft mask to aInput before
-					// multiplying by source shape for grouped composites.
-					aSrc = byte(Div255(Div255(int(a8)*int(maskAlpha)) * int(sAlpha)))
-				} else {
-					aSrc = byte(Div255(int(aSrc) * int(maskAlpha)))
-				}
+				// Splash::pipeRun applies the soft mask to aInput before
+				// multiplying by source shape for grouped composites.
+				aSrc = byte(Div255(Div255(int(a8)*int(maskAlpha)) * int(sAlpha)))
 			}
-			traceGroup := shouldTraceGroupCompositePixel(tracePixels, dx, dy)
-			traceLast := shouldTraceLastWriterPixel(dx, dy)
-			trace := traceGroup || traceLast
-			before := lastWriterSample{}
-			if trace {
-				before = captureLastWriterSample(dst, dx, dy)
-			}
-			if aSrc == 0 {
-				if traceGroup {
-					traceGroupCompositePixel(dx, dy, x, y, alpha, sAlpha, aSrc, 0, 0, 0, Color{}, Color{}, Color{}, before, captureLastWriterSample(dst, dx, dy), nonIsolated, blendMode != nil, softMask != nil, true)
-				}
+			if aSrc == 0 && !(nonIsolated && knockout && sAlpha != 0 && sAlpha >= koByte) {
 				continue
 			}
 			// Destination alpha.
@@ -742,14 +736,30 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 			}
 			// Color components.
 			var srcC, dstC, blendC Color
-			for i := 0; i < bpp; i++ {
-				srcC[i] = src.data[sRowOff+x*bpp+i]
-				dstC[i] = dst.data[dRowOff+dx*bpp+i]
+			readFromAlpha0 := sAlpha != 0 && blendMode != nil && knockout && alpha0 != nil &&
+				alpha0.mode == mode && alpha0X+dx >= 0 && alpha0Y+dy >= 0 &&
+				alpha0X+dx < alpha0.width && alpha0Y+dy < alpha0.height
+			if readFromAlpha0 {
+				a0RowOff := (alpha0Y + dy) * alpha0.rowSize
+				a0ColOff := (alpha0X + dx) * bpp
+				for i := 0; i < bpp; i++ {
+					srcC[i] = src.data[sRowOff+x*bpp+i]
+					dstC[i] = alpha0.data[a0RowOff+a0ColOff+i]
+				}
+			} else {
+				for i := 0; i < bpp; i++ {
+					srcC[i] = src.data[sRowOff+x*bpp+i]
+					dstC[i] = dst.data[dRowOff+dx*bpp+i]
+				}
 			}
 			if nonIsolated && sAlpha != 0 {
 				t := (int(aDst)*255)/int(sAlpha) - int(aDst)
 				for i := 0; i < bpp; i++ {
 					srcC[i] = clipGroupByte(int(srcC[i]) + ((int(srcC[i])-int(dstC[i]))*t)/255)
+				}
+				// Splash.cc:514: knockout removes backdrop color.
+				if knockout && sAlpha >= koByte {
+					aDst = 0
 				}
 			}
 			if blendMode != nil {
@@ -771,10 +781,6 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 				if dst.alpha != nil {
 					dst.alpha[dy*dst.width+dx] = 0
 				}
-				if traceGroup {
-					traceGroupCompositePixel(dx, dy, x, y, alpha, sAlpha, aSrc, aDst, alphaI, alphaIm1, srcC, dstC, blendC, before, captureLastWriterSample(dst, dx, dy), nonIsolated, blendMode != nil, softMask != nil, false)
-				}
-				traceLastWriter("groupComposite", sp, dst, dx, dy, before)
 				continue
 			}
 			inv := 255 - alphaIm1
@@ -792,10 +798,6 @@ func compositeGroupRectAt(sp *Splash, src, dst *Bitmap, blendMode BlendFunc, sof
 			if dst.alpha != nil {
 				dst.alpha[dy*dst.width+dx] = aResult
 			}
-			if traceGroup {
-				traceGroupCompositePixel(dx, dy, x, y, alpha, sAlpha, aSrc, aDst, alphaI, alphaIm1, srcC, dstC, blendC, before, captureLastWriterSample(dst, dx, dy), nonIsolated, blendMode != nil, softMask != nil, false)
-			}
-			traceLastWriter("groupComposite", sp, dst, dx, dy, before)
 		}
 	}
 }
@@ -860,128 +862,6 @@ func groupCompositeAlpha0(alpha0 *Bitmap, x, y int) (byte, bool) {
 		return 0, false
 	}
 	return alpha0.alpha[y*alpha0.width+x], true
-}
-
-func groupCompositeTracePixels() []aaLineTracePixel {
-	return parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_GROUP_COMPOSITE_TRACE"))
-}
-
-func shouldTraceGroupCompositePixel(pixels []aaLineTracePixel, x, y int) bool {
-	for _, pixel := range pixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
-}
-
-func traceGroupCompositePixel(dx, dy, sx, sy int, alpha float64, sAlpha, aSrc, aDst byte, alphaI, alphaIm1 int, srcC, dstC, blendC Color, before, after lastWriterSample, nonIsolated, blend, softMask, skipped bool) {
-	fmt.Fprintf(os.Stderr,
-		"SPLASH_GROUP_COMPOSITE_TRACE dst=(%d,%d) src=(%d,%d) alpha=%.6f sAlpha=%d aSrc=%d aDst=%d alphaI=%d alphaIm1=%d srcC=(%d,%d,%d) dstC=(%d,%d,%d) blendC=(%d,%d,%d) nonIsolated=%t blend=%t softMask=%t skipped=%t before=(%d,%d,%d,a=%d,ok=%t) after=(%d,%d,%d,a=%d,ok=%t)\n",
-		dx, dy, sx, sy, alpha, sAlpha, aSrc, aDst, alphaI, alphaIm1,
-		srcC[0], srcC[1], srcC[2], dstC[0], dstC[1], dstC[2], blendC[0], blendC[1], blendC[2],
-		nonIsolated, blend, softMask, skipped,
-		before.color[0], before.color[1], before.color[2], before.alpha, before.ok,
-		after.color[0], after.color[1], after.color[2], after.alpha, after.ok,
-	)
-}
-
-func softMaskTracePixels() []aaLineTracePixel {
-	return parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_SOFTMASK_TRACE"))
-}
-
-func shouldTraceSoftMaskPixel(pixels []aaLineTracePixel, x, y int) bool {
-	for _, pixel := range pixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
-}
-
-func traceSoftMaskHeader(kind string, top *groupState, options domainrenderer.SoftMaskOptions, src, mask *Bitmap) {
-	if top == nil || src == nil || mask == nil {
-		return
-	}
-	fmt.Fprintf(os.Stderr,
-		"SPLASH_SOFTMASK_TRACE kind=%s cropped=%t tx=%d ty=%d bounds=[%d,%d,%d,%d] src=%dx%d mode=%v mask=%dx%d alpha=%t hasBackdrop=%t backdropLum=%d backdropRGB=(%d,%d,%d) transfer=%t\n",
-		kind, top.cropped, top.tx, top.ty,
-		top.compositeBounds[0], top.compositeBounds[1], top.compositeBounds[2], top.compositeBounds[3],
-		src.width, src.height, src.mode, mask.width, mask.height,
-		options.Alpha, options.HasBackdrop, options.BackdropLum,
-		options.BackdropRGB[0], options.BackdropRGB[1], options.BackdropRGB[2],
-		options.TransferActive,
-	)
-}
-
-func traceSoftMaskInitialPixels(pixels []aaLineTracePixel, top *groupState, options domainrenderer.SoftMaskOptions, mask *Bitmap) {
-	if top == nil || mask == nil {
-		return
-	}
-	for _, pixel := range pixels {
-		initial, ok := bitmapMonoByte(mask, pixel.x, pixel.y)
-		inBounds := false
-		if top.cropped {
-			sx := pixel.x - top.tx
-			sy := pixel.y - top.ty
-			inBounds = sx >= top.compositeBounds[0] && sx < top.compositeBounds[2] &&
-				sy >= top.compositeBounds[1] && sy < top.compositeBounds[3]
-		} else {
-			inBounds = pixel.x >= top.compositeBounds[0] && pixel.x < top.compositeBounds[2] &&
-				pixel.y >= top.compositeBounds[1] && pixel.y < top.compositeBounds[3]
-		}
-		fmt.Fprintf(os.Stderr,
-			"SPLASH_SOFTMASK_TRACE target=(%d,%d) initial=%d ok=%t inCompositeBounds=%t hasBackdrop=%t backdropLum=%d\n",
-			pixel.x, pixel.y, initial, ok, inBounds, options.HasBackdrop, options.BackdropLum,
-		)
-	}
-}
-
-func traceSoftMaskPixel(kind string, dx, dy, sx, sy int, mode ColorMode, px []byte, alpha, value byte, options domainrenderer.SoftMaskOptions) {
-	c0, c1, c2, c3 := byte(0), byte(0), byte(0), byte(0)
-	if len(px) > 0 {
-		c0 = px[0]
-	}
-	if len(px) > 1 {
-		c1 = px[1]
-	}
-	if len(px) > 2 {
-		c2 = px[2]
-	}
-	if len(px) > 3 {
-		c3 = px[3]
-	}
-	rawLum := groupLuminosityByte(mode, px)
-	backdropLum := groupLuminosityByteWithBackdrop(mode, px, alpha, options)
-	fmt.Fprintf(os.Stderr,
-		"SPLASH_SOFTMASK_TRACE kind=%s dst=(%d,%d) src=(%d,%d) mode=%v px=(%d,%d,%d,%d) alpha=%d rawLum=%d backdropLum=%d final=%d\n",
-		kind, dx, dy, sx, sy, mode, c0, c1, c2, c3, alpha, rawLum, backdropLum, value,
-	)
-}
-
-func traceSoftMaskFinalPixels(pixels []aaLineTracePixel, mask *Bitmap) {
-	for _, pixel := range pixels {
-		value, ok := bitmapMonoByte(mask, pixel.x, pixel.y)
-		fmt.Fprintf(os.Stderr,
-			"SPLASH_SOFTMASK_TRACE target=(%d,%d) final=%d ok=%t\n",
-			pixel.x, pixel.y, value, ok,
-		)
-	}
-}
-
-func bitmapMonoByte(bitmap *Bitmap, x, y int) (byte, bool) {
-	if bitmap == nil || bitmap.data == nil || x < 0 || y < 0 || x >= bitmap.width || y >= bitmap.height {
-		return 0, false
-	}
-	bpp := bytesPerPixel(bitmap.mode)
-	if bpp <= 0 {
-		return 0, false
-	}
-	off := y*bitmap.rowSize + x*bpp
-	if off < 0 || off >= len(bitmap.data) {
-		return 0, false
-	}
-	return bitmap.data[off], true
 }
 
 func clipGroupByte(v int) byte {
@@ -1186,4 +1066,117 @@ func compositeSoftMaskBackgroundRGB(px []byte, alpha byte, c0, c1, c2 byte) {
 	px[0] = compositeBackdropComponent(px[0], alpha, c0)
 	px[1] = compositeBackdropComponent(px[1], alpha, c1)
 	px[2] = compositeBackdropComponent(px[2], alpha, c2)
+}
+
+// Bounded power-of-two byte buffer pool dedicated strictly to transient transparency
+// group bitmaps whose ownership begins in Begin*TransparencyGroup and ends in
+// PaintTransparencyGroup / EndTransparencyGroup / EndTransparencyGroupAsSoftMask*.
+// Buffers larger than maxPooledGroupBitmapBytes (16MB) are never pooled so 300 DPI
+// full-page buffers cannot bloat retained heap.
+const (
+	minPooledGroupBufBytes    = 4 << 10  // 4KB
+	maxPooledGroupBitmapBytes = 16 << 20 // 16MB
+	groupBufBucketCount       = 13       // 4KB .. 16MB (2^12 .. 2^24)
+)
+
+type pooledGroupSlice struct {
+	b []byte
+}
+
+var transientGroupBufPools [groupBufBucketCount]sync.Pool
+
+func groupBufBucketIndex(n int) (idx int, bucketCap int, ok bool) {
+	if n <= 0 || n > maxPooledGroupBitmapBytes {
+		return 0, 0, false
+	}
+	size := minPooledGroupBufBytes
+	for i := 0; i < groupBufBucketCount; i++ {
+		if n <= size {
+			return i, size, true
+		}
+		size <<= 1
+	}
+	return 0, 0, false
+}
+
+func acquireGroupBuf(n int, zero bool) []byte {
+	if n <= 0 {
+		return nil
+	}
+	idx, bucketCap, ok := groupBufBucketIndex(n)
+	if !ok {
+		return make([]byte, n)
+	}
+	if v := transientGroupBufPools[idx].Get(); v != nil {
+		ps := v.(*pooledGroupSlice)
+		if cap(ps.b) >= n {
+			buf := ps.b[:n]
+			if zero {
+				clear(buf)
+			}
+			return buf
+		}
+	}
+	return make([]byte, n, bucketCap)
+}
+
+func releaseGroupBuf(b []byte) {
+	c := cap(b)
+	if c < minPooledGroupBufBytes || c > maxPooledGroupBitmapBytes {
+		return
+	}
+	idx, bucketCap, ok := groupBufBucketIndex(c)
+	if !ok || c != bucketCap {
+		return
+	}
+	transientGroupBufPools[idx].Put(&pooledGroupSlice{b: b[:0]})
+}
+
+func acquireTransientGroupBitmap(width, height int, mode ColorMode, alpha bool, zeroData, zeroAlpha bool) *Bitmap {
+	bpp := bytesPerPixel(mode)
+	if width <= 0 || height <= 0 {
+		return &Bitmap{width: width, height: height, rowSize: width * bpp, mode: mode}
+	}
+	dataBytes, alphaBytes, ok := checkedBitmapBytes(width, height, bpp, alpha)
+	if !ok {
+		return &Bitmap{mode: mode}
+	}
+	b := &Bitmap{
+		width:   width,
+		height:  height,
+		rowSize: width * bpp,
+		mode:    mode,
+		data:    acquireGroupBuf(dataBytes, zeroData),
+	}
+	if alpha && alphaBytes > 0 {
+		b.alpha = acquireGroupBuf(alphaBytes, zeroAlpha)
+	}
+	return b
+}
+
+func cloneBitmapForKnockoutShape(src *Bitmap) *Bitmap {
+	if src == nil || src.width <= 0 || src.height <= 0 {
+		return nil
+	}
+	hasAlpha := src.alpha != nil
+	cp := acquireTransientGroupBitmap(src.width, src.height, src.mode, hasAlpha, false, false)
+	copy(cp.data, src.data)
+	if hasAlpha && cp.alpha != nil {
+		copy(cp.alpha, src.alpha)
+	}
+	return cp
+}
+
+func releaseTransientGroupBitmap(b *Bitmap) {
+	if b == nil {
+		return
+	}
+	if b.data != nil {
+		releaseGroupBuf(b.data)
+		b.data = nil
+	}
+	if b.alpha != nil {
+		releaseGroupBuf(b.alpha)
+		b.alpha = nil
+	}
 }

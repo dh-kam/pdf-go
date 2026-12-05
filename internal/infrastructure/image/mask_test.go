@@ -21,17 +21,18 @@ func TestApplyColorKeyMask_NilMaskAndColorModels(t *testing.T) {
 	mask := NewColorKeyMask([][2]uint8{{0, 20}, {0, 30}, {0, 40}}, 3)
 	masked, err := ApplyColorKeyMask(src, mask)
 	require.NoError(t, err)
-	out := masked.(*stdimage.RGBA)
+	out := masked.(*stdimage.NRGBA)
 
-	assert.Equal(t, uint8(0), out.RGBAAt(0, 0).A)
-	assert.Equal(t, uint8(255), out.RGBAAt(1, 0).A)
+	assert.Equal(t, uint8(0), out.NRGBAAt(0, 0).A)
+	assert.Equal(t, uint8(10), out.NRGBAAt(0, 0).R)
+	assert.Equal(t, uint8(255), out.NRGBAAt(1, 0).A)
 
 	gray := stdimage.NewGray(stdimage.Rect(0, 0, 1, 1))
 	gray.SetGray(0, 0, color.Gray{Y: 7})
 	grayMask := NewColorKeyMask([][2]uint8{{0, 10}}, 1)
 	grayOut, err := ApplyColorKeyMask(gray, grayMask)
 	require.NoError(t, err)
-	assert.Equal(t, uint8(0), grayOut.(*stdimage.RGBA).RGBAAt(0, 0).A)
+	assert.Equal(t, uint8(0), grayOut.(*stdimage.NRGBA).NRGBAAt(0, 0).A)
 
 	ycbcr := stdimage.NewYCbCr(stdimage.Rect(0, 0, 1, 1), stdimage.YCbCrSubsampleRatio444)
 	ycbcr.Y[0] = 16
@@ -40,7 +41,7 @@ func TestApplyColorKeyMask_NilMaskAndColorModels(t *testing.T) {
 	ycbcrMask := NewColorKeyMask([][2]uint8{{0, 20}, {0, 20}, {0, 20}}, 3)
 	ycbcrOut, err := ApplyColorKeyMask(ycbcr, ycbcrMask)
 	require.NoError(t, err)
-	assert.Equal(t, uint8(0), ycbcrOut.(*stdimage.RGBA).RGBAAt(0, 0).A)
+	assert.Equal(t, uint8(0), ycbcrOut.(*stdimage.NRGBA).NRGBAAt(0, 0).A)
 }
 
 func TestApplyColorKeyMask_UnsupportedPixelFallsBack(t *testing.T) {
@@ -63,7 +64,10 @@ func TestDecodeMaskData_OutOfRangeByteFallback(t *testing.T) {
 
 	invertedMask, err := DecodeMaskData([]byte{0x80}, 9, 1, 1, true)
 	require.NoError(t, err)
+	assert.False(t, invertedMask.IsInverted(), "DecodeMaskData already bakes polarity into pixel values")
 	inverted := invertedMask.Image().(*stdimage.Gray)
+	assert.Equal(t, uint8(255), inverted.GrayAt(0, 0).Y)
+	assert.Equal(t, uint8(0), inverted.GrayAt(1, 0).Y)
 	assert.Equal(t, uint8(0), inverted.GrayAt(8, 0).Y)
 
 	_, err = DecodeMaskData([]byte{0x80}, 8, 1, 8, false)

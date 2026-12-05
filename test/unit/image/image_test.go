@@ -165,9 +165,10 @@ func TestDecodeMaskData_Inverted(t *testing.T) {
 
 	img := mask.Image().(*stdimage.Gray)
 	assert.NotNil(t, img)
-	assert.True(t, mask.IsInverted())
+	// DecodeMaskData bakes polarity into pixels; BitmapMask.inverted stays false.
+	assert.False(t, mask.IsInverted())
 
-	// With inverted, 1 bits = 255 (opaque)
+	// With inverted decode input, 1 bits = 255 (opaque)
 	assert.Equal(t, uint8(255), img.GrayAt(0, 0).Y)
 	assert.Equal(t, uint8(255), img.GrayAt(7, 0).Y)
 }

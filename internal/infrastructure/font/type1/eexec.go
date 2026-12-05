@@ -108,6 +108,45 @@ type CharStringDecoder struct {
 	othersubrArgs []float64 // args returned by callothersubr for pop
 	flexActive    bool      // true when in flex sequence (between othersubr 1 and 0)
 	flexCoords    []float64 // accumulated flex coordinates from rmoveto during flex
+	countOnly     bool
+	commandCount  int
+}
+
+func (d *CharStringDecoder) initStack() {
+	// Stack slice is initialized by caller (stack-allocated [16]float64 in hot paths)
+	// to avoid self-referential struct pointers that force heap escape.
+}
+
+func (d *CharStringDecoder) clearStack() {
+	if d.stack != nil {
+		d.stack = d.stack[:0]
+	}
+}
+
+func (d *CharStringDecoder) emitCommand(cmd Command) {
+	if d.countOnly {
+		d.commandCount++
+		return
+	}
+	d.commands = append(d.commands, cmd)
+}
+
+func (d *CharStringDecoder) countCommands() int {
+	d.initStack()
+	for d.pos < len(d.data) {
+		cmd, ok, err := d.nextCommandValue()
+		if err != nil {
+			return 0
+		}
+		if !ok {
+			continue
+		}
+		d.commandCount++
+		if cmd.Type == CmdEndChar || cmd.Type == CmdReturn {
+			break
+		}
+	}
+	return d.commandCount
 }
 
 // NewCharStringDecoder creates a CharString decoder.
@@ -129,15 +168,16 @@ func NewCharStringDecoderWithSubrs(data []byte, subrs [][]byte) *CharStringDecod
 
 // Decode decodes a Type1 CharString into commands and tracks width/LSB.
 func (d *CharStringDecoder) Decode() ([]Command, error) {
+	d.initStack()
 	for d.pos < len(d.data) {
-		cmd, err := d.nextCommand()
+		cmd, ok, err := d.nextCommandValue()
 		if err != nil {
 			return nil, err
 		}
-		if cmd == nil {
+		if !ok {
 			continue
 		}
-		d.commands = append(d.commands, *cmd)
+		d.commands = append(d.commands, cmd)
 		if cmd.Type == CmdEndChar || cmd.Type == CmdReturn {
 			break
 		}
@@ -161,8 +201,16 @@ func (d *CharStringDecoder) LSB() float64 {
 }
 
 func (d *CharStringDecoder) nextCommand() (*Command, error) {
+	cmd, ok, err := d.nextCommandValue()
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &cmd, nil
+}
+
+func (d *CharStringDecoder) nextCommandValue() (Command, bool, error) {
 	if d.pos >= len(d.data) {
-		return nil, nil
+		return Command{}, false, nil
 	}
 
 	b0 := d.data[d.pos]
@@ -170,7 +218,7 @@ func (d *CharStringDecoder) nextCommand() (*Command, error) {
 
 	if b0 == 12 {
 		if d.pos >= len(d.data) {
-			return nil, fmt.Errorf("incomplete escape sequence")
+			return Command{}, false, fmt.Errorf("incomplete escape sequence")
 		}
 		b1 := d.data[d.pos]
 		d.pos++
@@ -179,110 +227,128 @@ func (d *CharStringDecoder) nextCommand() (*Command, error) {
 
 	if b0 < 32 {
 		if b0 == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		return d.readCommand(CommandType(b0))
 	}
 
 	if b0 == 255 {
 		if d.pos+4 > len(d.data) {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		val := int32(d.data[d.pos])<<24 | int32(d.data[d.pos+1])<<16 |
 			int32(d.data[d.pos+2])<<8 | int32(d.data[d.pos+3])
 		d.pos += 4
 		d.stack = append(d.stack, float64(val)/65536.0)
-		return nil, nil
+		return Command{}, false, nil
 	}
 
 	if b0 >= 247 && b0 <= 250 {
 		if d.pos >= len(d.data) {
-			return nil, fmt.Errorf("incomplete integer encoding")
+			return Command{}, false, fmt.Errorf("incomplete integer encoding")
 		}
 		b1 := d.data[d.pos]
 		d.pos++
 		val := float64((int32(b0)-247)*256 + int32(b1) + 108)
 		d.stack = append(d.stack, val)
-		return nil, nil
+		return Command{}, false, nil
 	}
 
 	if b0 >= 251 && b0 <= 254 {
 		if d.pos >= len(d.data) {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		b1 := d.data[d.pos]
 		d.pos++
 		val := float64(-((int32(b0) - 251) * 256) - int32(b1) - 108)
 		d.stack = append(d.stack, val)
-		return nil, nil
+		return Command{}, false, nil
 	}
 
 	if b0 >= 32 {
 		d.stack = append(d.stack, float64(int32(b0)-139))
 	}
 
-	return nil, nil
+	return Command{}, false, nil
 }
 
-func (d *CharStringDecoder) readCommand(cmd CommandType) (*Command, error) {
+func (d *CharStringDecoder) pop1() (float64, bool) {
+	n := len(d.stack)
+	if n < 1 {
+		return 0, false
+	}
+	v := d.stack[n-1]
+	d.stack = d.stack[:n-1]
+	return v, true
+}
+
+func (d *CharStringDecoder) pop2() (float64, float64, bool) {
+	n := len(d.stack)
+	if n < 2 {
+		return 0, 0, false
+	}
+	a, b := d.stack[n-2], d.stack[n-1]
+	d.stack = d.stack[:n-2]
+	return a, b, true
+}
+
+func (d *CharStringDecoder) readCommand(cmd CommandType) (Command, bool, error) {
 	switch cmd {
 	case CmdHStem, CmdVStem, CmdHStemHM, CmdVStemHM, CmdHintmask, CmdCntrmask:
-		d.stack = nil
-		return nil, nil
+		d.clearStack()
+		return Command{}, false, nil
 
 	case CmdClosePath:
-		d.stack = nil
-		return &Command{Type: cmd}, nil
+		d.clearStack()
+		return Command{Type: cmd}, true, nil
 
 	case CmdReturn:
-		// return: resume calling charstring. Stack is preserved (shared).
-		// Return a sentinel command so Decode() in subroutines can stop here.
-		return &Command{Type: CmdReturn}, nil
+		return Command{Type: CmdReturn}, true, nil
 
 	case CmdEndChar:
-		// Ignore trailing operators and clear the temporary stack.
-		d.stack = nil
-		return &Command{Type: cmd}, nil
+		d.clearStack()
+		return Command{Type: cmd}, true, nil
 
 	case CmdDiv:
-		if len(d.stack) < 2 {
-			return nil, nil
+		a, b, ok := d.pop2()
+		if !ok {
+			return Command{}, false, nil
 		}
-		b := d.pop(2)
-		d.stack = append(d.stack, b[0]/b[1])
-		return nil, nil
+		d.stack = append(d.stack, a/b)
+		return Command{}, false, nil
 
 	case CmdCallSubr:
-		if len(d.stack) < 1 {
-			return nil, nil
+		v, ok := d.pop1()
+		if !ok {
+			return Command{}, false, nil
 		}
-		idx := int(d.pop(1)[0])
+		idx := int(v)
 		if idx >= 0 && idx < len(d.subrs) && d.subrs[idx] != nil {
 			if d.depth >= 8 {
-				return nil, nil
+				return Command{}, false, nil
 			}
 			d.depth++
 			sub := NewCharStringDecoderWithSubrs(d.subrs[idx], d.subrs)
 			sub.depth = d.depth
-			sub.stack = d.stack // share operand stack
+			sub.stack = d.stack
 			sub.width = d.width
 			sub.lsb = d.lsb
 			sub.othersubrArgs = d.othersubrArgs
 			sub.flexActive = d.flexActive
 			sub.flexCoords = d.flexCoords
+			sub.countOnly = d.countOnly
 			subCommands, err := sub.Decode()
 			if err != nil {
 				d.depth--
-				return nil, nil
+				return Command{}, false, nil
 			}
-			// Filter out CmdReturn from subroutine commands
 			for _, sc := range subCommands {
 				if sc.Type == CmdReturn {
 					continue
 				}
-				d.commands = append(d.commands, sc)
+				d.emitCommand(sc)
 			}
-			d.stack = sub.stack // recover stack state
+			d.stack = sub.stack
 			d.width = sub.width
 			d.lsb = sub.lsb
 			d.othersubrArgs = sub.othersubrArgs
@@ -290,127 +356,176 @@ func (d *CharStringDecoder) readCommand(cmd CommandType) (*Command, error) {
 			d.flexCoords = sub.flexCoords
 			d.depth--
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdRMoveto:
-		args := d.pop(2)
-		if len(args) == 0 {
-			return nil, nil
+		dx, dy, ok := d.pop2()
+		if !ok {
+			return Command{}, false, nil
 		}
 		if d.flexActive {
-			// During flex, rmoveto coordinates are accumulated, not emitted
-			d.flexCoords = append(d.flexCoords, args[0], args[1])
-			return nil, nil
+			d.flexCoords = append(d.flexCoords, dx, dy)
+			return Command{}, false, nil
 		}
-		return &Command{Type: CmdRMoveto, Args: args}, nil
+		if d.countOnly {
+			return Command{Type: CmdRMoveto}, true, nil
+		}
+		return Command{Type: CmdRMoveto, Args: []float64{dx, dy}}, true, nil
 
 	case CmdHMoveto:
-		args := d.pop(1)
-		if len(args) == 0 {
-			return nil, nil
+		dx, ok := d.pop1()
+		if !ok {
+			return Command{}, false, nil
 		}
 		if d.flexActive {
-			d.flexCoords = append(d.flexCoords, args[0], 0)
-			return nil, nil
+			d.flexCoords = append(d.flexCoords, dx, 0)
+			return Command{}, false, nil
 		}
-		return &Command{Type: CmdRMoveto, Args: []float64{args[0], 0}}, nil
+		if d.countOnly {
+			return Command{Type: CmdRMoveto}, true, nil
+		}
+		return Command{Type: CmdRMoveto, Args: []float64{dx, 0}}, true, nil
 
 	case CmdVMoveto:
-		args := d.pop(1)
-		if len(args) == 0 {
-			return nil, nil
+		dy, ok := d.pop1()
+		if !ok {
+			return Command{}, false, nil
 		}
 		if d.flexActive {
-			d.flexCoords = append(d.flexCoords, 0, args[0])
-			return nil, nil
+			d.flexCoords = append(d.flexCoords, 0, dy)
+			return Command{}, false, nil
 		}
-		return &Command{Type: CmdRMoveto, Args: []float64{0, args[0]}}, nil
+		if d.countOnly {
+			return Command{Type: CmdRMoveto}, true, nil
+		}
+		return Command{Type: CmdRMoveto, Args: []float64{0, dy}}, true, nil
 
 	case CmdRLineto:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			d.commandCount += n / 2
+			return Command{}, false, nil
+		}
 		args := d.popAll()
 		if len(args) == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		for i := 0; i+1 < len(args); i += 2 {
 			d.commands = append(d.commands, Command{Type: CmdRLineto, Args: args[i : i+2]})
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdHlineto:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			d.commandCount += n
+			return Command{}, false, nil
+		}
 		args := d.consumeAlternatingHL()
 		if len(args) == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		for i := 0; i < len(args); i += 2 {
 			d.commands = append(d.commands, Command{Type: CmdRLineto, Args: args[i : i+2]})
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdVlineto:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			d.commandCount += n
+			return Command{}, false, nil
+		}
 		args := d.consumeAlternatingVL()
 		if len(args) == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		for i := 0; i < len(args); i += 2 {
 			d.commands = append(d.commands, Command{Type: CmdRLineto, Args: args[i : i+2]})
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdRRCurveto:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			d.commandCount += n / 6
+			return Command{}, false, nil
+		}
 		args := d.popAll()
 		if len(args) == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
 		for i := 0; i+5 < len(args); i += 6 {
-			cmd := Command{Type: CmdRRCurveto, Args: args[i : i+6]}
-			d.commands = append(d.commands, cmd)
+			d.commands = append(d.commands, Command{Type: CmdRRCurveto, Args: args[i : i+6]})
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdRCurveline:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			if n < 8 {
+				d.commandCount += n / 2
+			} else {
+				d.commandCount += 2
+			}
+			return Command{}, false, nil
+		}
 		args := d.popAll()
 		if len(args) < 8 {
-			return fallbackLineCommands(d, args), nil
+			fallbackLineCommands(d, args)
+			return Command{}, false, nil
 		}
-		d.commands = append(d.commands, Command{
-			Type: CmdRRCurveto,
-			Args: args[:6],
-		})
-		d.commands = append(d.commands, Command{
-			Type: CmdRLineto,
-			Args: args[6:8],
-		})
-		return nil, nil
+		d.commands = append(d.commands, Command{Type: CmdRRCurveto, Args: args[:6]})
+		d.commands = append(d.commands, Command{Type: CmdRLineto, Args: args[6:8]})
+		return Command{}, false, nil
 
 	case CmdRLinecurve:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			if n >= 10 {
+				d.commandCount += 3
+			} else {
+				d.commandCount += n / 2
+			}
+			return Command{}, false, nil
+		}
 		args := d.popAll()
 		if len(args) < 8 {
-			return fallbackLineCommands(d, args), nil
+			fallbackLineCommands(d, args)
+			return Command{}, false, nil
 		}
 		if len(args) >= 10 {
-			d.commands = append(d.commands, Command{
-				Type: CmdRLineto,
-				Args: args[:2],
-			})
-			d.commands = append(d.commands, Command{
-				Type: CmdRLineto,
-				Args: args[2:4],
-			})
-			d.commands = append(d.commands, Command{
-				Type: CmdRRCurveto,
-				Args: args[4:],
-			})
+			d.commands = append(d.commands, Command{Type: CmdRLineto, Args: args[:2]})
+			d.commands = append(d.commands, Command{Type: CmdRLineto, Args: args[2:4]})
+			d.commands = append(d.commands, Command{Type: CmdRRCurveto, Args: args[4:]})
 		} else {
-			return fallbackLineCommands(d, args), nil
+			fallbackLineCommands(d, args)
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdVVCurveto:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			if n > 0 {
+				i := 0
+				if n%4 == 1 {
+					i = 1
+				}
+				d.commandCount += (n - i) / 4
+			}
+			return Command{}, false, nil
+		}
 		args := d.popAll()
 		if len(args) == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
-		// vvcurveto: [dx1] dya dxb dyb dyc ...
 		i := 0
 		dx1Extra := 0.0
 		if len(args)%4 == 1 {
@@ -430,14 +545,25 @@ func (d *CharStringDecoder) readCommand(cmd CommandType) (*Command, error) {
 			dx1Extra = 0
 			i += 4
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdHHCurveto:
+		if d.countOnly {
+			n := len(d.stack)
+			d.clearStack()
+			if n > 0 {
+				i := 0
+				if n%4 == 1 {
+					i = 1
+				}
+				d.commandCount += (n - i) / 4
+			}
+			return Command{}, false, nil
+		}
 		args := d.popAll()
 		if len(args) == 0 {
-			return nil, nil
+			return Command{}, false, nil
 		}
-		// hhcurveto: [dy1] dxa dxb dyb dxc ...
 		i := 0
 		dy1Extra := 0.0
 		if len(args)%4 == 1 {
@@ -457,102 +583,106 @@ func (d *CharStringDecoder) readCommand(cmd CommandType) (*Command, error) {
 			dy1Extra = 0
 			i += 4
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdSbw:
-		// sbw: sbx sby wx wy sbw
-		vals := d.popAll()
-		if len(vals) < 4 {
-			return nil, nil
+		if len(d.stack) < 4 {
+			d.clearStack()
+			return Command{}, false, nil
 		}
-		sbx := vals[0]
-		sby := vals[1]
-		wx := vals[2]
+		sbx := d.stack[0]
+		sby := d.stack[1]
+		wx := d.stack[2]
 		d.lsb = sbx
 		d.width = wx
-		d.stack = nil
-		return &Command{Type: CmdRMoveto, Args: []float64{sbx, sby}}, nil
+		d.clearStack()
+		if d.countOnly {
+			return Command{Type: CmdRMoveto}, true, nil
+		}
+		return Command{Type: CmdRMoveto, Args: []float64{sbx, sby}}, true, nil
 
 	case CmdHsbw:
-		vals := d.pop(2)
-		if len(vals) < 2 {
-			return nil, nil
+		sbx, wx, ok := d.pop2()
+		if !ok {
+			return Command{}, false, nil
 		}
-		d.lsb = vals[0]
-		d.width = vals[1]
-		d.stack = nil
-		return &Command{Type: CmdRMoveto, Args: []float64{vals[0], 0}}, nil
+		d.lsb = sbx
+		d.width = wx
+		d.clearStack()
+		if d.countOnly {
+			return Command{Type: CmdRMoveto}, true, nil
+		}
+		return Command{Type: CmdRMoveto, Args: []float64{sbx, 0}}, true, nil
 
 	case CmdCallothersubr:
-		// callothersubr: arg1 ... argn n othersubr# callothersubr
-		// Stack: ... args n subrIdx
 		if len(d.stack) < 2 {
-			d.stack = nil
-			return nil, nil
+			d.clearStack()
+			return Command{}, false, nil
 		}
 		othersubrIdx := int(d.stack[len(d.stack)-1])
 		nArgs := int(d.stack[len(d.stack)-2])
 		d.stack = d.stack[:len(d.stack)-2]
 
+		if nArgs < 0 {
+			nArgs = 0
+		}
 		if nArgs > len(d.stack) {
 			nArgs = len(d.stack)
 		}
-		args := make([]float64, nArgs)
+		var argsBuf [8]float64
+		var args []float64
 		if nArgs > 0 {
+			if nArgs <= len(argsBuf) {
+				args = argsBuf[:nArgs]
+			} else {
+				args = make([]float64, nArgs)
+			}
 			copy(args, d.stack[len(d.stack)-nArgs:])
 			d.stack = d.stack[:len(d.stack)-nArgs]
 		}
 
 		switch othersubrIdx {
 		case 0:
-			// Flex end: args=[flexDepth, finalX, finalY]
-			// The 7 flex coordinate pairs were collected in flexCoords via rmoveto calls.
-			// Emit 2 curveto commands from the collected coordinates.
 			d.flexActive = false
 			fc := d.flexCoords
 			if len(fc) >= 14 {
-				// fc[0:2] = reference point displacement (skip)
-				// fc[2:4] through fc[12:14] = 6 relative displacements for 2 curves
-				d.commands = append(d.commands, Command{
-					Type: CmdRRCurveto,
-					Args: []float64{fc[2], fc[3], fc[4], fc[5], fc[6], fc[7]},
-				})
-				d.commands = append(d.commands, Command{
-					Type: CmdRRCurveto,
-					Args: []float64{fc[8], fc[9], fc[10], fc[11], fc[12], fc[13]},
-				})
+				if d.countOnly {
+					d.commandCount += 2
+				} else {
+					d.commands = append(d.commands, Command{
+						Type: CmdRRCurveto,
+						Args: []float64{fc[2], fc[3], fc[4], fc[5], fc[6], fc[7]},
+					})
+					d.commands = append(d.commands, Command{
+						Type: CmdRRCurveto,
+						Args: []float64{fc[8], fc[9], fc[10], fc[11], fc[12], fc[13]},
+					})
+				}
 			}
-			d.flexCoords = nil
-			// Push finalX, finalY for subsequent pop calls
+			d.flexCoords = d.flexCoords[:0]
 			if len(args) >= 3 {
-				d.othersubrArgs = []float64{args[1], args[2]}
+				d.othersubrArgs = append(d.othersubrArgs[:0], args[1], args[2])
 			} else {
-				d.othersubrArgs = []float64{0, 0}
+				d.othersubrArgs = append(d.othersubrArgs[:0], 0, 0)
 			}
 		case 1:
-			// Flex start: begin accumulating flex coordinates
 			d.flexActive = true
-			d.flexCoords = make([]float64, 0, 16)
-			d.othersubrArgs = nil
+			d.flexCoords = d.flexCoords[:0]
+			d.othersubrArgs = d.othersubrArgs[:0]
 		case 2:
-			// Flex midpoint: push 0 for subsequent pop (setcurrentpoint)
-			d.othersubrArgs = []float64{0}
+			d.othersubrArgs = append(d.othersubrArgs[:0], 0)
 		case 3:
-			// Hint replacement: push 1 for pop
 			if nArgs > 0 {
-				d.othersubrArgs = []float64{args[0]}
+				d.othersubrArgs = append(d.othersubrArgs[:0], args[0])
 			} else {
-				d.othersubrArgs = []float64{1}
+				d.othersubrArgs = append(d.othersubrArgs[:0], 1)
 			}
 		default:
-			// Unknown othersubr: push args for subsequent pops
-			d.othersubrArgs = make([]float64, nArgs)
-			copy(d.othersubrArgs, args)
+			d.othersubrArgs = append(d.othersubrArgs[:0], args...)
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdPop:
-		// Pop a value placed by callothersubr
 		if len(d.othersubrArgs) > 0 {
 			val := d.othersubrArgs[0]
 			d.othersubrArgs = d.othersubrArgs[1:]
@@ -560,64 +690,58 @@ func (d *CharStringDecoder) readCommand(cmd CommandType) (*Command, error) {
 		} else {
 			d.stack = append(d.stack, 0)
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdSeac:
-		// seac: asb adx ady bchar achar seac (composite character)
-		// For now, just handle width and ignore the composition.
-		d.stack = nil
-		return &Command{Type: CmdEndChar}, nil
+		d.clearStack()
+		return Command{Type: CmdEndChar}, true, nil
 
 	case CmdDotSection, CmdVStem3, CmdHStem3, CmdHStem4, CmdVStem4:
-		// Hint operators - ignore for rendering
-		d.stack = nil
-		return nil, nil
+		d.clearStack()
+		return Command{}, false, nil
 
 	case CmdDup:
 		if len(d.stack) > 0 {
 			d.stack = append(d.stack, d.stack[len(d.stack)-1])
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdExch:
 		if len(d.stack) >= 2 {
 			n := len(d.stack)
 			d.stack[n-1], d.stack[n-2] = d.stack[n-2], d.stack[n-1]
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdDrop:
 		if len(d.stack) > 0 {
 			d.stack = d.stack[:len(d.stack)-1]
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdAdd:
-		if len(d.stack) >= 2 {
-			b := d.pop(2)
-			d.stack = append(d.stack, b[0]+b[1])
+		if a, b, ok := d.pop2(); ok {
+			d.stack = append(d.stack, a+b)
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdSub:
-		if len(d.stack) >= 2 {
-			b := d.pop(2)
-			d.stack = append(d.stack, b[0]-b[1])
+		if a, b, ok := d.pop2(); ok {
+			d.stack = append(d.stack, a-b)
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdMul:
-		if len(d.stack) >= 2 {
-			b := d.pop(2)
-			d.stack = append(d.stack, b[0]*b[1])
+		if a, b, ok := d.pop2(); ok {
+			d.stack = append(d.stack, a*b)
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdNeg:
 		if len(d.stack) > 0 {
 			d.stack[len(d.stack)-1] = -d.stack[len(d.stack)-1]
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	case CmdAbs:
 		if len(d.stack) > 0 {
@@ -626,27 +750,24 @@ func (d *CharStringDecoder) readCommand(cmd CommandType) (*Command, error) {
 				d.stack[len(d.stack)-1] = -v
 			}
 		}
-		return nil, nil
+		return Command{}, false, nil
 
 	default:
-		// Unknown operators: clear the stack to avoid garbage accumulation
-		d.stack = nil
-		return nil, nil
+		d.clearStack()
+		return Command{}, false, nil
 	}
 }
 
-func fallbackLineCommands(d *CharStringDecoder, args []float64) *Command {
+func fallbackLineCommands(d *CharStringDecoder, args []float64) {
 	if len(args) < 2 {
-		return nil
+		return
 	}
-
 	for i := 0; i+1 < len(args); i += 2 {
 		d.commands = append(d.commands, Command{
 			Type: CmdRLineto,
 			Args: []float64{args[i], args[i+1]},
 		})
 	}
-	return nil
 }
 
 func (d *CharStringDecoder) pop(n int) []float64 {
@@ -660,14 +781,17 @@ func (d *CharStringDecoder) pop(n int) []float64 {
 }
 
 func (d *CharStringDecoder) popAll() []float64 {
-	args := d.stack
-	d.stack = nil
+	if len(d.stack) == 0 {
+		return nil
+	}
+	args := append([]float64(nil), d.stack...)
+	d.stack = d.stack[:0]
 	return args
 }
 
 func (d *CharStringDecoder) consumeAlternatingHL() []float64 {
 	vals := d.stack
-	d.stack = nil
+	d.stack = d.stack[:0]
 	if len(vals) == 0 {
 		return nil
 	}
@@ -684,7 +808,7 @@ func (d *CharStringDecoder) consumeAlternatingHL() []float64 {
 
 func (d *CharStringDecoder) consumeAlternatingVL() []float64 {
 	vals := d.stack
-	d.stack = nil
+	d.stack = d.stack[:0]
 	if len(vals) == 0 {
 		return nil
 	}

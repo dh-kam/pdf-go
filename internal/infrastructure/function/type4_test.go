@@ -167,15 +167,15 @@ func TestPostScriptFunction_Conditional(t *testing.T) {
 	domain := []float64{0.0, 1.0}
 	rng := []float64{0.0, 1.0}
 	ops := []postscript.Operator{
-		0.5,  // x 0.5
-		"lt", // (x<0.5)
-		7.0,  // (x<0.5) 7
-		"jz", // jump to 7 if x >= 0.5
-		0.0,  // push 0
-		9.0,  // 0 9
-		"j",  // unconditional jump to 9 (skip the 1)
-		1.0,  // push 1 (position 7)
-		// position 9: stack has result
+		0.5,  // 0: x 0.5
+		"lt", // 1: (x<0.5)
+		7.0,  // 2: jump target for false branch
+		"jz", // 3: jump to 7 if x >= 0.5
+		0.0,  // 4: push 0
+		8.0,  // 5: past-end exit sentinel (== len)
+		"j",  // 6: unconditional jump to 8 (skip the 1)
+		1.0,  // 7: push 1
+		// 8: past-end halt; stack has result
 	}
 
 	fn, err := NewPostScriptFunction(domain, rng, ops)

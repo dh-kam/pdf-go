@@ -1,17 +1,12 @@
 package splash
 
 import (
-	"fmt"
-	"os"
-
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
 
 // axialDegenerateEpsilon guards the axis length-squared against zero
 // (Splash.cc::univariateShadedFill / shadedFill driver path, Splash.cc:6240).
 const axialDegenerateEpsilon = 1e-20
-
-var axialTracePixels = parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_AXIAL_PIXEL_TRACE"))
 
 // AxialShader implements Pattern for PDF Shading Type 2 (axial), evaluated by
 // the generic shaded-fill driver at Splash.cc:6240 (PDF 1.7 §8.7.4.5.3).
@@ -118,10 +113,6 @@ func (s *AxialShader) GetColor(x, y int, c *Color) bool {
 	}
 	funcT := s.T0 + t*(s.T1-s.T0)
 	*c = s.Func(funcT)
-	if shouldTraceAxialPixel(x, y) {
-		fmt.Fprintf(os.Stderr, "SPLASH_AXIAL_PIXEL_TRACE name=%s x=%d y=%d fx=%.17g fy=%.17g s=%.17g t=%.17g color=(%d,%d,%d)\n",
-			s.DebugName, x, y, fx, fy, t, funcT, c[0], c[1], c[2])
-	}
 	return true
 }
 
@@ -151,15 +142,6 @@ func (s *AxialShader) IsStatic() bool { return false }
 // IsCMYK reports whether the pattern emits CMYK colors (SplashPattern.h:57).
 func (s *AxialShader) IsCMYK() bool {
 	return s.Mode == ModeCMYK8 || s.Mode == ModeDeviceN8
-}
-
-func shouldTraceAxialPixel(x, y int) bool {
-	for _, pixel := range axialTracePixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
 }
 
 // FillAxialShading installs s as the fill pattern and runs the shaded-fill driver (Splash.cc:6240).

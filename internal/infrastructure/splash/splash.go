@@ -44,13 +44,6 @@ type Splash struct {
 	// disableClipScannerYFloorSnapOnce keeps a just-painted fill path's AA scanner
 	// phase consistent when the identical path is immediately reused as a clip.
 	disableClipScannerYFloorSnapOnce bool
-	// debugStrokeIndex carries the canvas stroke ordinal into debug-only trace
-	// hooks without affecting normal rendering.
-	debugStrokeIndex int
-	// debugFillIndex carries the canvas fill ordinal into debug-only trace hooks.
-	debugFillIndex int
-	// debugPaintContext carries the active PDF operator path for trace hooks.
-	debugPaintContext string
 	// groupStack holds saved per-group bitmaps + composite parameters for the
 	// transparency-group stack (Splash.cc:5021-5254 + PDF spec 11.4.7).
 	groupStack []*groupState
@@ -70,11 +63,9 @@ func New(b *Bitmap, vectorAA bool) (*Splash, error) {
 		return nil, ErrBadArg
 	}
 	s := &Splash{
-		bitmap:           b,
-		vectorAA:         vectorAA,
-		aaGamma:          AAGamma(),
-		debugStrokeIndex: -1,
-		debugFillIndex:   -1,
+		bitmap:   b,
+		vectorAA: vectorAA,
+		aaGamma:  AAGamma(),
 		state: &state{
 			matrix:             [6]float64{1, 0, 0, 1, 0, 0},
 			fillAlpha:          1,
@@ -112,6 +103,12 @@ func (s *Splash) SetFillAlpha(a float64) {
 		a *= s.state.patternFillAlpha
 	}
 	s.state.fillAlpha = a
+	if len(s.groupStack) > 0 {
+		top := s.groupStack[len(s.groupStack)-1]
+		if a < top.knockoutOpacity {
+			top.knockoutOpacity = a
+		}
+	}
 }
 
 // SetStrokeAlpha sets the stroke alpha in [0,1] (Splash.cc:1688).
@@ -120,6 +117,12 @@ func (s *Splash) SetStrokeAlpha(a float64) {
 		a *= s.state.patternStrokeAlpha
 	}
 	s.state.strokeAlpha = a
+	if len(s.groupStack) > 0 {
+		top := s.groupStack[len(s.groupStack)-1]
+		if a < top.knockoutOpacity {
+			top.knockoutOpacity = a
+		}
+	}
 }
 
 // SetPatternAlpha enables Poppler's pattern opacity multiplication mode

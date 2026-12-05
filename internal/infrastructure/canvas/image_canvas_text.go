@@ -292,7 +292,7 @@ func (c *ImageCanvas) renderGlyphPath(glyphPath *entity.GlyphPath, x, y float64,
 	}
 
 	dstRect := image.Rect(int(clampedMinX), int(clampedMinY), int(clampedMaxX), int(clampedMaxY))
-	mask := c.activeGlyphRasterStrategy().RasterizeGlyphMask(drawCmds, dstRect, originCanvasX, originCanvasY, textGlyphSupersampleFactorForDebug())
+	mask := c.activeGlyphRasterStrategy().RasterizeGlyphMask(drawCmds, dstRect, originCanvasX, originCanvasY, 2)
 	draw.DrawMask(c.img, dstRect, &image.Uniform{C: fillColor}, image.Point{}, mask, image.Point{}, draw.Over)
 }
 

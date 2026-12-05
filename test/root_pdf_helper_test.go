@@ -2,18 +2,24 @@ package test
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 )
 
-const rootTestPDF = "/workspace/pdf-reader/go-pdf/test.pdf"
-
 func rootTestPDFPath(t *testing.T) string {
 	t.Helper()
-	if _, err := os.Stat(rootTestPDF); err != nil {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to resolve current test file via runtime.Caller")
+	}
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), ".."))
+	pdfPath := filepath.Join(repoRoot, "test.pdf")
+	if _, err := os.Stat(pdfPath); err != nil {
 		if os.IsNotExist(err) {
-			t.Skipf("root debug fixture is absent: %s", rootTestPDF)
+			t.Skipf("root debug fixture is absent: %s", pdfPath)
 		}
 		t.Fatalf("stat root debug fixture: %v", err)
 	}
-	return rootTestPDF
+	return pdfPath
 }

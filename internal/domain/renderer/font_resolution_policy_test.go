@@ -1,6 +1,7 @@
 package renderer
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -80,25 +81,6 @@ func TestWrapCIDFontType0CWithCIDToGIDMap_DefaultKeepsRawCIDGlyphIDs(t *testing.
 	assert.Equal(t, uint32(3296), glyph)
 }
 
-func TestWrapCIDFontType0CWithCIDToGIDMap_DebugGateEnablesMap(t *testing.T) {
-	t.Setenv("PDF_DEBUG_CIDTYPE0C_CIDTOGID_MAP", "1")
-	eval := NewEvaluator(nil)
-	font := &cidToGIDMapTestFont{
-		glyphRenderTestFont: &glyphRenderTestFont{
-			name:    "RawCIDType0C",
-			charMap: map[uint32]uint32{3296: 3296},
-		},
-		cidToGID: map[uint32]uint32{3296: 22},
-	}
-
-	wrapped := eval.wrapCIDFontType0CWithCIDToGIDMap(font)
-
-	require.IsType(t, &cidToGIDMappedFont{}, wrapped)
-	glyph, err := wrapped.CharCodeToGlyph(3296)
-	require.NoError(t, err)
-	assert.Equal(t, uint32(22), glyph)
-}
-
 func TestDefaultFontCandidateResolver_Type3ReturnsFont(t *testing.T) {
 	eval := NewEvaluator(nil)
 	resolved := defaultFontCandidateResolver{}.ResolveCandidate(eval, entity.NewDict(), "Type3", "Type3Font", nil, assert.AnError)
@@ -112,4 +94,42 @@ type cidToGIDMapTestFont struct {
 
 func (f *cidToGIDMapTestFont) CIDToGIDMap() (map[uint32]uint32, bool) {
 	return f.cidToGID, len(f.cidToGID) > 0
+}
+
+func TestSharedEmbeddedFontCache_ReusesAcrossEvaluatorsConcurrently(t *testing.T) {
+	minimalType1 := []byte(`%!PS-AdobeFont-1.0: SharedTestFont 001.001
+/FontName /SharedTestFont def
+/FontInfo 2 dict dup begin
+  /ItalicAngle 0 def
+  /isFixedPitch false def
+end readonly def
+/FontBBox [0 -200 1000 800] readonly def
+`)
+	e1 := NewEvaluator(nil)
+	e2 := NewEvaluator(nil)
+
+	f1 := e1.embeddedType1FontFromBytes(minimalType1)
+	require.NotNil(t, f1)
+	f2 := e2.embeddedType1FontFromBytes(minimalType1)
+	require.NotNil(t, f2)
+	assert.Same(t, f1, f2, "separate Evaluators must reuse shared embedded Type1 font")
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			ev := NewEvaluator(nil)
+			f := ev.embeddedType1FontFromBytes(minimalType1)
+			require.NotNil(t, f)
+			for code := uint32(32); code < 140; code++ {
+				gid, err := f.CharCodeToGlyph(code)
+				require.NoError(t, err)
+				_, err = f.GetGlyphWidth(gid)
+				require.NoError(t, err)
+				_ = f.GlyphName(gid)
+			}
+		}(worker)
+	}
+	wg.Wait()
 }

@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 package pdf
 
 // GetAcroFormTree is a Java-parity alias of FormFieldTree.

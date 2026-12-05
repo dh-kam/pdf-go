@@ -1,11 +1,7 @@
 package renderer
 
 import (
-	"fmt"
-	"os"
-
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
-	"github.com/dh-kam/pdf-go/internal/infrastructure/font/cff"
 )
 
 func (e *Evaluator) applyEmbeddedType1CGlyphSourceFromDict(dict *entity.Dict, font entity.Font, fontData []byte) entity.Font {
@@ -13,7 +9,7 @@ func (e *Evaluator) applyEmbeddedType1CGlyphSourceFromDict(dict *entity.Dict, fo
 		return font
 	}
 
-	cffFont, err := cff.NewFont(fontData)
+	cffFont, err := embeddedCFFFontFromBytes(fontData)
 	if err != nil {
 		return font
 	}
@@ -55,14 +51,6 @@ func (e *Evaluator) applyEmbeddedType1CGlyphSourceFromDict(dict *entity.Dict, fo
 	}
 	if len(sourceByCode) == 0 {
 		return font
-	}
-
-	if os.Getenv("PDF_DEBUG_TYPE1C_GLYPH_SOURCE") == "1" {
-		fmt.Fprintf(os.Stderr, "TYPE1C_CODETOGID overrides=%d\n", len(sourceByCode))
-		for code, override := range sourceByCode {
-			fmt.Fprintf(os.Stderr, "TYPE1C_CODETOGID code=%d name=%s targetGlyph=%d sourceGlyph=%d\n",
-				code, nameByCode[code], targetByCode[code], override.glyph)
-		}
 	}
 
 	var cacheBBox [4]float64

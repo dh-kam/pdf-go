@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"io"
 )
 
@@ -318,7 +319,41 @@ func DecryptString(key, data []byte, algorithm int) []byte {
 	}
 }
 
+// randReader is the entropy source for AES IV generation; overridable in tests.
+var randReader io.Reader = rand.Reader
+
+// EncryptStreamRandomIV encrypts a PDF stream using a freshly generated CSPRNG IV
+// for AES-CBC algorithms. Unlike the legacy EncryptStream helper, it never treats
+// leading plaintext bytes as an IV and never silently downgrades to AES-ECB on RNG failure.
+func EncryptStreamRandomIV(key, data []byte, algorithm int) ([]byte, error) {
+	if len(data) == 0 {
+		return []byte{}, nil
+	}
+
+	switch algorithm {
+	case AlgorithmRC4_40, AlgorithmRC4_40Deprecated, AlgorithmVariable:
+		return RC4Encrypt(key, data), nil
+	case AlgorithmAES256, AlgorithmAES256Rev:
+		iv := make([]byte, aes.BlockSize)
+		if _, err := io.ReadFull(randReader, iv); err != nil {
+			return nil, fmt.Errorf("crypto: generate aes iv: %w", err)
+		}
+		encrypted := AESEncryptCBC(key, iv, data)
+		result := make([]byte, len(iv)+len(encrypted))
+		copy(result, iv)
+		copy(result[len(iv):], encrypted)
+		return result, nil
+	default:
+		return RC4Encrypt(key, data), nil
+	}
+}
+
 // EncryptStream encrypts a PDF stream using the appropriate cipher.
+//
+// Legacy compatibility note: for AES algorithms when len(data) > aes.BlockSize,
+// existing callers/tests pass IV-prefixed input (iv || plaintext). New callers
+// encrypting raw plaintext MUST use EncryptStreamRandomIV instead to avoid
+// leaking the first 16 plaintext bytes as an IV.
 func EncryptStream(key, data []byte, algorithm int) []byte {
 	if len(data) == 0 {
 		return data
@@ -329,29 +364,22 @@ func EncryptStream(key, data []byte, algorithm int) []byte {
 		// Use RC4
 		return RC4Encrypt(key, data)
 	case AlgorithmAES256, AlgorithmAES256Rev:
-		// Use AES in CBC mode for streams
-		// Generate or extract IV from the beginning of data
+		// Legacy IV-prefixed AES-CBC path (retained for backward compatibility).
 		iv := make([]byte, aes.BlockSize)
 		if len(data) > aes.BlockSize {
-			// For streams, IV might be prepended
 			copy(iv, data[:aes.BlockSize])
 			encrypted := AESEncryptCBC(key, iv, data[aes.BlockSize:])
-			// Prepend IV to result
 			result := make([]byte, len(iv)+len(encrypted))
 			copy(result, iv)
 			copy(result[len(iv):], encrypted)
 			return result
 		}
-		// No IV, generate one
-		if _, err := io.ReadFull(rand.Reader, iv); err == nil {
-			encrypted := AESEncryptCBC(key, iv, data)
-			result := make([]byte, len(iv)+len(encrypted))
-			copy(result, iv)
-			copy(result[len(iv):], encrypted)
-			return result
+		// Short payload without prepended IV: generate a CSPRNG IV; never downgrade to ECB.
+		out, err := EncryptStreamRandomIV(key, data, algorithm)
+		if err != nil {
+			return nil
 		}
-		// Fallback to ECB
-		return AESEncryptECB(key, data)
+		return out
 	default:
 		// Default to RC4
 		return RC4Encrypt(key, data)

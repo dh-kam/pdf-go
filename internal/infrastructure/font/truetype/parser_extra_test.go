@@ -365,3 +365,122 @@ func TestParseHmtxNamePostOS2AndFontMethods(t *testing.T) {
 	assert.False(t, ok)
 	assert.Equal(t, "", empty.GetFontName())
 }
+
+func TestParseFontFileIgnoresZeroLengthOptionalTables(t *testing.T) {
+	// WeasyPrint/subsetters may emit zero-length optional tables (name, post, OS/2)
+	// pointing at EOF. Per Poppler FoFiTrueType::parse(), optional metadata tables
+	// must not fail font loading.
+	var head bytes.Buffer
+	_ = binary.Write(&head, binary.BigEndian, uint32(0x00010000)) // version
+	_ = binary.Write(&head, binary.BigEndian, uint32(0x00010000)) // revision
+	_ = binary.Write(&head, binary.BigEndian, uint32(0))          // checksumAdj
+	_ = binary.Write(&head, binary.BigEndian, uint32(0x5F0F3CF5)) // magicNumber
+	_ = binary.Write(&head, binary.BigEndian, uint16(0))          // flags
+	_ = binary.Write(&head, binary.BigEndian, uint16(2048))       // unitsPerEm
+	_ = binary.Write(&head, binary.BigEndian, uint64(0))          // created
+	_ = binary.Write(&head, binary.BigEndian, uint64(0))          // modified
+	_ = binary.Write(&head, binary.BigEndian, int16(-10))         // xMin
+	_ = binary.Write(&head, binary.BigEndian, int16(-20))         // yMin
+	_ = binary.Write(&head, binary.BigEndian, int16(1000))        // xMax
+	_ = binary.Write(&head, binary.BigEndian, int16(1200))        // yMax
+	_ = binary.Write(&head, binary.BigEndian, uint16(0))          // macStyle
+	_ = binary.Write(&head, binary.BigEndian, uint16(8))          // lowestRecPPEM
+	_ = binary.Write(&head, binary.BigEndian, int16(2))           // fontDirectionHint
+	_ = binary.Write(&head, binary.BigEndian, uint16(0))          // indexToLocFormat
+	_ = binary.Write(&head, binary.BigEndian, uint16(0))          // glyphDataFormat
+	headBytes := head.Bytes()
+
+	const numTables = 4
+	headOffset := uint32(12 + numTables*16)
+	eofOffset := headOffset + uint32(len(headBytes))
+
+	var sfnt bytes.Buffer
+	_ = binary.Write(&sfnt, binary.BigEndian, uint32(0x00010000))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(numTables))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(64))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(2))
+	_ = binary.Write(&sfnt, binary.BigEndian, uint16(0))
+
+	writeDir := func(tag string, offset, length uint32) {
+		sfnt.WriteString(tag)
+		_ = binary.Write(&sfnt, binary.BigEndian, uint32(0)) // checksum
+		_ = binary.Write(&sfnt, binary.BigEndian, offset)
+		_ = binary.Write(&sfnt, binary.BigEndian, length)
+	}
+	writeDir("OS/2", eofOffset, 0)
+	writeDir("head", headOffset, uint32(len(headBytes)))
+	writeDir("name", eofOffset, 0)
+	writeDir("post", eofOffset, 0)
+	sfnt.Write(headBytes)
+
+	font, err := ParseFontFile(bytes.NewReader(sfnt.Bytes()))
+	require.NoError(t, err)
+	require.NotNil(t, font)
+	require.NotNil(t, font.Head)
+	assert.Equal(t, uint16(2048), font.Head.UnitsPerEm)
+	assert.Nil(t, font.Name)
+	assert.Nil(t, font.Post)
+	assert.Nil(t, font.OS2)
+}
+
+func TestFontGlyphIDByNameUsesUnicodeAndMacRomanCmaps(t *testing.T) {
+	// Unicode cmap (platformID=0) resolves AGL names and uniXXXX names.
+	unicodeFont := &Font{
+		file: &FontFile{
+			Cmap: &CmapTable{
+				Encodings: []CmapEncoding{
+					{
+						PlatformID: 0,
+						EncodingID: 3,
+						Mapping: map[uint16]uint16{
+							0x20AC: 17, // Euro
+							0x2022: 23, // bullet
+							0x2014: 31, // emdash
+							0x0041: 42, // A / uni0041
+						},
+					},
+				},
+			},
+		},
+	}
+
+	gid, ok := unicodeFont.GlyphIDByName("Euro")
+	require.True(t, ok)
+	assert.Equal(t, uint32(17), gid)
+
+	gid, ok = unicodeFont.GlyphIDByName("bullet")
+	require.True(t, ok)
+	assert.Equal(t, uint32(23), gid)
+
+	gid, ok = unicodeFont.GlyphIDByName("emdash")
+	require.True(t, ok)
+	assert.Equal(t, uint32(31), gid)
+
+	gid, ok = unicodeFont.GlyphIDByName("uni0041")
+	require.True(t, ok)
+	assert.Equal(t, uint32(42), gid)
+
+	_, ok = unicodeFont.GlyphIDByName("nonexistentGlyphName")
+	assert.False(t, ok)
+
+	// MacRoman-only cmap (platformID=1, encodingID=0) fallback when no Unicode cmap exists.
+	macFont := &Font{
+		file: &FontFile{
+			Cmap: &CmapTable{
+				Encodings: []CmapEncoding{
+					{
+						PlatformID: 1,
+						EncodingID: 0,
+						Mapping: map[uint16]uint16{
+							0xA5: 55, // bullet in MacRoman
+						},
+					},
+				},
+			},
+		},
+	}
+
+	gid, ok = macFont.GlyphIDByName("bullet")
+	require.True(t, ok)
+	assert.Equal(t, uint32(55), gid)
+}

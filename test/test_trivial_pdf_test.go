@@ -1,6 +1,8 @@
 package test
 
 import (
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,7 +11,12 @@ import (
 )
 
 func TestTrivialPDF(t *testing.T) {
-	doc, err := pdf.Open("/workspace/pdf-reader/go-pdf/test/testdata/sample-files/001-trivial/minimal-document.pdf")
+	_, thisFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), ".."))
+	pdfPath := filepath.Join(repoRoot, "test", "testdata", "sample-files", "001-trivial", "minimal-document.pdf")
+
+	doc, err := pdf.Open(pdfPath)
 	if err != nil {
 		require.FailNowf(t, "test failed", "Failed to open PDF: %v", err)
 	}

@@ -251,6 +251,40 @@ func TestNativeDecoder_ValidatesGenericRegionBodyBeforeNotImplemented(t *testing
 	assert.Contains(t, err.Error(), "truncated region info")
 }
 
+func TestNativeDecoder_ExpandsUnknownHeightStripedPage(t *testing.T) {
+	decoder := NewNativeDecoder()
+	// PageInfo with width=8, height=0xffffffff (unknown), striping=0x8002 (striped, maxStripe=2).
+	pageInfo := []byte{
+		0x00, 0x00, 0x00, 0x01, // segment 1
+		byte(SegmentPageInformation),
+		0x00,                   // no refs
+		0x01,                   // page 1
+		0x00, 0x00, 0x00, 0x13, // 19 bytes
+		0x00, 0x00, 0x00, 0x08, // width = 8
+		0xff, 0xff, 0xff, 0xff, // height = unknown (0xffffffff)
+		0x00, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+		0x00,       // default pixel = white
+		0x80, 0x02, // isStriped=1, maxStripeSize=2
+	}
+	data := append([]byte{}, pageInfo...)
+	// Stripe 1: 8x1 all-black at y=0, then EndOfStripe, then Stripe 2: 8x1 all-black at y=3.
+	data = appendJBIG2Segment(data, 2, SegmentImmediateLosslessGenericRegion, 1, testMMRAllBlackGenericRegionBody(8, 1, 0, 0, 0))
+	data = appendJBIG2Segment(data, 3, SegmentEndOfStripe, 1, []byte{0x00, 0x00, 0x00, 0x00})
+	data = appendJBIG2Segment(data, 4, SegmentImmediateLosslessGenericRegion, 1, testMMRAllBlackGenericRegionBody(8, 1, 0, 3, 0))
+
+	img, err := decoder.Decode(data)
+	require.NoError(t, err)
+	assert.Equal(t, 8, img.Bounds().Dx())
+	assert.Equal(t, 4, img.Bounds().Dy())
+	gray, ok := img.(*image.Gray)
+	require.True(t, ok)
+	assert.Equal(t, uint8(0x00), gray.GrayAt(0, 0).Y)
+	assert.Equal(t, uint8(0xff), gray.GrayAt(0, 1).Y)
+	assert.Equal(t, uint8(0xff), gray.GrayAt(0, 2).Y)
+	assert.Equal(t, uint8(0x00), gray.GrayAt(0, 3).Y)
+}
+
 func testJBIG2EmbeddedPageInfo(width, height int) []byte {
 	return testJBIG2EmbeddedPageInfoWithFlags(width, height, 0x00)
 }

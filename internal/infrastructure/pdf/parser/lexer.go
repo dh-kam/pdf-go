@@ -272,7 +272,7 @@ func (l *Lexer) skipWhitespace() error {
 			return nil
 		}
 
-		if !unicode.IsSpace(rune(ch)) {
+		if !isPDFWhitespace(ch) {
 			return nil
 		}
 
@@ -353,9 +353,7 @@ func (l *Lexer) scanName() (Token, error) {
 		}
 
 		// Names end at whitespace or delimiter
-		if unicode.IsSpace(rune(ch)) ||
-			ch == '(' || ch == ')' || ch == '<' || ch == '>' ||
-			ch == '[' || ch == ']' || ch == '/' || ch == '%' {
+		if isPDFDelimiter(ch) {
 			break
 		}
 
@@ -1346,7 +1344,14 @@ func (l *Lexer) scanString() (Token, error) {
 				decoded := octalDecode(octal.Bytes())
 				value.WriteByte(decoded)
 			default:
-				value.WriteByte(ch)
+				// ISO 32000-1 §7.3.4.2 & Poppler Lexer.cc:325-335: if the
+				// character following '\' is not in Table 3, ignore the '\'
+				// and emit the following character literally.
+				if _, err := l.readByte(); err != nil {
+					return Token{}, err
+				}
+				l.column++
+				value.WriteByte(next)
 			}
 		default:
 			value.WriteByte(ch)
@@ -1395,6 +1400,12 @@ func (l *Lexer) scanKeyword() (Token, error) {
 			l.pos++
 			l.column++
 		}
+		// Guarantee forward progress on stray delimiters (e.g. unmatched ')', '{', '}')
+		// just like Poppler Lexer::getObj, preventing zero-progress infinite loops.
+		if l.pos == startPos && l.pos < len(l.data) {
+			l.pos++
+			l.column++
+		}
 		if value, ok := internPDFKeywordBytes(l.data[startPos:l.pos]); ok {
 			return Token{
 				Type:  TokenKeyword,
@@ -1418,9 +1429,12 @@ func (l *Lexer) scanKeyword() (Token, error) {
 		}
 
 		// Delimiters
-		if unicode.IsSpace(rune(ch)) ||
-			ch == '(' || ch == ')' || ch == '<' || ch == '>' ||
-			ch == '[' || ch == ']' || ch == '/' || ch == '%' {
+		if isPDFDelimiter(ch) {
+			if value.Len() == 0 {
+				if b, rerr := l.readByte(); rerr == nil {
+					value.WriteByte(b)
+				}
+			}
 			break
 		}
 
@@ -1706,8 +1720,14 @@ func internPDFKeywordBytes(data []byte) (string, bool) {
 	return "", false
 }
 
+// isPDFWhitespace reports whether ch is a PDF white-space character per
+// ISO 32000-1 §7.2.2 Table 1 (including NUL 0x00, matching Poppler Lexer.cc:45-48).
+func isPDFWhitespace(ch byte) bool {
+	return ch == 0x00 || unicode.IsSpace(rune(ch))
+}
+
 func isPDFDelimiter(ch byte) bool {
-	return unicode.IsSpace(rune(ch)) ||
+	return isPDFWhitespace(ch) ||
 		ch == '(' || ch == ')' || ch == '<' || ch == '>' ||
 		ch == '[' || ch == ']' || ch == '/' || ch == '%'
 }

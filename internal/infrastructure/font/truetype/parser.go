@@ -339,17 +339,24 @@ func (f *FontFile) parseOneTable(r io.ReadSeeker, table TableEntry) error {
 			return err
 		}
 	case "name":
-		if err := f.parseNameTable(r, table); err != nil {
-			return err
+		// Optional metadata table (Poppler FoFiTrueType::parse, FoFiTrueType.cc:1504):
+		// subsetters (e.g. WeasyPrint/Cairo/fontTools) frequently emit zero-length
+		// optional tables at EOF; ignore empty or malformed optional tables instead
+		// of aborting the entire embedded TrueType font.
+		if table.Length == 0 {
+			return nil
 		}
+		_ = f.parseNameTable(r, table)
 	case "post":
-		if err := f.parsePostTable(r, table); err != nil {
-			return err
+		if table.Length == 0 {
+			return nil
 		}
+		_ = f.parsePostTable(r, table)
 	case "OS/2":
-		if err := f.parseOS2Table(r, table); err != nil {
-			return err
+		if table.Length == 0 {
+			return nil
 		}
+		_ = f.parseOS2Table(r, table)
 	}
 
 	return nil
@@ -679,7 +686,7 @@ func (f *FontFile) parseCmapTable(r io.ReadSeeker, entry TableEntry) error {
 		// embedded 8-bit TrueType fonts. Poppler builds its Splash codeToGID
 		// table from FoFiTrueType for these fonts before rendering.
 		isWindowsUnicode := platformID == 3 && (encodingID == 1 || encodingID == 0)
-		isUnicodePlatform := platformID == 0 && (encodingID == 3 || encodingID == 4 || encodingID == 6)
+		isUnicodePlatform := platformID == 0
 		isMacRoman := platformID == 1 && encodingID == 0
 		if isWindowsUnicode || isUnicodePlatform || isMacRoman {
 			// Remember current position
@@ -1202,6 +1209,52 @@ func (f *FontFile) CharCodeToGlyph(charCode uint16) (uint16, bool) {
 		}
 	}
 
+	return 0, false
+}
+
+// HasUnicodeCmap reports whether the font contains a Unicode cmap subtable
+// (platform 3 encoding 1 or platform 0, matching Poppler GfxFont.cc:1572).
+func (f *FontFile) HasUnicodeCmap() bool {
+	if f == nil || f.Cmap == nil {
+		return false
+	}
+	for _, encoding := range f.Cmap.Encodings {
+		if (encoding.PlatformID == 3 && encoding.EncodingID == 1) || encoding.PlatformID == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// UnicodeToGlyph maps a Unicode code point through a Unicode cmap subtable
+// (platform 3 encoding 1 or platform 0).
+func (f *FontFile) UnicodeToGlyph(u rune) (uint16, bool) {
+	if f == nil || f.Cmap == nil || u < 0 || u > 0xFFFF {
+		return 0, false
+	}
+	code := uint16(u)
+	for _, encoding := range f.Cmap.Encodings {
+		if (encoding.PlatformID == 3 && encoding.EncodingID == 1) || encoding.PlatformID == 0 {
+			if glyphID, ok := encoding.Mapping[code]; ok && glyphID != 0 {
+				return glyphID, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// MacRomanToGlyph maps a MacRoman character code through a MacRoman (1,0) cmap subtable.
+func (f *FontFile) MacRomanToGlyph(code uint16) (uint16, bool) {
+	if f == nil || f.Cmap == nil {
+		return 0, false
+	}
+	for _, encoding := range f.Cmap.Encodings {
+		if encoding.PlatformID == 1 && encoding.EncodingID == 0 {
+			if glyphID, ok := encoding.Mapping[code]; ok && glyphID != 0 {
+				return glyphID, true
+			}
+		}
+	}
 	return 0, false
 }
 

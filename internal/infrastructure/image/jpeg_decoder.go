@@ -3,212 +3,170 @@ package image
 
 import (
 	"bytes"
-	"context"
 	"fmt"
-	"hash/crc32"
 	stdimage "image"
 	"image/color"
-	"image/jpeg"
 	"math"
 	"os"
-	"os/exec"
-	"strconv"
-	"time"
+	"strings"
 
 	djpeg "github.com/dh-kam/djpeg-go"
+	"github.com/dh-kam/djpeg-go/codec"
 	"github.com/dh-kam/pdf-go/internal/domain/colorspace"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
 	"github.com/dh-kam/pdf-go/internal/domain/image"
 )
 
-const imageMagickJPEGTimeout = 10 * time.Second
-const enableDjpegGoJPEGEnv = "GO_PDF_ENABLE_DJPEG_GO"
-const disableDCTDeviceCMYKPopplerLineEnv = "PDF_DISABLE_DCT_DEVICE_CMYK_POPPLER_LINE"
-const debugDCTDeviceCMYKTraceEnv = "PDF_DEBUG_DCT_DEVICE_CMYK_TRACE"
-const debugDCTDeviceCMYKForceBranchEnv = "PDF_DEBUG_DCT_DEVICE_CMYK_FORCE_BRANCH"
-
 const (
-	dctDeviceCMYKBranchAuto              = ""
-	dctDeviceCMYKBranchImageMagickLine   = "imagemagick-popplerline"
-	dctDeviceCMYKBranchStdlibPopplerLine = "stdlib-popplerline"
-	dctDeviceCMYKBranchDjpegPopplerLine  = "djpeg-popplerline"
+	// jpegBackendsEnv selects the ordered codec backends, e.g. "djpeg,stdlib" or "stdlib".
+	jpegBackendsEnv = "GO_PDF_JPEG_BACKENDS"
+	// enableDjpegGoJPEGEnv is a legacy flag. "1" with GO_PDF_DISABLE_IMAGEMAGICK_JPEG=1
+	// means djpeg-only (pure-Go); "0" forces stdlib-only. Empty keeps the default chain.
+	enableDjpegGoJPEGEnv = "GO_PDF_ENABLE_DJPEG_GO"
+	disableImageMagickJPEGEnv = "GO_PDF_DISABLE_IMAGEMAGICK_JPEG"
+	disableDCTDeviceCMYKPopplerLineEnv = "PDF_DISABLE_DCT_DEVICE_CMYK_POPPLER_LINE"
+	defaultJPEGMaxInputBytes = 256 << 20
 )
 
-// JPEGDecoder decodes JPEG images (DCTDecode filter).
-type JPEGDecoder struct{}
+var jpegCodecDefaults = []djpeg.Option{
+	djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF),
+}
 
-// NewJPEGDecoder creates a new JPEG decoder.
+// JPEGDecoder decodes JPEG images (DCTDecode filter) via djpeg-go/codec.
+type JPEGDecoder struct {
+	dec codec.Decoder
+}
+
+// NewJPEGDecoder creates a new JPEG decoder using the env-configured codec backends.
+// Backend selection is resolved on each Decode so tests can override via env.
 func NewJPEGDecoder() *JPEGDecoder {
 	return &JPEGDecoder{}
 }
 
-// Decode decodes JPEG image data.
-func (d *JPEGDecoder) Decode(data []byte) (stdimage.Image, error) {
-	if img, err := decodeJPEGWithDjpegGo(data); err == nil {
-		return img, nil
+// NewJPEGDecoderWithCodec creates a JPEG decoder that uses the given codec.Decoder.
+func NewJPEGDecoderWithCodec(dec codec.Decoder) *JPEGDecoder {
+	if dec == nil {
+		return NewJPEGDecoder()
 	}
-
-	// Poppler's DCTStream delegates scanline output to libjpeg. Prefer the local
-	// ImageMagick/libjpeg path so IDCT and color conversion match.
-	if img, err := decodeJPEGWithImageMagick(data); err == nil {
-		return img, nil
-	}
-
-	r := bytes.NewReader(data)
-	img, err := jpeg.Decode(r)
-	if err != nil {
-		return nil, errors.Invalid("jpeg_decode", err)
-	}
-	return img, nil
+	return &JPEGDecoder{dec: dec}
 }
 
-func decodeJPEGWithDjpegGo(data []byte) (stdimage.Image, error) {
-	if os.Getenv(enableDjpegGoJPEGEnv) != "1" {
-		return nil, errors.Invalid("djpeg_go_jpeg_decode", fmt.Errorf("disabled"))
-	}
-
-	raster, err := djpeg.DecodeRaster(bytes.NewReader(data), djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF))
+// Decode decodes JPEG image data.
+func (d *JPEGDecoder) Decode(data []byte) (stdimage.Image, error) {
+	dec := d.decoder()
+	raster, err := dec.DecodeRaster(bytes.NewReader(data))
 	if err != nil {
-		return nil, errors.Invalid("djpeg_go_jpeg_decode", err)
+		return nil, errors.Invalid("jpeg_decode", err)
 	}
 	return stdImageFromDjpegRaster(raster)
 }
 
-func stdImageFromDjpegRaster(raster *djpeg.Raster) (stdimage.Image, error) {
-	if raster == nil {
-		return nil, errors.Invalid("djpeg_go_jpeg_decode", fmt.Errorf("nil raster"))
+func (d *JPEGDecoder) decoder() codec.Decoder {
+	if d != nil && d.dec != nil {
+		return d.dec
 	}
-	if raster.Format == djpeg.PixelFormatUnknown {
-		return nil, errors.Invalid("djpeg_go_jpeg_decode", fmt.Errorf("unsupported raster format: %s", raster.Format))
+	return mustJPEGCodec(jpegCodecConfigFromEnv())
+}
+
+func jpegCodecConfigFromEnv() codec.Config {
+	return codec.Config{
+		Backends:      jpegBackendsFromEnv(),
+		Options:       append([]djpeg.Option(nil), jpegCodecDefaults...),
+		MaxInputBytes: defaultJPEGMaxInputBytes,
 	}
-	if raster.Format != djpeg.PixelFormatGray8 {
-		return raster.RGBA(), nil
+}
+
+func jpegBackendsFromEnv() []codec.Backend {
+	if raw := strings.TrimSpace(os.Getenv(jpegBackendsEnv)); raw != "" {
+		parts := strings.Split(raw, ",")
+		out := make([]codec.Backend, 0, len(parts))
+		seen := make(map[codec.Backend]bool, len(parts))
+		for _, part := range parts {
+			b := codec.Backend(strings.TrimSpace(strings.ToLower(part)))
+			if b == "" || seen[b] {
+				continue
+			}
+			seen[b] = true
+			out = append(out, b)
+		}
+		if len(out) > 0 {
+			return out
+		}
 	}
 
-	bounds := raster.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-	out := stdimage.NewGray(bounds)
-	for y := 0; y < height; y++ {
-		src := raster.Pix[y*raster.Stride : y*raster.Stride+width]
-		dst := out.Pix[y*out.Stride : y*out.Stride+width]
-		copy(dst, src)
+	switch os.Getenv(enableDjpegGoJPEGEnv) {
+	case "0", "false", "FALSE":
+		return []codec.Backend{codec.BackendStdlib}
+	case "1":
+		// Legacy --pure-go-jpeg sets ENABLE=1 and DISABLE_IMAGEMAGICK=1.
+		if os.Getenv(disableImageMagickJPEGEnv) == "1" {
+			return []codec.Backend{codec.BackendDjpeg}
+		}
 	}
-	return out, nil
+
+	return []codec.Backend{codec.BackendDjpeg, codec.BackendStdlib}
+}
+
+func mustJPEGCodec(cfg codec.Config) codec.Decoder {
+	dec, err := codec.NewDecoder(cfg)
+	if err != nil {
+		// Fall back to a known-good config so a bad env value cannot crash render.
+		dec, err = codec.NewDecoder(codec.Config{
+			Backends:      []codec.Backend{codec.BackendDjpeg, codec.BackendStdlib},
+			Options:       append([]djpeg.Option(nil), jpegCodecDefaults...),
+			MaxInputBytes: defaultJPEGMaxInputBytes,
+		})
+		if err != nil {
+			panic("jpeg codec: " + err.Error())
+		}
+	}
+	return dec
+}
+
+func stdImageFromDjpegRaster(raster *djpeg.Raster) (stdimage.Image, error) {
+	if raster == nil {
+		return nil, errors.Invalid("jpeg_decode", fmt.Errorf("nil raster"))
+	}
+	if raster.Format == djpeg.PixelFormatUnknown {
+		return nil, errors.Invalid("jpeg_decode", fmt.Errorf("unsupported raster format: %s", raster.Format))
+	}
+	bounds := raster.Bounds()
+	switch raster.Format {
+	case djpeg.PixelFormatRGB24:
+		if len(raster.Pix) >= bounds.Dy()*raster.Stride && raster.Stride >= bounds.Dx()*3 {
+			return NewRGBImage(bounds, raster.Pix, raster.Stride), nil
+		}
+	case djpeg.PixelFormatGray8:
+		if len(raster.Pix) >= bounds.Dy()*raster.Stride && raster.Stride >= bounds.Dx() {
+			return &stdimage.Gray{
+				Pix:    raster.Pix,
+				Stride: raster.Stride,
+				Rect:   bounds,
+			}, nil
+		}
+		width := bounds.Dx()
+		height := bounds.Dy()
+		out := stdimage.NewGray(bounds)
+		for y := 0; y < height; y++ {
+			src := raster.Pix[y*raster.Stride : y*raster.Stride+width]
+			dst := out.Pix[y*out.Stride : y*out.Stride+width]
+			copy(dst, src)
+		}
+		return out, nil
+	case djpeg.PixelFormatCMYK32:
+		return rgbaFromDeviceCMYKPopplerLine(raster.Pix, bounds.Dx(), bounds.Dy(), raster.Stride)
+	}
+	return raster.RGBA(), nil
 }
 
 func decodeDeviceCMYKDCTWithPopplerLine(data []byte, width, height int) (stdimage.Image, error) {
-	switch forced := forcedDCTDeviceCMYKBranch(); forced {
-	case dctDeviceCMYKBranchImageMagickLine:
-		return decodeDeviceCMYKDCTWithImageMagickCMYKPopplerLine(data, width, height)
-	case dctDeviceCMYKBranchStdlibPopplerLine:
-		return decodeDeviceCMYKDCTWithStdlibCMYKPopplerLine(data, width, height)
-	case dctDeviceCMYKBranchDjpegPopplerLine:
-		return decodeDeviceCMYKDCTWithDjpegCMYKPopplerLine(data, width, height)
-	}
-
-	// Poppler's DCTStream is libjpeg-backed; ImageMagick's JPEG delegate gives
-	// closer CMYK IDCT parity than Go's stdlib decoder, with stdlib as fallback.
-	if img, err := decodeDeviceCMYKDCTWithImageMagickCMYKPopplerLine(data, width, height); err == nil {
-		return img, nil
-	}
-
-	if os.Getenv("PDF_DEBUG_DCT_DEVICE_CMYK_POPPLER_LINE") != "1" {
-		return decodeDeviceCMYKDCTWithStdlibCMYKPopplerLine(data, width, height)
-	}
-
-	if img, err := decodeDeviceCMYKDCTWithStdlibCMYKPopplerLine(data, width, height); err == nil {
-		return img, nil
-	}
-
-	return decodeDeviceCMYKDCTWithDjpegCMYKPopplerLine(data, width, height)
-}
-
-func decodeDeviceCMYKDCTWithImageMagickCMYKPopplerLine(data []byte, width, height int) (stdimage.Image, error) {
-	if os.Getenv("GO_PDF_DISABLE_IMAGEMAGICK_JPEG") == "1" {
-		return nil, errors.Invalid("imagemagick_cmyk_jpeg_decode", fmt.Errorf("disabled"))
-	}
-	if width <= 0 || height <= 0 {
-		return nil, errors.Invalidf("imagemagick_cmyk_jpeg_decode", "invalid image size: %dx%d", width, height)
-	}
-
-	convertPath, err := exec.LookPath("convert")
-	if err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), imageMagickJPEGTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, convertPath, "jpeg:-", "-depth", "8", "cmyk:-")
-	cmd.Stdin = bytes.NewReader(data)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	raw, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("convert jpeg to raw cmyk failed: %w: %s", err, stderr.String())
-	}
-
-	// CMYK JPEGs with Adobe APP14 use the same sample polarity correction as
-	// Poppler/libjpeg's DCTStream setup before DeviceCMYK getRGBLine conversion.
-	return rgbaFromImageMagickCMYKPopplerLine(raw, width, height, jpegHasAdobeMarker(data))
-}
-
-func rgbaFromImageMagickCMYKPopplerLine(raw []byte, width, height int, invertSamples bool) (*stdimage.RGBA, error) {
-	if width <= 0 || height <= 0 {
-		return nil, errors.Invalidf("imagemagick_cmyk_jpeg_decode", "invalid image size: %dx%d", width, height)
-	}
-	expected := width * height * 4
-	if len(raw) != expected {
-		return nil, errors.Invalidf(
-			"imagemagick_cmyk_jpeg_decode",
-			"raw cmyk length %d does not match image size %dx%d",
-			len(raw),
-			width,
-			height,
-		)
-	}
-
-	out := stdimage.NewRGBA(stdimage.Rect(0, 0, width, height))
-	src := 0
-	dst := 0
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			c := raw[src]
-			m := raw[src+1]
-			yComp := raw[src+2]
-			k := raw[src+3]
-			if invertSamples {
-				c = 0xff - c
-				m = 0xff - m
-				yComp = 0xff - yComp
-				k = 0xff - k
-			}
-			rgba := colorspace.ConvertDeviceCMYKBytesToRGBLineRGBA(c, m, yComp, k)
-			out.Pix[dst] = rgba.R
-			out.Pix[dst+1] = rgba.G
-			out.Pix[dst+2] = rgba.B
-			out.Pix[dst+3] = rgba.A
-			src += 4
-			dst += 4
-		}
-	}
-	return out, nil
-}
-
-func decodeDeviceCMYKDCTWithDjpegCMYKPopplerLine(data []byte, width, height int) (stdimage.Image, error) {
-	opts := []djpeg.Option{
-		djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF),
-		djpeg.WithOutputColorSpace(djpeg.ColorSpaceCMYK),
-	}
-	if inputColorSpace, ok := popplerDeviceCMYKDCTInputColorSpace(data); ok {
+	dec := mustJPEGCodec(jpegCodecConfigFromEnv())
+	opts := []djpeg.Option{djpeg.WithOutputColorSpace(djpeg.ColorSpaceCMYK)}
+	if inputColorSpace, ok := popplerDeviceCMYKDCTInputColorSpace(dec, data); ok {
 		opts = append(opts, djpeg.WithInputColorSpace(inputColorSpace))
 	}
 
-	raster, err := djpeg.DecodeRaster(bytes.NewReader(data), opts...)
+	raster, err := dec.DecodeRaster(bytes.NewReader(data), opts...)
 	if err != nil {
 		return nil, errors.Invalid("dct_device_cmyk_poppler_line", err)
 	}
@@ -228,16 +186,37 @@ func decodeDeviceCMYKDCTWithDjpegCMYKPopplerLine(data []byte, width, height int)
 		)
 	}
 
-	out := stdimage.NewRGBA(bounds)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		src := (y-bounds.Min.Y)*raster.Stride + (bounds.Min.X-raster.Rect.Min.X)*4
-		dst := (y-out.Rect.Min.Y)*out.Stride + (bounds.Min.X-out.Rect.Min.X)*4
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+	return rgbaFromDeviceCMYKPopplerLine(raster.Pix, bounds.Dx(), bounds.Dy(), raster.Stride)
+}
+
+func rgbaFromDeviceCMYKPopplerLine(raw []byte, width, height, stride int) (*stdimage.RGBA, error) {
+	if width <= 0 || height <= 0 {
+		return nil, errors.Invalidf("dct_device_cmyk_poppler_line", "invalid image size: %dx%d", width, height)
+	}
+	if stride <= 0 {
+		stride = width * 4
+	}
+	if len(raw) < (height-1)*stride+width*4 {
+		return nil, errors.Invalidf(
+			"dct_device_cmyk_poppler_line",
+			"raw cmyk length %d does not match image size %dx%d stride %d",
+			len(raw),
+			width,
+			height,
+			stride,
+		)
+	}
+
+	out := stdimage.NewRGBA(stdimage.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		src := y * stride
+		dst := y * out.Stride
+		for x := 0; x < width; x++ {
 			rgba := colorspace.ConvertDeviceCMYKBytesToRGBLineRGBA(
-				raster.Pix[src],
-				raster.Pix[src+1],
-				raster.Pix[src+2],
-				raster.Pix[src+3],
+				raw[src],
+				raw[src+1],
+				raw[src+2],
+				raw[src+3],
 			)
 			out.Pix[dst] = rgba.R
 			out.Pix[dst+1] = rgba.G
@@ -250,122 +229,9 @@ func decodeDeviceCMYKDCTWithDjpegCMYKPopplerLine(data []byte, width, height int)
 	return out, nil
 }
 
-func forcedDCTDeviceCMYKBranch() string {
-	switch os.Getenv(debugDCTDeviceCMYKForceBranchEnv) {
-	case dctDeviceCMYKBranchImageMagickLine:
-		return dctDeviceCMYKBranchImageMagickLine
-	case dctDeviceCMYKBranchStdlibPopplerLine:
-		return dctDeviceCMYKBranchStdlibPopplerLine
-	case dctDeviceCMYKBranchDjpegPopplerLine:
-		return dctDeviceCMYKBranchDjpegPopplerLine
-	default:
-		return dctDeviceCMYKBranchAuto
-	}
-}
-
-func decodeDeviceCMYKDCTWithStdlibCMYKPopplerLine(data []byte, width, height int) (stdimage.Image, error) {
-	img, err := jpeg.Decode(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	cmyk, ok := img.(*stdimage.CMYK)
-	if !ok {
-		return nil, errors.Invalidf("dct_device_cmyk_poppler_line", "unexpected stdlib image type: %T", img)
-	}
-
-	bounds := cmyk.Bounds()
-	if width > 0 && height > 0 && (bounds.Dx() != width || bounds.Dy() != height) {
-		return nil, errors.Invalidf(
-			"dct_device_cmyk_poppler_line",
-			"stdlib image size %dx%d does not match PDF image size %dx%d",
-			bounds.Dx(),
-			bounds.Dy(),
-			width,
-			height,
-		)
-	}
-
-	invertSamples := jpegHasAdobeMarker(data)
-	out := stdimage.NewRGBA(bounds)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		src := (y-cmyk.Rect.Min.Y)*cmyk.Stride + (bounds.Min.X-cmyk.Rect.Min.X)*4
-		dst := (y-out.Rect.Min.Y)*out.Stride + (bounds.Min.X-out.Rect.Min.X)*4
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			c := cmyk.Pix[src]
-			m := cmyk.Pix[src+1]
-			yComp := cmyk.Pix[src+2]
-			k := cmyk.Pix[src+3]
-			if invertSamples {
-				c = 0xff - c
-				m = 0xff - m
-				yComp = 0xff - yComp
-				k = 0xff - k
-			}
-			rgba := colorspace.ConvertDeviceCMYKBytesToRGBLineRGBA(c, m, yComp, k)
-			out.Pix[dst] = rgba.R
-			out.Pix[dst+1] = rgba.G
-			out.Pix[dst+2] = rgba.B
-			out.Pix[dst+3] = rgba.A
-			src += 4
-			dst += 4
-		}
-	}
-	return out, nil
-}
-
-func jpegHasAdobeMarker(data []byte) bool {
-	cfg, err := djpeg.DecodeRasterConfig(bytes.NewReader(data), djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF))
-	return err == nil && cfg.SawAdobeMarker
-}
-
-func traceDeviceCMYKDCTDecodeCandidate(data []byte, meta *image.ImageData) {
-	if os.Getenv(debugDCTDeviceCMYKTraceEnv) != "1" || meta == nil || meta.Filter != image.FilterDCT {
-		return
-	}
-
-	forced := forcedDCTDeviceCMYKBranch()
-	cfg, cfgErr := djpeg.DecodeRasterConfig(
+func popplerDeviceCMYKDCTInputColorSpace(dec codec.Decoder, data []byte) (djpeg.InputColorSpace, bool) {
+	cfg, err := dec.DecodeConfig(
 		bytes.NewReader(data),
-		djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF),
-		djpeg.WithOutputColorSpace(djpeg.ColorSpaceCMYK),
-	)
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "DCT_CMYK_TRACE width=%d height=%d colorspace=%s bpc=%d decode=%d icc=%d raw_crc=%08x force=%s config_error=%v\n",
-			meta.Width,
-			meta.Height,
-			meta.ColorSpace,
-			meta.BitsPerComponent,
-			len(meta.Decode),
-			len(meta.ICCProfile),
-			crc32.ChecksumIEEE(data),
-			forced,
-			cfgErr,
-		)
-		return
-	}
-
-	inputColorSpace, hasInputColorSpace := popplerDeviceCMYKDCTInputColorSpace(data)
-	fmt.Fprintf(os.Stderr, "DCT_CMYK_TRACE width=%d height=%d colorspace=%s bpc=%d decode=%d icc=%d raw_crc=%08x force=%s components=%d adobe=%t transform=%d input=%v input_forced=%t\n",
-		meta.Width,
-		meta.Height,
-		meta.ColorSpace,
-		meta.BitsPerComponent,
-		len(meta.Decode),
-		len(meta.ICCProfile),
-		crc32.ChecksumIEEE(data),
-		forced,
-		cfg.InputComponents,
-		cfg.SawAdobeMarker,
-		cfg.AdobeTransform,
-		inputColorSpace,
-		hasInputColorSpace,
-	)
-}
-
-func popplerDeviceCMYKDCTInputColorSpace(data []byte) (djpeg.InputColorSpace, bool) {
-	cfg, err := djpeg.DecodeRasterConfig(
-		bytes.NewReader(data),
-		djpeg.WithCompatibility(djpeg.CompatibilityPopplerPDF),
 		djpeg.WithOutputColorSpace(djpeg.ColorSpaceCMYK),
 	)
 	if err != nil || cfg.InputComponents != 4 {
@@ -380,199 +246,13 @@ func popplerDeviceCMYKDCTInputColorSpace(data []byte) (djpeg.InputColorSpace, bo
 	return djpeg.InputCMYK, true
 }
 
-func decodeJPEGWithImageMagick(data []byte) (stdimage.Image, error) {
-	if os.Getenv("GO_PDF_DISABLE_IMAGEMAGICK_JPEG") == "1" {
-		return nil, errors.Invalid("imagemagick_jpeg_decode", fmt.Errorf("disabled"))
-	}
-
-	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	var outputFormat string
-	var parse func([]byte) (stdimage.Image, error)
-	switch cfg.ColorModel {
-	case color.YCbCrModel:
-		outputFormat = "ppm:-"
-		parse = parseBinaryPPM
-	case color.GrayModel:
-		outputFormat = "pgm:-"
-		parse = parseBinaryPGM
-	default:
-		return nil, errors.Invalid("imagemagick_jpeg_decode", fmt.Errorf("unsupported color model"))
-	}
-
-	convertPath, err := exec.LookPath("convert")
-	if err != nil {
-		return nil, err
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), imageMagickJPEGTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, convertPath, "jpeg:-", outputFormat)
-	cmd.Stdin = bytes.NewReader(data)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("convert jpeg to ppm failed: %w: %s", err, stderr.String())
-	}
-
-	return parse(out)
-}
-
-func parseBinaryPPM(data []byte) (stdimage.Image, error) {
-	offset := 0
-	magic, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-	if magic != "P6" {
-		return nil, fmt.Errorf("unsupported ppm magic: %s", magic)
-	}
-
-	widthToken, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-	heightToken, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-	maxValueToken, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-
-	width, err := strconv.Atoi(widthToken)
-	if err != nil || width <= 0 {
-		return nil, fmt.Errorf("invalid ppm width: %s", widthToken)
-	}
-	height, err := strconv.Atoi(heightToken)
-	if err != nil || height <= 0 {
-		return nil, fmt.Errorf("invalid ppm height: %s", heightToken)
-	}
-	maxValue, err := strconv.Atoi(maxValueToken)
-	if err != nil || maxValue != 255 {
-		return nil, fmt.Errorf("unsupported ppm max value: %s", maxValueToken)
-	}
-
-	if offset < len(data) && isPPMWhitespace(data[offset]) {
-		offset++
-	}
-
-	pixelBytes := width * height * 3
-	if len(data)-offset < pixelBytes {
-		return nil, fmt.Errorf("truncated ppm raster: expected %d bytes, got %d", pixelBytes, len(data)-offset)
-	}
-
-	out := stdimage.NewRGBA(stdimage.Rect(0, 0, width, height))
-	src := data[offset : offset+pixelBytes]
-	dst := out.Pix
-	for srcOffset, dstOffset := 0, 0; srcOffset < len(src); srcOffset, dstOffset = srcOffset+3, dstOffset+4 {
-		dst[dstOffset+0] = src[srcOffset+0]
-		dst[dstOffset+1] = src[srcOffset+1]
-		dst[dstOffset+2] = src[srcOffset+2]
-		dst[dstOffset+3] = 255
-	}
-	return out, nil
-}
-
-func parseBinaryPGM(data []byte) (stdimage.Image, error) {
-	offset := 0
-	magic, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-	if magic != "P5" {
-		return nil, fmt.Errorf("unsupported pgm magic: %s", magic)
-	}
-
-	widthToken, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-	heightToken, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-	maxValueToken, err := nextPPMToken(data, &offset)
-	if err != nil {
-		return nil, err
-	}
-
-	width, err := strconv.Atoi(widthToken)
-	if err != nil || width <= 0 {
-		return nil, fmt.Errorf("invalid pgm width: %s", widthToken)
-	}
-	height, err := strconv.Atoi(heightToken)
-	if err != nil || height <= 0 {
-		return nil, fmt.Errorf("invalid pgm height: %s", heightToken)
-	}
-	maxValue, err := strconv.Atoi(maxValueToken)
-	if err != nil || maxValue != 255 {
-		return nil, fmt.Errorf("unsupported pgm max value: %s", maxValueToken)
-	}
-
-	if offset < len(data) && isPPMWhitespace(data[offset]) {
-		offset++
-	}
-
-	pixelBytes := width * height
-	if len(data)-offset < pixelBytes {
-		return nil, fmt.Errorf("truncated pgm raster: expected %d bytes, got %d", pixelBytes, len(data)-offset)
-	}
-
-	out := stdimage.NewGray(stdimage.Rect(0, 0, width, height))
-	copy(out.Pix, data[offset:offset+pixelBytes])
-	return out, nil
-}
-
-func nextPPMToken(data []byte, offset *int) (string, error) {
-	skipPPMHeaderWhitespace(data, offset)
-	if *offset >= len(data) {
-		return "", fmt.Errorf("unexpected end of ppm header")
-	}
-
-	start := *offset
-	for *offset < len(data) && !isPPMWhitespace(data[*offset]) {
-		*offset++
-	}
-	return string(data[start:*offset]), nil
-}
-
-func skipPPMHeaderWhitespace(data []byte, offset *int) {
-	for *offset < len(data) {
-		if isPPMWhitespace(data[*offset]) {
-			*offset++
-			continue
-		}
-		if data[*offset] == '#' {
-			for *offset < len(data) && data[*offset] != '\n' && data[*offset] != '\r' {
-				*offset++
-			}
-			continue
-		}
-		return
-	}
-}
-
-func isPPMWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
-}
-
 // DecodeConfig returns the JPEG image configuration.
 func (d *JPEGDecoder) DecodeConfig(data []byte) (stdimage.Config, error) {
-	r := bytes.NewReader(data)
-	cfg, err := jpeg.DecodeConfig(r)
+	cfg, err := d.decoder().DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return stdimage.Config{}, errors.Invalid("jpeg_config", err)
 	}
-	return cfg, nil
+	return cfg.ImageConfig(), nil
 }
 
 // ColorSpace returns the color space for JPEG images.

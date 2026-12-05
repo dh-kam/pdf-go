@@ -137,7 +137,13 @@ func (p *TIFFPredictor) Decode(data []byte, columns int, colors int, bitsPerComp
 func (p *TIFFPredictor) DecodeInPlace(data []byte, columns int, colors int, bitsPerComponent int) ([]byte, error) {
 	// TIFF predictor works on bytes, so we need to calculate bytes per row
 	// For TIFF predictor, each sample is assumed to be a full byte
+	if columns <= 0 || colors <= 0 || int64(columns) > int64(defaultMaxDecompressedBytes)/int64(colors) {
+		return nil, fmt.Errorf("%w: invalid TIFF predictor row dimensions (%d x %d)", ErrInvalidParameters, columns, colors)
+	}
 	bytesPerRow := columns * colors
+	if bytesPerRow <= 0 {
+		return nil, fmt.Errorf("%w: bytes per row must be positive", ErrInvalidParameters)
+	}
 
 	if len(data)%bytesPerRow != 0 {
 		return nil, fmt.Errorf("%w: data length %d is not a multiple of row size %d",
@@ -178,14 +184,24 @@ func (p *PNGPredictor) Decode(data []byte, columns int, colors int, bitsPerCompo
 func (p *PNGPredictor) DecodeInPlace(data []byte, columns int, colors int, bitsPerComponent int) ([]byte, error) {
 	// PDF PNG predictors use the PNG "bytes per pixel" distance for
 	// Sub/Average/Paeth left references, while rows remain bit-packed.
-	bytesPerPixel := (colors*bitsPerComponent + 7) / 8
-	bytesPerRow := (columns*colors*bitsPerComponent + 7) / 8
+	if columns <= 0 || colors <= 0 || bitsPerComponent <= 0 || bitsPerComponent > 16 || colors > 64 {
+		return nil, fmt.Errorf("%w: invalid PNG predictor dimensions", ErrInvalidParameters)
+	}
+	bitsPerPixel := int64(colors) * int64(bitsPerComponent)
+	if int64(columns) > (int64(defaultMaxDecompressedBytes)*8-7)/bitsPerPixel {
+		return nil, fmt.Errorf("%w: PNG predictor row size overflow", ErrInvalidParameters)
+	}
+	bytesPerPixel := int((bitsPerPixel + 7) / 8)
+	bytesPerRow := int((int64(columns)*bitsPerPixel + 7) / 8)
 
-	if bytesPerRow == 0 {
+	if bytesPerRow <= 0 || bytesPerPixel <= 0 {
 		return nil, fmt.Errorf("%w: bytes per row is zero", ErrInvalidParameters)
 	}
 
 	totalRowSize := bytesPerRow + 1 // +1 for the PNG filter byte
+	if totalRowSize <= 1 {
+		return nil, fmt.Errorf("%w: invalid PNG total row size", ErrInvalidParameters)
+	}
 
 	if len(data)%totalRowSize != 0 {
 		return nil, fmt.Errorf("%w: data length %d is not a multiple of row size %d",

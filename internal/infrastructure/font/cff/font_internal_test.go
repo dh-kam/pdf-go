@@ -88,45 +88,96 @@ func TestFont_FontDataAndCID(t *testing.T) {
 }
 
 func TestFont_ParseIndexAndHelpers(t *testing.T) {
-	font := &Font{header: &Header{OffSize: 1}}
+	// Per Adobe TN #5176 §5 & Poppler FoFiType1C::getIndex, INDEX count is always
+	// a 2-byte Card16 regardless of header.OffSize, and empty INDEX is 2 bytes only.
+	font := &Font{header: &Header{OffSize: 4}}
 
-	indexData := []byte{1, 1, 1, 2, 0xAB}
+	indexData := []byte{
+		0x00, 0x01, // count = 1 (Card16)
+		1,    // offSize = 1
+		1, 2, // offsets (1-based; 1 byte of data)
+		0xAB,
+	}
 	idx, err := font.parseIndex(bytes.NewReader(indexData))
 	require.NoError(t, err)
 	require.NotNil(t, idx)
 	assert.Equal(t, int32(1), idx.count)
 	assert.Equal(t, uint8(1), idx.offSize)
+	entry, ok := idx.entry(0)
+	require.True(t, ok)
+	assert.Equal(t, []byte{0xAB}, entry)
 
-	emptyIdxData := []byte{0, 1}
+	// Empty INDEX: strictly 2 bytes (0x00, 0x00) with no offSize byte.
+	emptyIdxData := []byte{0x00, 0x00}
 	emptyIdx, err := font.parseIndex(bytes.NewReader(emptyIdxData))
 	require.NoError(t, err)
 	assert.Equal(t, int32(0), emptyIdx.count)
 
+	// 3-byte offset encoding must read exactly 3 bytes per offset, not 4.
+	off3IdxData := []byte{
+		0x00, 0x01, // count = 1
+		3,                // offSize = 3
+		0x00, 0x00, 0x01, // offset[0] = 1
+		0x00, 0x00, 0x03, // offset[1] = 3 (2 bytes of data)
+		'O', 'K',
+	}
+	off3Idx, err := font.parseIndex(bytes.NewReader(off3IdxData))
+	require.NoError(t, err)
+	entry3, ok := off3Idx.entry(0)
+	require.True(t, ok)
+	assert.Equal(t, []byte("OK"), entry3)
+
+	// Truncated count must fail.
 	_, err = font.parseIndex(bytes.NewReader([]byte{1}))
 	require.Error(t, err)
 
-	font.header.OffSize = 4
-	offsize4Malformed := []byte{0, 0}
-	_, err = font.parseIndex(bytes.NewReader(offsize4Malformed))
+	// Maliciously huge offset must fail BEFORE allocating without OOM.
+	hugeOffData := []byte{
+		0x00, 0x01, // count = 1
+		4,                      // offSize = 4
+		0x00, 0x00, 0x00, 0x01, // offset[0] = 1
+		0x7F, 0xFF, 0xFF, 0xFF, // offset[1] = 2 GiB (far exceeds remaining bytes)
+	}
+	_, err = font.parseIndex(bytes.NewReader(hugeOffData))
 	require.Error(t, err)
+}
+
+func TestNewFont_OffSize4DoesNotOOM(t *testing.T) {
+	// Regression test for real CFF 1.0 fonts with header.OffSize == 4
+	// (e.g. pdflatex/LaTeX Type1C & CIDFontType0C subsets like crazyones.pdf).
+	name := "HHXGQB+SFTI1440"
+	data := []byte{
+		1, 0, 4, 4, // CFF 1.0 header with OffSize = 4
+		// Name INDEX: count=1, offSize=1, offsets=[1, 1+len(name)], data=name
+		0x00, 0x01, 0x01, 0x01, byte(1 + len(name)),
+	}
+	data = append(data, []byte(name)...)
+	// Top DICT INDEX: count=1, offSize=1, offsets=[1, 4], data=(CharStrings offset 0: 139 17)
+	data = append(data, 0x00, 0x01, 0x01, 0x01, 0x03, 139, 17)
+	// String INDEX: empty (2 bytes)
+	data = append(data, 0x00, 0x00)
+	// Global Subr INDEX: empty (2 bytes)
+	data = append(data, 0x00, 0x00)
+
+	font, err := NewFont(data)
+	require.NoError(t, err)
+	require.NotNil(t, font)
+	assert.Equal(t, name, font.Name())
 }
 
 func TestFont_ParseTopDictAndDeltaHelpers(t *testing.T) {
 	font := &Font{topDict: &TopDict{}}
+	// Postfix CFF 1.0 Top DICT per Adobe TN #5176 §4:
+	// FontBBox = [0 0 100 200] (op 5), CharStrings = 2 (op 17), ROS = [3 4 5] (op 12 30).
 	topDictData := []byte{
-		6, // FontBBox
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00,
-		17, 141, // CharStrings offset 2
-		19, 0x03, 0x04, 0x05, // ROS for op19
-		0,
+		139, 139, 239, 247, 92, 5, // 0 0 100 200 FontBBox
+		141, 17, // 2 CharStrings
+		142, 143, 144, 12, 30, // 3 4 5 ROS
 	}
 
 	err := font.parseTopDict(topDictData)
 	require.NoError(t, err)
-	assert.Equal(t, []float64{0, 0, 0, 0}, font.topDict.FontBBox)
+	assert.Equal(t, []float64{0, 0, 100, 200}, font.topDict.FontBBox)
 	assert.Equal(t, int32(2), font.topDict.CharStringsOffset)
 	assert.Equal(t, []byte{0x03, 0x04, 0x05}, font.topDict.ROS)
 }
@@ -197,8 +248,8 @@ func TestFont_ParseOperandAndDelta(t *testing.T) {
 func TestFont_CalculateBiasAndCharStringParser(t *testing.T) {
 	font := &Font{}
 	assert.Equal(t, int32(0), font.calculateBias([]int32{}))
-	assert.Equal(t, int32(113), font.calculateBias([]int32{100}))
-	assert.Equal(t, int32(107), font.calculateBias([]int32{1240}))
+	assert.Equal(t, int32(107), font.calculateBias([]int32{100}))
+	assert.Equal(t, int32(1131), font.calculateBias(make([]int32, 1240)))
 
 	commands, err := font.parseCharString([]byte{
 		33, 34, 21, // args and rmoveto
@@ -281,28 +332,26 @@ func TestFont_IsCIDFont(t *testing.T) {
 func TestFont_ParseNameIndex_WithSidValues(t *testing.T) {
 	font := &Font{header: &Header{OffSize: 1}}
 	r := bytes.NewReader([]byte{
-		1,    // count
-		1,    // offSize
-		1, 2, // offsets
-		0x00, 0x00,
-		42, // sid
+		0x00, 0x01, // count = 1
+		1,    // offSize = 1
+		1, 6, // offsets (5 bytes of data)
+		'T', 'e', 's', 't', 'F',
 	})
 
 	err := font.parseNameIndex(r)
 	require.NoError(t, err)
 	require.NotNil(t, font.nameIndex)
 	require.Len(t, font.nameIndex.Names, 1)
-	assert.Equal(t, "sid42", font.nameIndex.Names[0])
+	assert.Equal(t, "TestF", font.nameIndex.Names[0])
 }
 
 func TestFont_ParseStringIndex_WithOneString(t *testing.T) {
 	font := &Font{header: &Header{OffSize: 1}}
 	r := bytes.NewReader([]byte{
-		1, // count
-		1, // offSize
-		1, 4,
+		0x00, 0x01, // count = 1
+		1,    // offSize = 1
+		1, 5, // offsets (4 bytes of data)
 		'a', 'b', 'c', 'd', // string data
-		4, // next offset
 	})
 
 	err := font.parseStringIndex(r)
@@ -315,24 +364,25 @@ func TestFont_ParseStringIndex_WithOneString(t *testing.T) {
 func TestFont_ParseGlobalSubrsAndCharStringsAndLocalSubrs(t *testing.T) {
 	font := &Font{header: &Header{OffSize: 1}}
 	r := bytes.NewReader([]byte{
-		1, 1, // count, offSize
-		1, 1,
-		0x00, // global subr index payload
-		9,    // global subr offset
+		0x00, 0x01, // count = 1
+		1,    // offSize = 1
+		1, 2, // offsets (1 byte payload)
+		0x0B, // return opcode
 	})
 	err := font.parseGlobalSubrs(r)
 	require.NoError(t, err)
 	require.NotNil(t, font.globalSubrs)
 	assert.Equal(t, int32(1), int32(len(font.globalSubrs.Subrs)))
-	assert.Equal(t, int32(9), font.globalSubrs.Subrs[0])
-	assert.Equal(t, int32(113), font.globalSubrs.Bias)
+	assert.Equal(t, int32(1), font.globalSubrs.Subrs[0])
+	assert.Equal(t, int32(107), font.globalSubrs.Bias)
 
 	font = &Font{
 		header: &Header{OffSize: 1},
 		data: []byte{
-			1, 1, // count, offSize
-			1, 1,
-			0x8D, // payload
+			0x00, 0x01, // count = 1
+			1,    // offSize = 1
+			1, 2, // offsets (1 byte payload)
+			0x0E, // endchar
 		},
 		topDict: &TopDict{CharStringsOffset: 0},
 	}
@@ -343,7 +393,7 @@ func TestFont_ParseGlobalSubrsAndCharStringsAndLocalSubrs(t *testing.T) {
 
 	font = &Font{
 		header:      &Header{OffSize: 1},
-		data:        []byte{0, 1, 1, 1, 1, 0x42, 10},
+		data:        []byte{0, 0x00, 0x01, 1, 1, 2, 0x0B},
 		topDict:     &TopDict{PrivateOffset: 0},
 		privateDict: &PrivateDict{SubrsOffset: 1},
 	}
@@ -351,23 +401,21 @@ func TestFont_ParseGlobalSubrsAndCharStringsAndLocalSubrs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, font.privateDict.LocalSubrs)
 	assert.Equal(t, int32(1), int32(len(font.privateDict.LocalSubrs.Subrs)))
-	assert.Equal(t, int32(10), font.privateDict.LocalSubrs.Subrs[0])
-	assert.Equal(t, int32(113), font.privateDict.LocalSubrs.Bias)
+	assert.Equal(t, int32(1), font.privateDict.LocalSubrs.Subrs[0])
+	assert.Equal(t, int32(107), font.privateDict.LocalSubrs.Bias)
 }
 
 func TestFont_ParseTopDict_WithAdditionalOperators(t *testing.T) {
 	font := &Font{topDict: &TopDict{}}
 	err := font.parseTopDict([]byte{
-		7, 139, // BlueValues
-		17, 139, // CharStrings offset
-		18, 251, 139, 139, // Private [size=0 offset=0]
-		19, 0x41, 0x42, 0x43, // ROS
-		0, // END
+		139, 17, // CharStrings = 0
+		149, 159, 18, // Private size=10, offset=20
+		204, 205, 206, 12, 30, // ROS [65 66 67] = "ABC"
 	})
 	require.NoError(t, err)
 	assert.Equal(t, int32(0), font.topDict.CharStringsOffset)
-	assert.Equal(t, int32(0), font.topDict.PrivateSize)
-	assert.Equal(t, int32(0), font.topDict.PrivateOffset)
+	assert.Equal(t, int32(10), font.topDict.PrivateSize)
+	assert.Equal(t, int32(20), font.topDict.PrivateOffset)
 	assert.Equal(t, []byte{'A', 'B', 'C'}, font.topDict.ROS)
 }
 
@@ -383,13 +431,13 @@ func TestFont_ParseDelta_ReservedOpcode(t *testing.T) {
 func buildMinimalCFFData() []byte {
 	return []byte{
 		0x01, 0x00, 0x04, 0x01,
-		// Name INDEX (count=0)
-		0x00, 0x01,
-		// Top DICT INDEX (count=0)
-		0x00, 0x01,
-		// String INDEX empty
-		0x00, 0x01,
-		// Global SUBRS empty
-		0x00, 0x01,
+		// Name INDEX (empty: 2 bytes)
+		0x00, 0x00,
+		// Top DICT INDEX (empty: 2 bytes)
+		0x00, 0x00,
+		// String INDEX (empty: 2 bytes)
+		0x00, 0x00,
+		// Global SUBRS (empty: 2 bytes)
+		0x00, 0x00,
 	}
 }

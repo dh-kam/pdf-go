@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 
@@ -248,7 +247,7 @@ func rawCFFScaleOutline(outline *ftcore.Outline, font *ftcff.CFF, glyphIndex int
 		return
 	}
 	matrix, hasMatrix := rawCFFGlyphFontMatrix(font, glyphIndex)
-	if hasMatrix && !rawCFFDisableFontMatrixNormalization() {
+	if hasMatrix {
 		rawCFFApplyFontMatrix(outline, matrix)
 		rawCFFScaleOutlineByUnits(outline, xPPEM, yPPEM, matrix.unitsPerEm)
 		return
@@ -265,35 +264,59 @@ func rawCFFGlyphFontMatrix(font *ftcff.CFF, glyphIndex int) (rawCFFFontMatrix, b
 	if font == nil {
 		return rawCFFFontMatrix{}, false
 	}
-	if matrix, ok := rawCFFFontMatrixFromDict(font.TopDict); ok {
-		return matrix, true
+	topMat, hasTop := rawCFFRawFontMatrixFromDict(font.TopDict)
+
+	var subMat [6]float64
+	hasSub := false
+	if font.FDSelect != nil && len(font.FontDicts) > 0 {
+		if fdIndex, err := font.FDSelect.FDIndex(glyphIndex); err == nil && fdIndex >= 0 && fdIndex < len(font.FontDicts) {
+			subMat, hasSub = rawCFFRawFontMatrixFromDict(font.FontDicts[fdIndex].Dict)
+		}
 	}
-	if font.FDSelect == nil || len(font.FontDicts) == 0 {
+
+	// Per Adobe Technical Note #5176 §14.2 and Poppler FoFiType1C::getFontMatrix
+	// (FoFiType1C.cc:172-194), when both the Top DICT and the selected FDArray
+	// Font DICT define a FontMatrix, the two matrices must be concatenated.
+	// Notably, a Top DICT with explicit default [0.001 0 0 0.001 0 0] combined
+	// with an FDArray identity [1 0 0 1 0 0] yields [0.001 0 0 0.001 0 0], NOT
+	// [1 0 0 1 0 0] (which would scale outlines 1000x too large).
+	var combined [6]float64
+	switch {
+	case hasTop && hasSub:
+		combined = [6]float64{
+			topMat[0]*subMat[0] + topMat[1]*subMat[2],
+			topMat[0]*subMat[1] + topMat[1]*subMat[3],
+			topMat[2]*subMat[0] + topMat[3]*subMat[2],
+			topMat[2]*subMat[1] + topMat[3]*subMat[3],
+			topMat[4]*subMat[0] + topMat[5]*subMat[2] + subMat[4],
+			topMat[4]*subMat[1] + topMat[5]*subMat[3] + subMat[5],
+		}
+	case hasTop:
+		combined = topMat
+	case hasSub:
+		combined = subMat
+	default:
 		return rawCFFFontMatrix{}, false
 	}
-	fdIndex, err := font.FDSelect.FDIndex(glyphIndex)
-	if err != nil || fdIndex < 0 || fdIndex >= len(font.FontDicts) {
+	if rawCFFDefaultFontMatrix(combined) {
 		return rawCFFFontMatrix{}, false
 	}
-	return rawCFFFontMatrixFromDict(font.FontDicts[fdIndex].Dict)
+	return rawCFFNormalizeFontMatrix(combined)
 }
 
-func rawCFFFontMatrixFromDict(dict map[int][]float64) (rawCFFFontMatrix, bool) {
+func rawCFFRawFontMatrixFromDict(dict map[int][]float64) ([6]float64, bool) {
+	var matrix [6]float64
 	operands, ok := dict[rawCFFOpFontMatrix]
 	if !ok || len(operands) < 6 {
-		return rawCFFFontMatrix{}, false
+		return matrix, false
 	}
-	var matrix [6]float64
 	for i := range matrix {
 		if math.IsInf(operands[i], 0) || math.IsNaN(operands[i]) {
-			return rawCFFFontMatrix{}, false
+			return [6]float64{}, false
 		}
 		matrix[i] = operands[i]
 	}
-	if rawCFFDefaultFontMatrix(matrix) {
-		return rawCFFFontMatrix{}, false
-	}
-	return rawCFFNormalizeFontMatrix(matrix)
+	return matrix, true
 }
 
 func rawCFFDefaultFontMatrix(matrix [6]float64) bool {
@@ -364,29 +387,10 @@ func rawCFFScaleOutlineFractional(outline *ftcore.Outline, xPPEM, yPPEM int) {
 }
 
 func rawCFFScaleOutlineByUnits(outline *ftcore.Outline, xPPEM, yPPEM, unitsPerEm int) {
-	if rawCFFDisableFractionalScale() {
-		xScale := rawCFFSizeScaleForUnits(xPPEM, unitsPerEm)
-		yScale := rawCFFSizeScaleForUnits(yPPEM, unitsPerEm)
-		for i := range outline.Points {
-			outline.Points[i].X = ftmath.MulFix(rawCFFDesignUnit(outline.Points[i].X), xScale)
-			outline.Points[i].Y = ftmath.MulFix(rawCFFDesignUnit(outline.Points[i].Y), yScale)
-		}
-		return
-	}
 	for i := range outline.Points {
 		outline.Points[i].X = rawCFFScaleFractionalDesignCoord(outline.Points[i].X, xPPEM, unitsPerEm)
 		outline.Points[i].Y = rawCFFScaleFractionalDesignCoord(outline.Points[i].Y, yPPEM, unitsPerEm)
 	}
-}
-
-func rawCFFDisableFontMatrixNormalization() bool {
-	v := strings.TrimSpace(os.Getenv("PDF_DEBUG_RAW_CFF_DISABLE_FONT_MATRIX_NORMALIZATION"))
-	return v != "" && v != "0" && !strings.EqualFold(v, "false")
-}
-
-func rawCFFDisableFractionalScale() bool {
-	v := strings.TrimSpace(os.Getenv("PDF_DEBUG_RAW_CFF_DISABLE_FRACTIONAL_SCALE"))
-	return v != "" && v != "0" && !strings.EqualFold(v, "false")
 }
 
 func rawCFFScaleFractionalDesignCoord(v int32, ppem, unitsPerEm int) int32 {

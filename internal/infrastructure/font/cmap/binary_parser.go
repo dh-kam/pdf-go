@@ -298,11 +298,18 @@ func (p *BinaryParser) parseFormat12(cmap *BaseCMap, platformID, encodingID uint
 		endCharCode := p.readUint32()
 		startGlyphID := p.readUint32()
 
-		// Create mapping for this group
-		delta := int32(startGlyphID) - int32(startCharCode)
-		for charCode := startCharCode; charCode <= endCharCode; charCode++ {
-			glyphID := uint32(int32(charCode) + delta)
-			cmap.SetCIDMapping(charCode, glyphID)
+		if startCharCode > endCharCode {
+			continue
+		}
+		span := uint64(endCharCode) - uint64(startCharCode) + 1
+		if span > maxCMapRangeSpan || uint64(len(cmap.cidMapping))+span > maxCMapTotalEntries {
+			return fmt.Errorf("format 12 cmap range [%#x..%#x] exceeds allowed entry budget", startCharCode, endCharCode)
+		}
+		// Create mapping for this group using uint64 loop counter to avoid uint32 wraparound
+		delta := int64(startGlyphID) - int64(startCharCode)
+		for charCode := uint64(startCharCode); charCode <= uint64(endCharCode); charCode++ {
+			glyphID := uint32(int64(charCode) + delta)
+			cmap.SetCIDMapping(uint32(charCode), glyphID)
 		}
 	}
 

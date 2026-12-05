@@ -63,4 +63,5 @@ type imageDrawOptions struct {
 	popplerBilinearOrigin        bool
 	popplerFixedScaleAverage     bool
 	forceScaleThenFlip           bool
+	tilingPattern                bool
 }

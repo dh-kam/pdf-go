@@ -1,8 +1,6 @@
 package renderer
 
 import (
-	"os"
-
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
 
@@ -28,22 +26,8 @@ func (defaultTextPlacement) CurrentRenderingMatrix(e *Evaluator) [6]float64 {
 }
 
 func (p defaultTextPlacement) CurrentPosition(e *Evaluator) (float64, float64) {
-	if usePopplerTextCurrentShift() {
-		if e.textCurrentValid {
-			return e.textCurrentX, e.textCurrentY
-		}
-	}
 	trm := p.CurrentRenderingMatrix(e)
-	if usePopplerTextCurrentShift() {
-		e.textCurrentX = trm[4]
-		e.textCurrentY = trm[5]
-		e.textCurrentValid = true
-	}
 	return trm[4], trm[5]
-}
-
-func usePopplerTextCurrentShift() bool {
-	return os.Getenv("PDF_DEBUG_POPPLER_TEXT_SHIFT") == "1"
 }
 
 func (defaultTextPlacement) GlyphAdvance(e *Evaluator, charCode uint32, font entity.Font, fontSize float64) float64 {

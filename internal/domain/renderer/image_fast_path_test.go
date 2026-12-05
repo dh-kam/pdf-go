@@ -35,7 +35,7 @@ func TestNewPackedRawRGBImageForCanvasAcceptsSafeRawRGB(t *testing.T) {
 	assert.Equal(t, data, rgb.Pix)
 }
 
-func TestNewPackedRawRGBImageForCanvasAcceptsSoftMaskedSafeRawRGB(t *testing.T) {
+func TestNewPackedRawRGBImageForCanvasRejectsSoftMaskedSafeRawRGB(t *testing.T) {
 	data := []byte{
 		0x10, 0x20, 0x30,
 		0x40, 0x50, 0x60,
@@ -50,11 +50,11 @@ func TestNewPackedRawRGBImageForCanvasAcceptsSoftMaskedSafeRawRGB(t *testing.T) 
 		Mask:             infraimage.NewBitmapMask(2, 1, false),
 	}
 
+	// Packed RawRGB fast path rejects soft-masked images (mask-without-matte
+	// and matte cases both go through non-packed drawers).
 	img, ok := newPackedRawRGBImageForCanvas(data, imgData, false, nil, nil)
-	require.True(t, ok)
-	rgb, ok := img.(*infraimage.RGBImage)
-	require.True(t, ok)
-	assert.Equal(t, data, rgb.Pix)
+	assert.False(t, ok)
+	assert.Nil(t, img)
 
 	img, ok = newPackedRawRGBImageForCanvas(data, imgData, false, nil, []float64{1, 1, 1})
 	assert.False(t, ok)

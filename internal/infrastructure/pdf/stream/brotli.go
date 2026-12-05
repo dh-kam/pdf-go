@@ -20,9 +20,13 @@ func DecodeBrotli(input []byte) ([]byte, error) {
 	}
 
 	reader := brotli.NewReader(bytes.NewReader(input))
-	output, err := io.ReadAll(reader)
+	limited := io.LimitReader(reader, defaultMaxDecompressedBytes+1)
+	output, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, fmt.Errorf("brotli decode failed: %w", err)
+	}
+	if len(output) > defaultMaxDecompressedBytes {
+		return nil, fmt.Errorf("brotli decode failed: %w", ErrDecompressedSizeExceeded)
 	}
 
 	return output, nil

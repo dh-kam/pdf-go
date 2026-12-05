@@ -4,6 +4,7 @@ package cache
 import (
 	"context"
 	"fmt"
+	"image"
 	"sync"
 	"time"
 
@@ -121,6 +122,8 @@ type lruCache struct {
 	currentBytes int64
 	ttl          time.Duration
 	mu           sync.RWMutex
+	stopCh       chan struct{}
+	closeOnce    sync.Once
 }
 
 // NewLRUCache creates a new LRU cache with the given configuration.
@@ -141,6 +144,7 @@ func NewLRUCache(config domaincache.CacheConfig) domaincache.LRUCache {
 		ttl:      config.TTL,
 		entries:  make(map[domaincache.CacheKey]*lruEntry),
 		stats:    newCacheStats(),
+		stopCh:   make(chan struct{}),
 	}
 
 	// Start cleanup goroutine
@@ -186,11 +190,19 @@ func (c *lruCache) SetWithTTL(ctx context.Context, key domaincache.CacheKey, val
 
 	// Check if entry already exists
 	if entry, ok := c.entries[key]; ok {
-		// Update existing entry
+		// Update existing entry and keep currentBytes accurate
+		newSize := c.estimateSize(value)
+		c.currentBytes += newSize - entry.size
+		entry.size = newSize
 		entry.value = value
 		entry.expiredAt = time.Now().Add(ttl)
 		c.moveToFront(entry)
 		entry.Touch()
+		if c.maxBytes > 0 && c.currentBytes > c.maxBytes {
+			for c.currentBytes > c.maxBytes && c.tail != nil && c.tail != entry {
+				c.evictOne()
+			}
+		}
 		return nil
 	}
 
@@ -383,25 +395,66 @@ func (c *lruCache) removeEntry(entry *lruEntry) {
 
 // estimateSize estimates the size of a value in bytes.
 func (c *lruCache) estimateSize(value interface{}) int64 {
-	// Default size estimation
+	// Accurate size estimation for byte buffers, strings, and decoded raster images.
 	switch v := value.(type) {
 	case []byte:
 		return int64(len(v))
 	case string:
 		return int64(len(v))
+	case *image.RGBA:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Pix))
+	case *image.NRGBA:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Pix))
+	case *image.Gray:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Pix))
+	case *image.Alpha:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Pix))
+	case *image.RGBA64:
+		if v == nil {
+			return 0
+		}
+		return int64(len(v.Pix))
 	default:
 		// Default to 1KB for unknown types
 		return 1024
 	}
 }
 
-// cleanup periodically removes expired entries.
+// Close stops the background cleanup goroutine and releases its ticker.
+// Safe to call multiple times.
+func (c *lruCache) Close() error {
+	c.closeOnce.Do(func() {
+		if c.stopCh != nil {
+			close(c.stopCh)
+		}
+	})
+	return nil
+}
+
+// cleanup periodically removes expired entries until Close is called.
 func (c *lruCache) cleanup(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		c.Purge(context.Background())
+	for {
+		select {
+		case <-ticker.C:
+			c.Purge(context.Background())
+		case <-c.stopCh:
+			return
+		}
 	}
 }
 

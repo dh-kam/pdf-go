@@ -95,8 +95,8 @@ func parseSymbolDictionarySegment(data []byte) (symbolDictionarySegment, error) 
 
 	numExSyms := binary.BigEndian.Uint32(data[offset : offset+4])
 	numNewSyms := binary.BigEndian.Uint32(data[offset+4 : offset+8])
-	if numExSyms > uint32(maxInt()) || numNewSyms > uint32(maxInt()) {
-		return symbolDictionarySegment{}, fmt.Errorf("symbol dictionary count too large")
+	if numExSyms > maxJBIG2Symbols || numNewSyms > maxJBIG2Symbols {
+		return symbolDictionarySegment{}, fmt.Errorf("symbol dictionary count too large: ex=%d new=%d", numExSyms, numNewSyms)
 	}
 	segment.numExSyms = int(numExSyms)
 	segment.numNewSyms = int(numNewSyms)
@@ -127,6 +127,9 @@ func decodeSymbolDictionarySegmentWithCodeTables(segment segmentHeader, dictiona
 		return symbolDictionary{}, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("missing context source symbol dictionary"))
 	}
 	symCodeLen := symbolCodeLength(len(inputSymbols)+dictSegment.numNewSyms, dictSegment.huff)
+	if len(inputSymbols)+dictSegment.numNewSyms > maxJBIG2Symbols || dictSegment.numExSyms > maxJBIG2Symbols {
+		return symbolDictionary{}, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("total symbol count exceeds budget"))
+	}
 	if dictSegment.huff {
 		allSymbols := make([]*stdimage.Gray, 0, len(inputSymbols)+dictSegment.numNewSyms)
 		allSymbols = append(allSymbols, inputSymbols...)
@@ -467,6 +470,9 @@ func decodeHuffmanCollectiveSymbolClass(decoder *huffmanDecoder, tables huffmanS
 }
 
 func decodeHuffmanCollectiveBitmap(decoder *huffmanDecoder, width, height, bitmapSize int) (*stdimage.Gray, error) {
+	if err := validateJBIG2Dimensions(width, height); err != nil {
+		return nil, errors.Invalid("jbig2_symbol_dictionary", err)
+	}
 	img := stdimage.NewGray(stdimage.Rect(0, 0, width, height))
 	for i := range img.Pix {
 		img.Pix[i] = 0xff
@@ -567,7 +573,7 @@ func decodeArithmeticSymbolBitmaps(decoder *ArithmeticDecoder, segment symbolDic
 
 		symWidth := 0
 		classSymbols := 0
-		for len(symbols) < segment.numNewSyms {
+		for {
 			dw, ok, err := decoder.DecodeInt(intStats.iadw)
 			if err != nil {
 				return nil, errors.Invalid("jbig2_symbol_dictionary", err)
@@ -575,12 +581,15 @@ func decodeArithmeticSymbolBitmaps(decoder *ArithmeticDecoder, segment symbolDic
 			if !ok {
 				break
 			}
+			if len(symbols) >= segment.numNewSyms {
+				return nil, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("too many symbols in arithmetic symbol dictionary"))
+			}
 			if dw < 0 && -dw >= symWidth {
 				return nil, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("invalid symbol width delta %d", dw))
 			}
 			symWidth += dw
-			if symWidth <= 0 {
-				return nil, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("invalid symbol width %d", symWidth))
+			if err := validateJBIG2Dimensions(symWidth, symHeight); err != nil {
+				return nil, errors.Invalid("jbig2_symbol_dictionary", err)
 			}
 
 			var img *stdimage.Gray

@@ -9,16 +9,18 @@ import (
 
 // Page represents a PDF page.
 type Page struct {
-	resources   *Dict
-	dict        *Dict
-	doc         *Document
-	annotations []*Annotation
-	contents    []Object
-	mediaBox    [4]float64
-	cropBox     [4]float64
-	index       int
-	rotate      int
-	ref         Ref
+	resources      *Dict
+	dict           *Dict
+	doc            *Document
+	annotations    []*Annotation
+	contents       []Object
+	mediaBox       [4]float64
+	cropBox        [4]float64
+	index          int
+	rotate         int
+	ref            Ref
+	mediaBoxParsed bool
+	cropBoxParsed  bool
 }
 
 // NewPage creates a new Page.
@@ -61,73 +63,193 @@ func (p *Page) Index() int {
 
 // MediaBox returns the media box rectangle [x1, y1, x2, y2].
 func (p *Page) MediaBox() [4]float64 {
-	if p.mediaBox[0] == 0 && p.mediaBox[1] == 0 && p.mediaBox[2] == 0 && p.mediaBox[3] == 0 {
+	if !p.mediaBoxParsed {
 		p.parseMediaBox()
 	}
 	return p.mediaBox
 }
 
-// parseMediaBox parses the media box from the page dictionary.
+// parseMediaBox parses the media box from the page dictionary and its /Parent chain.
+// Matches upstream Poppler PageAttrs::PageAttrs + PageAttrs::readBox (Page.cc:112-262):
+// defaults to US Letter [0, 0, 612, 792] when missing or invalid (including [0, 0, 0, 0]).
 func (p *Page) parseMediaBox() {
-	mediaBoxVal := p.inheritedValue(Name("MediaBox"))
-	if mediaBoxVal == nil {
-		// Default to US Letter size (in points)
-		p.mediaBox = [4]float64{0, 0, 612, 792}
+	p.mediaBoxParsed = true
+	if box, ok := p.readInheritedBox(Name("MediaBox")); ok {
+		p.mediaBox = box
 		return
 	}
-
-	mediaBoxArr, ok := mediaBoxVal.(*Array)
-	if !ok || mediaBoxArr.Len() != 4 {
-		// Default to US Letter size
-		p.mediaBox = [4]float64{0, 0, 612, 792}
-		return
-	}
-
-	for i := 0; i < 4; i++ {
-		elem := mediaBoxArr.Get(i)
-		switch v := elem.(type) {
-		case *Integer:
-			p.mediaBox[i] = float64(v.Value())
-		case *Real:
-			p.mediaBox[i] = v.Value()
-		default:
-			p.mediaBox[i] = 0
-		}
-	}
+	// Default to US Letter size (in points)
+	p.mediaBox = [4]float64{0, 0, 612, 792}
 }
 
-// CropBox returns the crop box rectangle.
+// CropBox returns the crop box rectangle clipped to MediaBox.
 func (p *Page) CropBox() [4]float64 {
-	if p.cropBox[0] == 0 && p.cropBox[1] == 0 && p.cropBox[2] == 0 && p.cropBox[3] == 0 {
+	if !p.cropBoxParsed {
 		p.parseCropBox()
-	}
-	if p.cropBox[0] == 0 && p.cropBox[1] == 0 && p.cropBox[2] == 0 && p.cropBox[3] == 0 {
-		return p.MediaBox()
 	}
 	return p.cropBox
 }
 
-// parseCropBox parses the crop box from the page dictionary.
+// parseCropBox parses the crop box from the page dictionary and its /Parent chain,
+// clamping its dimensions and coordinates to MediaBox.
+// Matches upstream Poppler PageAttrs::PageAttrs (Page.cc:144-161) and
+// Page::Page -> PageAttrs::clipBoxes -> PDFRectangle::clipTo (Page.cc:200-206, 283;
+// PDFRectangle.h:56-78).
 func (p *Page) parseCropBox() {
-	cropBoxVal := p.inheritedValue(Name("CropBox"))
-	if cropBoxVal == nil {
+	p.cropBoxParsed = true
+	mediaBox := p.MediaBox()
+
+	cropBox, haveCropBox := p.readInheritedBox(Name("CropBox"))
+	if !haveCropBox {
+		p.cropBox = mediaBox
 		return
 	}
 
-	cropBoxArr, ok := cropBoxVal.(*Array)
-	if !ok || cropBoxArr.Len() != 4 {
-		return
+	// CropBox cannot be bigger than MediaBox (Poppler Page.cc:151-161).
+	if cropBox[2]-cropBox[0] > mediaBox[2]-mediaBox[0] {
+		cropBox[0] = mediaBox[0]
+		cropBox[2] = mediaBox[2]
+	}
+	if cropBox[3]-cropBox[1] > mediaBox[3]-mediaBox[1] {
+		cropBox[1] = mediaBox[1]
+		cropBox[3] = mediaBox[3]
 	}
 
-	for i := 0; i < 4; i++ {
-		elem := cropBoxArr.Get(i)
-		switch v := elem.(type) {
-		case *Integer:
-			p.cropBox[i] = float64(v.Value())
-		case *Real:
-			p.cropBox[i] = v.Value()
+	// Clip CropBox to MediaBox (Poppler PageAttrs::clipBoxes / PDFRectangle::clipTo).
+	p.cropBox = clipRectTo(cropBox, mediaBox)
+}
+
+// readInheritedBox walks from the page dictionary up through /Parent nodes and
+// returns the first valid box matching Poppler PageAttrs::readBox semantics.
+func (p *Page) readInheritedBox(key Name) ([4]float64, bool) {
+	if p == nil || p.dict == nil {
+		return [4]float64{}, false
+	}
+
+	cur := p.dict
+	seen := map[*Dict]struct{}{}
+
+	for cur != nil {
+		if _, ok := seen[cur]; ok {
+			return [4]float64{}, false
+		}
+		seen[cur] = struct{}{}
+
+		if box, ok := p.readBoxFromDict(cur, key); ok {
+			return box, true
+		}
+
+		parentVal := cur.Get(Name("Parent"))
+		if parentVal == nil {
+			return [4]float64{}, false
+		}
+
+		switch v := parentVal.(type) {
+		case *Dict:
+			cur = v
+		case Ref:
+			if p.doc == nil || p.doc.XRef() == nil {
+				return [4]float64{}, false
+			}
+			obj, err := p.doc.XRef().Fetch(v)
+			if err != nil {
+				return [4]float64{}, false
+			}
+			parentDict, ok := obj.(*Dict)
+			if !ok {
+				return [4]float64{}, false
+			}
+			cur = parentDict
+		default:
+			return [4]float64{}, false
 		}
 	}
+
+	return [4]float64{}, false
+}
+
+// readBoxFromDict parses a 4-number PDF rectangle from dict[key], rejecting
+// non-numeric elements and all-zero [0,0,0,0] rectangles and normalizing
+// x1 <= x2, y1 <= y2 (Poppler PageAttrs::readBox, Page.cc:208-262).
+func (p *Page) readBoxFromDict(dict *Dict, key Name) ([4]float64, bool) {
+	val := dict.Get(key)
+	if val == nil {
+		return [4]float64{}, false
+	}
+	if ref, ok := val.(Ref); ok {
+		if p.doc == nil || p.doc.XRef() == nil {
+			return [4]float64{}, false
+		}
+		resolved, err := p.doc.XRef().Fetch(ref)
+		if err != nil {
+			return [4]float64{}, false
+		}
+		val = resolved
+	}
+
+	arr, ok := val.(*Array)
+	if !ok || arr.Len() != 4 {
+		return [4]float64{}, false
+	}
+
+	var box [4]float64
+	for i := 0; i < 4; i++ {
+		elem := arr.Get(i)
+		if ref, isRef := elem.(Ref); isRef {
+			if p.doc == nil || p.doc.XRef() == nil {
+				return [4]float64{}, false
+			}
+			resolved, err := p.doc.XRef().Fetch(ref)
+			if err != nil {
+				return [4]float64{}, false
+			}
+			elem = resolved
+		}
+		switch v := elem.(type) {
+		case *Integer:
+			box[i] = float64(v.Value())
+		case *Real:
+			box[i] = v.Value()
+		default:
+			return [4]float64{}, false
+		}
+	}
+
+	if box[0] == 0 && box[1] == 0 && box[2] == 0 && box[3] == 0 {
+		return [4]float64{}, false
+	}
+	if box[0] > box[2] {
+		box[0], box[2] = box[2], box[0]
+	}
+	if box[1] > box[3] {
+		box[1], box[3] = box[3], box[1]
+	}
+	return box, true
+}
+
+// clipRectTo clips box coordinates to limit (Poppler PDFRectangle::clipTo).
+func clipRectTo(box, limit [4]float64) [4]float64 {
+	if box[0] < limit[0] {
+		box[0] = limit[0]
+	} else if box[0] > limit[2] {
+		box[0] = limit[2]
+	}
+	if box[2] < limit[0] {
+		box[2] = limit[0]
+	} else if box[2] > limit[2] {
+		box[2] = limit[2]
+	}
+	if box[1] < limit[1] {
+		box[1] = limit[1]
+	} else if box[1] > limit[3] {
+		box[1] = limit[3]
+	}
+	if box[3] < limit[1] {
+		box[3] = limit[1]
+	} else if box[3] > limit[3] {
+		box[3] = limit[3]
+	}
+	return box
 }
 
 // Rotate returns the page rotation in degrees.
@@ -322,6 +444,11 @@ func (p *Page) Annotations() ([]*Annotation, error) {
 		if annotsVal == nil {
 			p.annotations = []*Annotation{}
 			return p.annotations, nil
+		}
+		if ref, ok := annotsVal.(Ref); ok && p.doc != nil && p.doc.XRef() != nil {
+			if resolved, err := p.doc.XRef().Fetch(ref); err == nil {
+				annotsVal = resolved
+			}
 		}
 
 		annotsArray, ok := annotsVal.(*Array)

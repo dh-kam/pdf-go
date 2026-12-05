@@ -1,107 +1,9 @@
 package splash
 
 import (
-	"fmt"
-	"os"
-	"sync/atomic"
-
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
-
-var (
-	gouraudStatsDirectCalls      uint64
-	gouraudStatsPatternCalls     uint64
-	gouraudStatsPatternHits      uint64
-	gouraudStatsPatternParamHits uint64
-	gouraudStatsPatternAnnounced uint32
-	gouraudTracePixels           = parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_GOURAUD_TRACE"))
-)
-
-func gouraudStatsEnabled() bool {
-	return os.Getenv("PDF_DEBUG_SPLASH_GOURAUD_STATS") != ""
-}
-
-func recordGouraudPatternStats(hit, parameterized bool) {
-	if !gouraudStatsEnabled() {
-		return
-	}
-	total := atomic.AddUint64(&gouraudStatsPatternCalls, 1)
-	hits := atomic.LoadUint64(&gouraudStatsPatternHits)
-	paramHits := atomic.LoadUint64(&gouraudStatsPatternParamHits)
-	if hit {
-		hits = atomic.AddUint64(&gouraudStatsPatternHits, 1)
-		if parameterized {
-			paramHits = atomic.AddUint64(&gouraudStatsPatternParamHits, 1)
-		}
-	}
-	if atomic.CompareAndSwapUint32(&gouraudStatsPatternAnnounced, 0, 1) || total%100000 == 0 {
-		fmt.Fprintf(os.Stderr, "SPLASH_GOURAUD_STATS pattern_getcolor total=%d hits=%d misses=%d parameterized_hits=%d\n",
-			total, hits, total-hits, paramHits)
-	}
-}
-
-func shouldTraceGouraudPixel(x, y int) bool {
-	for _, pixel := range gouraudTracePixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
-}
-
-type gouraudDirectStats struct {
-	callID               uint64
-	triangles            int
-	parameterized        int
-	written              uint64
-	clipPathWrites       uint64
-	clipRejectedByBinary uint64
-	clipMissing          uint64
-	hasPath              bool
-	evenOdd              bool
-	alphaBitmap          bool
-	fillAlpha            float64
-	blendFunc            bool
-	softMask             bool
-}
-
-func newGouraudDirectStats(sp *Splash, p *xpath.Path, eo bool) *gouraudDirectStats {
-	if !gouraudStatsEnabled() {
-		return nil
-	}
-	stats := &gouraudDirectStats{
-		callID:    atomic.AddUint64(&gouraudStatsDirectCalls, 1),
-		hasPath:   p != nil,
-		evenOdd:   eo,
-		fillAlpha: 1,
-	}
-	if sp != nil {
-		if sp.bitmap != nil {
-			stats.alphaBitmap = sp.bitmap.alpha != nil
-		}
-		if sp.state != nil {
-			stats.fillAlpha = sp.state.fillAlpha
-			stats.blendFunc = sp.state.blendFunc != nil
-			stats.softMask = sp.state.softMask != nil
-		}
-	}
-	return stats
-}
-
-func (s *gouraudDirectStats) print() {
-	if s == nil {
-		return
-	}
-	patternTotal := atomic.LoadUint64(&gouraudStatsPatternCalls)
-	patternHits := atomic.LoadUint64(&gouraudStatsPatternHits)
-	patternParamHits := atomic.LoadUint64(&gouraudStatsPatternParamHits)
-	fmt.Fprintf(os.Stderr, "SPLASH_GOURAUD_STATS direct_fill call=%d triangles=%d parameterized_triangles=%d written=%d clip_path_writes=%d clip_rejected_by_binary_test=%d clip_missing=%d path_arg=%t even_odd=%t alpha_bitmap=%t fill_alpha=%.6f blend_func=%t soft_mask=%t pattern_getcolor_total=%d pattern_getcolor_hits=%d pattern_getcolor_parameterized_hits=%d\n",
-		s.callID, s.triangles, s.parameterized, s.written, s.clipPathWrites,
-		s.clipRejectedByBinary, s.clipMissing, s.hasPath, s.evenOdd,
-		s.alphaBitmap, s.fillAlpha, s.blendFunc, s.softMask,
-		patternTotal, patternHits, patternParamHits)
-}
 
 // GouraudVertex is one mesh vertex with device-space coords + per-channel color
 // (Splash.cc::gouraudTriangleShadedFill, Splash.cc:5255).
@@ -234,47 +136,28 @@ func (s *GouraudShader) findContainingTriangle(px, py float64) (int, float64, fl
 // device pixel coordinates while sweeping Y.
 func (s *GouraudShader) GetColor(x, y int, c *Color) bool {
 	if c == nil || len(s.Triangles) < 3 {
-		recordGouraudPatternStats(false, len(s.Functions) > 0)
 		return false
 	}
 	if len(s.Functions) > 0 {
-		param, idx, ok := s.parameterizedScanlineValueWithTriangle(x, y)
+		param, _, ok := s.parameterizedScanlineValueWithTriangle(x, y)
 		if !ok {
-			recordGouraudPatternStats(false, true)
 			return false
 		}
 		out, err := evalShadingFunctions(s.Functions, []float64{param})
 		if err != nil || len(out) == 0 {
-			recordGouraudPatternStats(false, true)
 			return false
 		}
 		*c = packShadingOutput(out, s.Mapper, s.ColorSpace, s.Mode)
-		if shouldTraceGouraudPixel(x, y) {
-			v0, v1, v2 := s.triangleVerts(idx)
-			fmt.Fprintf(os.Stderr, "SPLASH_GOURAUD_TRACE x=%d y=%d tri=%d param=%.12f color=(%d,%d,%d) v0=(%.6f,%.6f,%.12f) v1=(%.6f,%.6f,%.12f) v2=(%.6f,%.6f,%.12f)\n",
-				x, y, idx, param, (*c)[0], (*c)[1], (*c)[2],
-				v0.X, v0.Y, firstParam(v0.Params),
-				v1.X, v1.Y, firstParam(v1.Params),
-				v2.X, v2.Y, firstParam(v2.Params))
-		}
-		recordGouraudPatternStats(true, true)
 		return true
 	}
 	fx := float64(x)
 	fy := float64(y)
 	idx, w0, w1, w2 := s.findContainingTriangle(fx, fy)
 	if idx < 0 {
-		recordGouraudPatternStats(false, false)
 		return false
 	}
 	v0, v1, v2 := s.triangleVerts(idx)
 	blendColor(v0.Color, v1.Color, v2.Color, w0, w1, w2, c)
-	if shouldTraceGouraudPixel(x, y) {
-		fmt.Fprintf(os.Stderr, "SPLASH_GOURAUD_TRACE x=%d y=%d tri=%d weights=(%.12f,%.12f,%.12f) color=(%d,%d,%d) v0=(%.6f,%.6f) v1=(%.6f,%.6f) v2=(%.6f,%.6f)\n",
-			x, y, idx, w0, w1, w2, (*c)[0], (*c)[1], (*c)[2],
-			v0.X, v0.Y, v1.X, v1.Y, v2.X, v2.Y)
-	}
-	recordGouraudPatternStats(true, false)
 	return true
 }
 
@@ -365,17 +248,11 @@ func (v *gouraudVert3) sortByY() {
 // the Poppler-style rounded-vertex sweep at Splash.cc:5337-5506. Per project
 // memory rasterization with rounded vertex (NOT float barycentric per-pixel)
 // gains parity vs Poppler.
-func (sp *Splash) rasterizeTriangle(t *gouraudVert3, stats *gouraudDirectStats) {
+func (sp *Splash) rasterizeTriangle(t *gouraudVert3) {
 	t.sortByY()
 	x, y, color := t.x, t.y, t.c
 	parameterized := len(t.functions) > 0 &&
 		len(t.params[0]) > 0 && len(t.params[1]) > 0 && len(t.params[2]) > 0
-	if stats != nil {
-		stats.triangles++
-		if parameterized {
-			stats.parameterized++
-		}
-	}
 
 	// Degenerate: det(T) == 0 (Splash.cc:5372).
 	if (x[0]-x[2])*(y[1]-y[2])-(x[1]-x[2])*(y[0]-y[2]) == 0 {
@@ -485,7 +362,7 @@ func (sp *Splash) rasterizeTriangle(t *gouraudVert3, stats *gouraudDirectStats) 
 					continue
 				}
 				px = packShadingOutput(out, t.mapper, t.colorSpace, t.mode)
-				sp.writeBitmapPixel(X, Y, px, stats)
+				sp.writeBitmapPixel(X, Y, px)
 				continue
 			}
 			w0, w1, w2, ok := barycentric(float64(X), yt, fx0, fy0, fx1, fy1, fx2, fy2)
@@ -509,7 +386,7 @@ func (sp *Splash) rasterizeTriangle(t *gouraudVert3, stats *gouraudDirectStats) 
 				w2 = 1
 			}
 			blendColor(color[0], color[1], color[2], w0, w1, w2, &px)
-			sp.writeBitmapPixel(X, Y, px, stats)
+			sp.writeBitmapPixel(X, Y, px)
 		}
 	}
 }
@@ -596,7 +473,7 @@ func gouraudEdgeLimitMap(t *gouraudVert3, edge [2]int) [2]float64 {
 // writeBitmapPixel writes pixel `c` directly into the bitmap, mirroring the
 // direct-blit path at Splash.cc:5483-5503 used when noTransparency holds.
 // Channel count is selected from the bitmap mode.
-func (sp *Splash) writeBitmapPixel(x, y int, c Color, stats *gouraudDirectStats) {
+func (sp *Splash) writeBitmapPixel(x, y int, c Color) {
 	bm := sp.bitmap
 	if bm == nil || bm.data == nil {
 		return
@@ -613,24 +490,9 @@ func (sp *Splash) writeBitmapPixel(x, y int, c Color, stats *gouraudDirectStats)
 		return
 	}
 	if clip, ok := sp.state.clip.(*xpath.Clip); ok && clip != nil {
-		if clip.HasPathClip() && stats != nil {
-			stats.clipPathWrites++
-		}
 		if !clip.Test(x, y) {
-			if stats != nil {
-				stats.clipRejectedByBinary++
-			}
 			return
 		}
-	} else if stats != nil {
-		stats.clipMissing++
-	}
-	before := lastWriterSample{}
-	if shouldTraceLastWriterPixel(x, y) {
-		before = captureLastWriterSample(bm, x, y)
-	}
-	if stats != nil {
-		stats.written++
 	}
 	for k := 0; k < bpp; k++ {
 		bm.data[off+k] = c[k]
@@ -641,7 +503,6 @@ func (sp *Splash) writeBitmapPixel(x, y int, c Color, stats *gouraudDirectStats)
 			bm.alpha[ai] = 0xFF
 		}
 	}
-	traceLastWriter("gouraud", sp, bm, x, y, before)
 }
 
 // FillGouraudTriangleShadedFill drives a Gouraud mesh fill — called by the
@@ -651,14 +512,14 @@ func (sp *Splash) writeBitmapPixel(x, y int, c Color, stats *gouraudDirectStats)
 // Path argument `p` mirrors the optional bbox path used by `sh`; for the
 // direct-blit branch we ignore it (the mesh defines its own coverage).
 func (sp *Splash) FillGouraudTriangleShadedFill(shader *GouraudShader, p *xpath.Path, eo bool) error {
+	_ = p
+	_ = eo
 	if shader == nil {
 		return ErrBadArg
 	}
 	if sp == nil || sp.bitmap == nil {
 		return ErrBadArg
 	}
-	stats := newGouraudDirectStats(sp, p, eo)
-	defer stats.print()
 	for i := 0; i < shader.nTriangles(); i++ {
 		v0, v1, v2 := shader.triangleVerts(i)
 		// Map device coords to integer raster vertices (Splash.cc:5326-5333).
@@ -680,7 +541,7 @@ func (sp *Splash) FillGouraudTriangleShadedFill(shader *GouraudShader, p *xpath.
 		t.mapper = shader.Mapper
 		t.colorSpace = shader.ColorSpace
 		t.mode = shader.Mode
-		sp.rasterizeTriangle(t, stats)
+		sp.rasterizeTriangle(t)
 	}
 	return nil
 }

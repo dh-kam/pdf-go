@@ -6,7 +6,22 @@ import (
 	stdimage "image"
 )
 
-const regionInfoLength = 17
+const (
+	regionInfoLength  = 17
+	maxJBIG2Dimension = 65536
+	maxJBIG2Pixels    = 64 * 1024 * 1024 // 64M pixels cap
+	maxJBIG2Symbols   = 1_000_000
+)
+
+func validateJBIG2Dimensions(w, h int) error {
+	if w <= 0 || h <= 0 || w > maxJBIG2Dimension || h > maxJBIG2Dimension {
+		return fmt.Errorf("jbig2 dimensions %dx%d exceed safety limit", w, h)
+	}
+	if int64(w)*int64(h) > maxJBIG2Pixels {
+		return fmt.Errorf("jbig2 pixel count %dx%d exceeds budget (%d)", w, h, maxJBIG2Pixels)
+	}
+	return nil
+}
 
 const (
 	jbig2CombineOr byte = iota
@@ -81,15 +96,17 @@ func parseRegionInfo(data []byte) (regionInfo, int, error) {
 		return regionInfo{}, 0, fmt.Errorf("truncated region info")
 	}
 
+	rawW := binary.BigEndian.Uint32(data[0:4])
+	rawH := binary.BigEndian.Uint32(data[4:8])
+	if rawW == 0 || rawH == 0 || rawW > maxJBIG2Dimension || rawH > maxJBIG2Dimension || uint64(rawW)*uint64(rawH) > maxJBIG2Pixels {
+		return regionInfo{}, 0, fmt.Errorf("invalid region dimensions: %dx%d", rawW, rawH)
+	}
 	info := regionInfo{
-		width:  int(binary.BigEndian.Uint32(data[0:4])),
-		height: int(binary.BigEndian.Uint32(data[4:8])),
+		width:  int(rawW),
+		height: int(rawH),
 		x:      int(binary.BigEndian.Uint32(data[8:12])),
 		y:      int(binary.BigEndian.Uint32(data[12:16])),
 		flags:  data[16],
-	}
-	if info.width <= 0 || info.height <= 0 {
-		return regionInfo{}, 0, fmt.Errorf("invalid region dimensions: %dx%d", info.width, info.height)
 	}
 
 	return info, regionInfoLength, nil
@@ -129,6 +146,9 @@ func validateBitmapSegmentBody(segment segmentHeader) error {
 }
 
 func decodeGenericRegion(region genericRegion) (*stdimage.Gray, error) {
+	if err := validateJBIG2Dimensions(region.info.width, region.info.height); err != nil {
+		return nil, err
+	}
 	img := stdimage.NewGray(stdimage.Rect(0, 0, region.info.width, region.info.height))
 	for i := range img.Pix {
 		img.Pix[i] = 0xff
@@ -334,7 +354,11 @@ func paintBilevelRow(img *stdimage.Gray, y int, row []byte) {
 }
 
 func composeRegionOnPage(pageInfo *JBIG2Header, regionInfo regionInfo, region *stdimage.Gray) *stdimage.Gray {
-	page := stdimage.NewGray(stdimage.Rect(0, 0, pageInfo.Width, pageInfo.Height))
+	w, h := pageInfo.Width, pageInfo.Height
+	if err := validateJBIG2Dimensions(w, h); err != nil {
+		w, h = 1, 1
+	}
+	page := stdimage.NewGray(stdimage.Rect(0, 0, w, h))
 	pixel := uint8(0xff)
 	if pageInfo.DefaultPixel {
 		pixel = 0x00

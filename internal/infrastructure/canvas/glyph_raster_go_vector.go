@@ -3,7 +3,6 @@ package canvas
 import (
 	"image"
 	"image/color"
-	"math"
 
 	"golang.org/x/image/vector"
 
@@ -100,19 +99,6 @@ func downsampleAlphaMaskStrategy(src *image.Alpha, factor int) *image.Alpha {
 				continue
 			}
 			avg := sum / count
-			// Skip the float round-trip when gamma == 1.0 (default). uint32(x*255)
-			// truncation loses a 1 LSB on edge alphas (e.g. avg=1 → 0.00392 → 0.9996 → 0)
-			// even when the math is mathematically identity. That off-by-one shows up
-			// as a uniform (-1,-1,-1) residual on glyph anti-aliased edges (K2 finding).
-			gamma := textGlyphGammaForDebug()
-			if gamma != 1.0 && avg > 0 && avg < 255 {
-				normalized := float64(avg) / 255.0
-				boosted := math.Pow(normalized, gamma)
-				avg = uint32(boosted * 255.0)
-				if avg > 255 {
-					avg = 255
-				}
-			}
 			dst.SetAlpha(x, y, color.Alpha{A: uint8(avg)})
 		}
 	}

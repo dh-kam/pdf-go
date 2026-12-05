@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 package pdf
 
 import (
@@ -154,25 +156,4 @@ func normalizeRotation(rotation int) int {
 	}
 	steps := int(math.Round(float64(normalized) / 90.0))
 	return (steps * 90) % 360
-}
-
-func (d *Document) pageMediaBoxOverride(sourceIndex int) ([4]float64, bool) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	box, ok := d.pageMediaBoxes[sourceIndex]
-	return box, ok
-}
-
-func (d *Document) pageCropBoxOverride(sourceIndex int) ([4]float64, bool) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	box, ok := d.pageCropBoxes[sourceIndex]
-	return box, ok
-}
-
-func (d *Document) pageRotationOverride(sourceIndex int) (int, bool) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	rotation, ok := d.pageRotations[sourceIndex]
-	return rotation, ok
 }

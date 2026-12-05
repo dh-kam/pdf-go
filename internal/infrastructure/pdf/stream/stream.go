@@ -2,6 +2,7 @@
 package stream
 
 import (
+	"fmt"
 	"bytes"
 	"io"
 
@@ -119,6 +120,10 @@ func (s *Stream) Decode() ([]byte, error) {
 	case entity.Name:
 		filters = []entity.Name{v}
 	case *entity.Array:
+		const maxFilterChainDepth = 16
+		if v.Len() > maxFilterChainDepth {
+			return nil, fmt.Errorf("stream filter chain depth %d exceeds safety limit %d", v.Len(), maxFilterChainDepth)
+		}
 		filters = make([]entity.Name, v.Len())
 		for i := 0; i < v.Len(); i++ {
 			elem := v.Get(i)

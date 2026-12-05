@@ -47,3 +47,53 @@ func TestIsNarrowSystemFontFallback_OnlyAllowsUbuntuFamily(t *testing.T) {
 	assert.False(t, isNarrowSystemFontFallback("Helvetica"))
 	assert.False(t, isNarrowSystemFontFallback("XYZABC+CMR10"))
 }
+
+func TestBuildPopplerFcPattern_FontDescriptorFamilyOverridesBase14(t *testing.T) {
+	eval := NewEvaluator(nil)
+
+	fd := entity.NewDict()
+	fd.Set(entity.Name("FontFamily"), entity.NewString("Times New Roman"))
+	fd.Set(entity.Name("FontWeight"), entity.NewInteger(700))
+	fd.Set(entity.Name("FontStretch"), entity.Name("Normal"))
+	fd.Set(entity.Name("Flags"), entity.NewInteger(34))
+
+	fontDict := entity.NewDict()
+	fontDict.Set(entity.Name("FontDescriptor"), fd)
+
+	assert.Equal(t,
+		"Times New Roman:lang=xx:weight=200:width=100",
+		buildPopplerFcPattern(eval, fontDict, "TrueType", "TimesNewRomanPS-BoldMT"),
+	)
+	assert.Equal(t,
+		"ArialNarrow:lang=xx",
+		buildPopplerFcPattern(eval, entity.NewDict(), "TrueType", "ArialNarrow"),
+	)
+	assert.Equal(t,
+		"Times New Roman:lang=xx",
+		buildPopplerFcPattern(eval, entity.NewDict(), "CIDFontType2", "Times New Roman"),
+	)
+}
+
+func TestApplyCIDFontWidthsFromDict_PopulatesWidthsByCode(t *testing.T) {
+	eval := NewEvaluator(nil)
+	base := &glyphRenderTestFont{
+		name:    "ExternalTTF",
+		charMap: map[uint32]uint32{57: 28},
+		upem:    2048,
+	}
+	cidFont := &cidIdentityFont{
+		base:                   base,
+		useExternalUnicodeCMap: true,
+	}
+	dict := entity.NewDict()
+	dict.Set(entity.Name("W"), entity.NewArray(
+		entity.NewInteger(57),
+		entity.NewArray(entity.NewReal(593.262)),
+	))
+	mapped := eval.applyFontMetricsFromDict(dict, cidFont)
+	typed, ok := unwrapCharCodeWidthFont(mapped)
+	require.True(t, ok)
+	w, found := typed.GetCharCodeWidth(57)
+	require.True(t, found)
+	assert.InDelta(t, 593.262*2048.0/1000.0, w, 1e-6)
+}

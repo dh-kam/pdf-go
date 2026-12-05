@@ -158,9 +158,10 @@ func TestDocumentPageCount_KeepsDeclaredCountWhenPositiveCountDeltaIsTooSmall(t 
 	catalog.Set(Name("/Pages"), pagesRef)
 
 	x := &pageScanXRefMock{
-		pagesRef:    pagesRef,
-		pagesDict:   pagesDict,
-		scannedRefs: []Ref{NewRef(1, 0), NewRef(2, 0)},
+		pagesRef:         pagesRef,
+		pagesDict:        pagesDict,
+		scannedRefs:      []Ref{NewRef(1, 0), NewRef(2, 0)},
+		syntheticCatalog: true,
 	}
 
 	doc := NewDocument(x)
@@ -185,9 +186,10 @@ func TestDocumentPageCount_RecoversByPageScanWhenPositiveCountLooksTooSmall(t *t
 	catalog.Set(Name("/Pages"), pagesRef)
 
 	x := &pageScanXRefMock{
-		pagesRef:    pagesRef,
-		pagesDict:   pagesDict,
-		scannedRefs: []Ref{NewRef(1, 0), NewRef(2, 0), NewRef(3, 0), NewRef(4, 0)},
+		pagesRef:         pagesRef,
+		pagesDict:        pagesDict,
+		scannedRefs:      []Ref{NewRef(1, 0), NewRef(2, 0), NewRef(3, 0), NewRef(4, 0)},
+		syntheticCatalog: true,
 	}
 
 	doc := NewDocument(x)
@@ -197,6 +199,33 @@ func TestDocumentPageCount_RecoversByPageScanWhenPositiveCountLooksTooSmall(t *t
 	require.NoError(t, err)
 	assert.Equal(t, 4, count)
 	assert.Equal(t, 1, x.recoverCalls)
+}
+
+func TestDocumentPageCount_HonorsValidPagesTreeEvenWithOrphanPageObjects(t *testing.T) {
+	pagesRef := NewRef(1, 0)
+
+	pagesDict := NewDict()
+	pagesDict.Set(Name("/Type"), Name("Pages"))
+	pagesDict.Set(Name("/Count"), NewInteger(1))
+	pagesDict.Set(Name("/Kids"), NewArray(NewRef(4, 0)))
+
+	catalog := NewDict()
+	catalog.Set(Name("/Type"), Name("Catalog"))
+	catalog.Set(Name("/Pages"), pagesRef)
+
+	x := &pageScanXRefMock{
+		pagesRef:    pagesRef,
+		pagesDict:   pagesDict,
+		scannedRefs: []Ref{NewRef(4, 0), NewRef(5, 0), NewRef(6, 0), NewRef(7, 0), NewRef(8, 0), NewRef(9, 0)},
+	}
+
+	doc := NewDocument(x)
+	doc.SetCatalog(catalog)
+
+	count, err := doc.PageCount()
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	assert.Equal(t, 0, x.recoverCalls)
 }
 
 func TestDocumentPageCount_UsesLinearizedBlankFallbackWhenSyntheticCatalogIsSmaller(t *testing.T) {
@@ -246,9 +275,10 @@ func TestDocumentGetPage_RecoversByPageScanWhenPositiveCountLooksTooSmall(t *tes
 	catalog.Set(Name("/Pages"), pagesRef)
 
 	x := &pageScanXRefMock{
-		pagesRef:    pagesRef,
-		pagesDict:   pagesDict,
-		scannedRefs: []Ref{NewRef(1, 0), NewRef(2, 0), NewRef(3, 0), NewRef(4, 0)},
+		pagesRef:         pagesRef,
+		pagesDict:        pagesDict,
+		scannedRefs:      []Ref{NewRef(1, 0), NewRef(2, 0), NewRef(3, 0), NewRef(4, 0)},
+		syntheticCatalog: true,
 	}
 
 	doc := NewDocument(x)

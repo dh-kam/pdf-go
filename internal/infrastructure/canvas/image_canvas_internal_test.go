@@ -27,56 +27,17 @@ func TestSplitTextCodes(t *testing.T) {
 	assert.Equal(t, []uint32{0x4E00, 0x4E8C}, cid)
 }
 
-func TestDebugStrokePathToggles(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_STROKE_SEGMENTS", "1")
-	assert.True(t, shouldSkipStrokeSegmentsForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_STROKE_SEGMENTS", "0")
-	assert.False(t, shouldSkipStrokeSegmentsForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_CLOSED_STROKE_OUTLINES", "1")
-	assert.True(t, shouldSkipClosedStrokeOutlinesForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_CLOSED_STROKE_OUTLINES", "0")
-	assert.False(t, shouldSkipClosedStrokeOutlinesForDebug())
-
-	t.Setenv("PDF_DEBUG_STROKE_TRACE_SUBPATHS", "1")
-	assert.True(t, shouldTraceStrokeSubpathsForDebug())
-
-	t.Setenv("PDF_DEBUG_STROKE_TRACE_SUBPATHS", "0")
-	assert.False(t, shouldTraceStrokeSubpathsForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_STROKE_ADJUST_OUTLINES", "1")
-	assert.True(t, shouldSkipStrokeAdjustOutlinesForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_STROKE_ADJUST_OUTLINES", "0")
-	assert.False(t, shouldSkipStrokeAdjustOutlinesForDebug())
-
-	t.Setenv("PDF_DEBUG_STROKE_ADJUST_TRAILING_INSET", "1")
-	assert.True(t, shouldUseStrokeAdjustTrailingInsetForDebug())
-
-	t.Setenv("PDF_DEBUG_STROKE_ADJUST_TRAILING_INSET", "0")
-	assert.False(t, shouldUseStrokeAdjustTrailingInsetForDebug())
-
-	t.Setenv("PDF_DEBUG_TILING_PATTERN_PER_TILE_REPLAY", "1")
-	assert.True(t, shouldReplayTilingPatternPerTileForDebug())
-
-	t.Setenv("PDF_DEBUG_TILING_PATTERN_PER_TILE_REPLAY", "0")
-	assert.False(t, shouldReplayTilingPatternPerTileForDebug())
-}
-
 func TestShouldReplayTilingPatternPerTile(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TILING_PATTERN_PER_TILE_REPLAY", "0")
 	fillOps := []renderer.Operator{{Opcode: "f"}}
 	strokeOps := []renderer.Operator{{Opcode: "S"}}
 	assert.True(t, shouldReplayTilingPatternPerTile(nil, 5, 11, false))
 	assert.True(t, shouldReplayTilingPatternPerTile(nil, 11, 5, false))
+	assert.True(t, shouldReplayTilingPatternPerTile(nil, 7, 7, false), "<=8px cells always replay")
 	assert.False(t, shouldReplayTilingPatternPerTile(nil, 11, 11, false))
 	assert.True(t, shouldReplayTilingPatternPerTile(fillOps, 11, 11, true))
-	assert.False(t, shouldReplayTilingPatternPerTile(strokeOps, 11, 11, true))
-
-	t.Setenv("PDF_DEBUG_TILING_PATTERN_PER_TILE_REPLAY", "1")
-	assert.True(t, shouldReplayTilingPatternPerTile(nil, 11, 11, false))
+	assert.True(t, shouldReplayTilingPatternPerTile(strokeOps, 11, 11, true),
+		"stroke-only micro-tiles (<=16) replay to keep device phase")
+	assert.False(t, shouldReplayTilingPatternPerTile(strokeOps, 32, 32, true))
 }
 
 func TestTilingPatternStepMismatch(t *testing.T) {
@@ -242,15 +203,6 @@ func TestStrokeAdjustAxisAlignedOutlinesAppliesTrailingInsetOnlyUnderDebugGate(t
 	gotDefault := strokeAdjustAxisAlignedOutlines(outlines)
 	assert.Equal(t, 22.0, gotDefault[0][2].x)
 	assert.Equal(t, 30.0, gotDefault[0][1].y)
-
-	t.Setenv("PDF_DEBUG_STROKE_ADJUST_TRAILING_INSET", "1")
-	gotInset := strokeAdjustAxisAlignedOutlines(outlines)
-	assert.Equal(t, 21.99, gotInset[0][2].x)
-	assert.Equal(t, 29.99, gotInset[0][1].y)
-	assert.Equal(t, 10.0, gotInset[0][0].x)
-	assert.Equal(t, 20.0, gotInset[0][0].y)
-	assert.Equal(t, 19.99, gotInset[1][2].x)
-	assert.Equal(t, 29.99, gotInset[1][1].y)
 }
 
 func TestStrokePolylineIsAxisAligned(t *testing.T) {
@@ -509,20 +461,6 @@ func TestMockTextFont_RenderGlyph(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, p)
 	assert.Empty(t, font.rendered)
-}
-
-func TestTextGlyphSupersampleFactorForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TEXT_GLYPH_SUPERSAMPLE", "")
-	assert.Equal(t, 2, textGlyphSupersampleFactorForDebug())
-
-	t.Setenv("PDF_DEBUG_TEXT_GLYPH_SUPERSAMPLE", "2")
-	assert.Equal(t, 2, textGlyphSupersampleFactorForDebug())
-
-	t.Setenv("PDF_DEBUG_TEXT_GLYPH_SUPERSAMPLE", "0")
-	assert.Equal(t, 1, textGlyphSupersampleFactorForDebug())
-
-	t.Setenv("PDF_DEBUG_TEXT_GLYPH_SUPERSAMPLE", "9")
-	assert.Equal(t, 4, textGlyphSupersampleFactorForDebug())
 }
 
 func TestImageCanvas_TextBitmapRenderDPI(t *testing.T) {
@@ -1604,6 +1542,16 @@ func TestDrawLineSegmentUsesPopplerAAGammaCoverage(t *testing.T) {
 		}
 	}
 	assert.Greater(t, partialPixels, 0)
+}
+
+func TestShouldReplayTilingPatternPerTileIncludesGeoTopoHatchCells(t *testing.T) {
+	strokeOps := []renderer.Operator{{Opcode: "S"}}
+	assert.True(t, shouldReplayTilingPatternPerTile(strokeOps, 7, 7, false),
+		"7px PGF hatch cells must per-tile replay to preserve device phase")
+	assert.True(t, shouldReplayTilingPatternPerTile(strokeOps, 12, 12, false),
+		"stroke-only tiles up to 16px should replay")
+	assert.False(t, shouldReplayTilingPatternPerTile(nil, 32, 32, false),
+		"large non-stroke tiles keep stamp path")
 }
 
 func TestSplashCompositeOverUsesRoundedDiv255(t *testing.T) {

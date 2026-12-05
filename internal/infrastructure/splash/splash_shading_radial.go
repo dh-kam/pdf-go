@@ -1,9 +1,7 @@
 package splash
 
 import (
-	"fmt"
 	"math"
-	"os"
 
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
@@ -11,8 +9,6 @@ import (
 // radialDegenerateEpsilon mirrors Poppler's RADIAL_EPSILON
 // (SplashOutputDev.cc:329).
 const radialDegenerateEpsilon = 1.0 / 1024.0 / 1024.0
-
-var radialTracePixels = parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_RADIAL_PIXEL_TRACE"))
 
 // RadialShader implements Pattern for PDF Shading Type 3 (radial), evaluated by
 // the generic shaded-fill driver at Splash.cc:6240 (PDF 1.7 §8.7.4.5.4).
@@ -160,10 +156,6 @@ func (s *RadialShader) GetColor(x, y int, c *Color) bool {
 	}
 	funcT := s.T0 + t*(s.T1-s.T0)
 	*c = s.Func(funcT)
-	if shouldTraceRadialPixel(x, y) {
-		fmt.Fprintf(os.Stderr, "SPLASH_RADIAL_PIXEL_TRACE x=%d y=%d fx=%.17g fy=%.17g s=%.17g t=%.17g color=(%d,%d,%d)\n",
-			x, y, fx, fy, t, funcT, c[0], c[1], c[2])
-	}
 	return true
 }
 
@@ -176,23 +168,13 @@ func (s *RadialShader) TestPosition(x, y int) bool {
 	}
 	t, ok := s.computeT(fx, fy)
 	if !ok {
-		if shouldTraceRadialPixel(x, y) {
-			fmt.Fprintf(os.Stderr, "SPLASH_RADIAL_TEST_TRACE x=%d y=%d fx=%.12f fy=%.12f ok=false\n", x, y, fx, fy)
-		}
 		return false
 	}
 	funcT := s.T0 + t*(s.T1-s.T0)
-	inside := false
 	if s.T0 < s.T1 {
-		inside = funcT > s.T0 && funcT < s.T1
-	} else {
-		inside = funcT > s.T1 && funcT < s.T0
+		return funcT > s.T0 && funcT < s.T1
 	}
-	if shouldTraceRadialPixel(x, y) {
-		fmt.Fprintf(os.Stderr, "SPLASH_RADIAL_TEST_TRACE x=%d y=%d fx=%.12f fy=%.12f s=%.12f t=%.12f inside=%t\n",
-			x, y, fx, fy, t, funcT, inside)
-	}
-	return inside
+	return funcT > s.T1 && funcT < s.T0
 }
 
 // SkipShadedFillEdgeCorrection reports whether shadedFill should leave AA edge
@@ -207,15 +189,6 @@ func (s *RadialShader) IsStatic() bool { return false }
 // IsCMYK reports whether the pattern emits CMYK colors (SplashPattern.h:57).
 func (s *RadialShader) IsCMYK() bool {
 	return s.Mode == ModeCMYK8 || s.Mode == ModeDeviceN8
-}
-
-func shouldTraceRadialPixel(x, y int) bool {
-	for _, pixel := range radialTracePixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
 }
 
 // FillRadialShading installs s as the fill pattern and runs the shaded-fill driver (Splash.cc:6240).

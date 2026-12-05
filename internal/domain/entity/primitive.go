@@ -397,6 +397,11 @@ func (a *Array) Items() []Object {
 
 const inlineDictCapacity = 4
 
+const (
+	dictHasSlashKey uint8 = 1 << iota
+	dictHasBareKey
+)
+
 type dictEntry struct {
 	key   Name
 	value Object
@@ -404,10 +409,11 @@ type dictEntry struct {
 
 // Dict represents a PDF dictionary object.
 type Dict struct {
-	items   map[Name]Object
-	inline  [inlineDictCapacity]dictEntry
-	nInline int
-	xref    XRef // Optional: for resolving indirect references
+	items    map[Name]Object
+	inline   [inlineDictCapacity]dictEntry
+	nInline  int32
+	keyFlags uint8 // tracks slash vs bare keys within existing alignment padding
+	xref     XRef  // Optional: for resolving indirect references
 }
 
 // XRef is the interface for resolving indirect references.
@@ -516,6 +522,9 @@ func (d *Dict) GetRaw(key Name) Object {
 // PDF names are commonly represented as "/Name", but some call sites
 // pass names without a leading slash.
 func (d *Dict) lookupKey(key Name) (Object, bool) {
+	if d == nil {
+		return nil, false
+	}
 	if value, ok := d.lookupExact(key); ok {
 		return value, true
 	}
@@ -525,10 +534,25 @@ func (d *Dict) lookupKey(key Name) (Object, bool) {
 		return nil, false
 	}
 
-	// Try the alternative representation:
-	// "/Name" <-> "Name"
+	// Try the alternative representation ("/Name" <-> "Name") only when the
+	// dictionary actually contains keys of the opposite convention.
 	if keyStr[0] == '/' {
+		if d.keyFlags&dictHasBareKey == 0 {
+			return nil, false
+		}
 		return d.lookupExact(Name(keyStr[1:]))
+	}
+	if d.keyFlags&dictHasSlashKey == 0 {
+		return nil, false
+	}
+	if d.items == nil {
+		for i := int32(0); i < d.nInline; i++ {
+			ek := string(d.inline[i].key)
+			if len(ek) == len(keyStr)+1 && ek[0] == '/' && ek[1:] == keyStr {
+				return d.inline[i].value, true
+			}
+		}
+		return nil, false
 	}
 
 	return d.lookupExact(Name("/" + keyStr))
@@ -544,13 +568,52 @@ func (d *Dict) GetTry(keys ...Name) Object {
 	return nil
 }
 
-// Set sets the value for the given key.
+// Set sets the value for the given key. Because lookupKey treats "/Name" and
+// "Name" as the same PDF name, Set also overwrites any existing entry stored
+// under the opposite leading-slash convention so stale entries cannot shadow
+// newly set values.
 func (d *Dict) Set(key Name, value Object) {
+	if len(key) > 0 {
+		if key[0] == '/' {
+			if d.keyFlags&dictHasBareKey != 0 {
+				alt := Name(string(key)[1:])
+				if d.items != nil {
+					delete(d.items, alt)
+				} else {
+					for i := int32(0); i < d.nInline; i++ {
+						if d.inline[i].key == alt {
+							d.inline[i] = dictEntry{key: key, value: value}
+							d.keyFlags |= dictHasSlashKey
+							return
+						}
+					}
+				}
+			}
+			d.keyFlags |= dictHasSlashKey
+		} else {
+			if d.keyFlags&dictHasSlashKey != 0 {
+				if d.items != nil {
+					delete(d.items, Name("/"+string(key)))
+				} else {
+					keyStr := string(key)
+					for i := int32(0); i < d.nInline; i++ {
+						ek := string(d.inline[i].key)
+						if len(ek) == len(keyStr)+1 && ek[0] == '/' && ek[1:] == keyStr {
+							d.inline[i] = dictEntry{key: key, value: value}
+							d.keyFlags |= dictHasBareKey
+							return
+						}
+					}
+				}
+			}
+			d.keyFlags |= dictHasBareKey
+		}
+	}
 	if d.items != nil {
 		d.items[key] = value
 		return
 	}
-	for i := 0; i < d.nInline; i++ {
+	for i := int32(0); i < d.nInline; i++ {
 		if d.inline[i].key == key {
 			d.inline[i].value = value
 			return
@@ -583,7 +646,7 @@ func (d *Dict) Keys() []Name {
 // Len returns the number of entries in the dictionary.
 func (d *Dict) Len() int {
 	if d.items == nil {
-		return d.nInline
+		return int(d.nInline)
 	}
 	return len(d.items)
 }
@@ -593,7 +656,7 @@ func (d *Dict) lookupExact(key Name) (Object, bool) {
 		value, ok := d.items[key]
 		return value, ok
 	}
-	for i := 0; i < d.nInline; i++ {
+	for i := int32(0); i < d.nInline; i++ {
 		if d.inline[i].key == key {
 			return d.inline[i].value, true
 		}
@@ -608,18 +671,18 @@ func (d *Dict) forEachRaw(fn func(Name, Object)) {
 		}
 		return
 	}
-	for i := 0; i < d.nInline; i++ {
+	for i := int32(0); i < d.nInline; i++ {
 		entry := d.inline[i]
 		fn(entry.key, entry.value)
 	}
 }
 
 func (d *Dict) promoteInline(capacity int) {
-	if capacity < d.nInline {
-		capacity = d.nInline
+	if capacity < int(d.nInline) {
+		capacity = int(d.nInline)
 	}
 	items := make(map[Name]Object, capacity)
-	for i := 0; i < d.nInline; i++ {
+	for i := int32(0); i < d.nInline; i++ {
 		entry := d.inline[i]
 		items[entry.key] = entry.value
 		d.inline[i] = dictEntry{}

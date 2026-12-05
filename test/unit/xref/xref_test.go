@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/pdf/xref"
@@ -115,11 +116,20 @@ func TestTable_Parse_EmptyData(t *testing.T) {
 }
 
 func TestTable_Parse_NoStartXRef(t *testing.T) {
+	// Like Poppler's XRef::XRef, a missing startxref triggers xref reconstruction
+	// by object scanning instead of failing immediately. When the scan finds no
+	// catalog, a minimal synthesized one is returned so callers can still proceed.
 	data := []byte("%PDF-1.4\n1 0 obj\n42\nendobj\n%%EOF")
 	table := xref.NewTable(data)
 
-	err := table.Parse()
-	assert.Error(t, err)
+	require.NoError(t, table.Parse())
+
+	catalog, err := table.GetCatalog()
+	require.NoError(t, err)
+	require.NotNil(t, catalog)
+	typ, ok := catalog.Get("Type").(entity.Name)
+	require.True(t, ok)
+	assert.Equal(t, "Catalog", typ.Value())
 }
 
 func TestTable_Parse_SimplePDF(t *testing.T) {

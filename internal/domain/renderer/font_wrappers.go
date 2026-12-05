@@ -2,7 +2,6 @@ package renderer
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
@@ -302,9 +301,6 @@ func (f *widthMappedFont) GetGlyphWidth(glyph uint32) (float64, error) {
 
 	if f.widths != nil {
 		if width, ok := f.widths[glyph]; ok {
-			if width == 500 && shouldIgnoreMappedWidth500ForDebug(f.base.Name()) {
-				return f.base.GetGlyphWidth(glyph)
-			}
 			return width, nil
 		}
 	}
@@ -445,15 +441,9 @@ func (f *glyphSourceOverrideFont) RenderGlyphBitmapTransformedPhased(glyph uint3
 		return nil, 0, 0, 0, 0, fmt.Errorf("font is nil")
 	}
 	if override, ok := f.overrides[glyph]; ok && override.font != nil {
-		if os.Getenv("PDF_DEBUG_TYPE1C_GLYPH_SOURCE") == "1" {
-			fmt.Fprintf(os.Stderr, "GLYPH_SOURCE_TRANSFORMED hit glyph=%d sourceGlyph=%d\n", glyph, override.glyph)
-		}
 		if renderer, ok := override.font.(transformedGlyphBitmapRenderer); ok {
 			return renderer.RenderGlyphBitmapTransformedPhased(override.glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
 		}
-	}
-	if os.Getenv("PDF_DEBUG_TYPE1C_GLYPH_SOURCE") == "1" {
-		fmt.Fprintf(os.Stderr, "GLYPH_SOURCE_TRANSFORMED miss glyph=%d\n", glyph)
 	}
 	renderer, ok := f.base.(transformedGlyphBitmapRenderer)
 	if !ok {
@@ -582,16 +572,9 @@ func (f *type1CCodeToGIDFont) RenderGlyphBitmapTransformedPhased(glyph uint32, s
 		return nil, 0, 0, 0, 0, fmt.Errorf("font is nil")
 	}
 	if override, ok := f.type1COverrideForGlyph(glyph); ok && override.font != nil {
-		if os.Getenv("PDF_DEBUG_TYPE1C_GLYPH_SOURCE") == "1" {
-			code, _ := decodeType1CCodeGlyphToken(glyph)
-			fmt.Fprintf(os.Stderr, "TYPE1C_CODETOGID_TRANSFORMED hit code=%d token=%d sourceGlyph=%d\n", code, glyph, override.glyph)
-		}
 		if renderer, ok := override.font.(transformedGlyphBitmapRenderer); ok {
 			return renderer.RenderGlyphBitmapTransformedPhased(override.glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
 		}
-	}
-	if os.Getenv("PDF_DEBUG_TYPE1C_GLYPH_SOURCE") == "1" {
-		fmt.Fprintf(os.Stderr, "TYPE1C_CODETOGID_TRANSFORMED miss glyph=%d\n", glyph)
 	}
 	if renderer, ok := unwrapTransformedGlyphBitmapRenderer(f.base); ok {
 		return renderer.RenderGlyphBitmapTransformedPhased(glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
@@ -841,17 +824,32 @@ func (f *fontBBoxOverrideFont) Name() string {
 // CharCodeToGlyph returns the CID directly as the GID (Identity mapping).
 // Per PDF spec, CIDFontType2 with Identity CIDToGIDMap maps CID directly to GID.
 type cidIdentityFont struct {
-	base                entity.Font
-	toUnicode           map[uint32]rune // optional CID->Unicode from ToUnicode CMap.
-	preferToUnicodeCMap bool
+	base                   entity.Font
+	toUnicode              map[uint32]rune // optional CID->Unicode from ToUnicode CMap.
+	preferToUnicodeCMap    bool
+	useExternalUnicodeCMap bool // Poppler GfxCIDFont::getCodeToGIDMap (GfxFont.cc:2070-2177)
 }
 
 func (f *cidIdentityFont) CharCodeToGlyph(code uint32) (uint32, error) {
-	if f != nil && f.preferToUnicodeCMap && f.base != nil && len(f.toUnicode) > 0 {
-		if r, ok := f.toUnicode[code]; ok {
-			if glyph, err := f.base.CharCodeToGlyph(uint32(r)); err == nil {
+	if f != nil && f.base != nil && (f.preferToUnicodeCMap || f.useExternalUnicodeCMap) {
+		if len(f.toUnicode) > 0 {
+			if r, ok := f.toUnicode[code]; ok {
+				if glyph, err := f.base.CharCodeToGlyph(uint32(r)); err == nil {
+					return glyph, nil
+				}
+			}
+			if f.useExternalUnicodeCMap {
+				return 0, nil
+			}
+		} else if f.useExternalUnicodeCMap {
+			// Non-embedded CIDFontType2 without ToUnicode: Poppler's
+			// GfxCIDFont::getCodeToGIDMap uses the identity CharCodeToUnicode
+			// mapping (CID == Unicode) and looks up the external TrueType
+			// font's Unicode cmap.
+			if glyph, err := f.base.CharCodeToGlyph(code); err == nil {
 				return glyph, nil
 			}
+			return 0, nil
 		}
 	}
 	// For Identity CIDToGIDMap, CID == GID directly.

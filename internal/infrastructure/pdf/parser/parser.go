@@ -9,6 +9,8 @@ import (
 )
 
 // Parser parses PDF objects from a token stream.
+const defaultMaxParseDepth = 256
+
 type Parser struct {
 	lexer     *Lexer
 	xref      entity.XRef // For resolving indirect references
@@ -19,6 +21,26 @@ type Parser struct {
 	buf3      entity.Object
 	realCount int
 	realCache map[float64]*entity.Real
+	depth     int
+	maxDepth  int
+}
+
+func (p *Parser) enterNesting() error {
+	limit := p.maxDepth
+	if limit <= 0 {
+		limit = defaultMaxParseDepth
+	}
+	if p.depth >= limit {
+		return errors.Invalidf("parse_depth", "maximum container nesting depth %d exceeded", limit)
+	}
+	p.depth++
+	return nil
+}
+
+func (p *Parser) leaveNesting() {
+	if p.depth > 0 {
+		p.depth--
+	}
 }
 
 // NewParser creates a new PDF parser.
@@ -208,6 +230,11 @@ func (p *Parser) ParseObjectWithSpan() (entity.Object, int, int, error) {
 
 // parseDict parses a PDF dictionary.
 func (p *Parser) parseDict() (entity.Object, error) {
+	if err := p.enterNesting(); err != nil {
+		return nil, err
+	}
+	defer p.leaveNesting()
+
 	dict := entity.NewDictWithXRefCapacity(p.xref, p.estimateDictCapacity())
 
 	for {
@@ -589,6 +616,11 @@ func internPDFDictKey(name string) entity.Name {
 
 // parseArray parses a PDF array.
 func (p *Parser) parseArray() (entity.Object, error) {
+	if err := p.enterNesting(); err != nil {
+		return nil, err
+	}
+	defer p.leaveNesting()
+
 	items := make([]entity.Object, 0, 4)
 
 	for {

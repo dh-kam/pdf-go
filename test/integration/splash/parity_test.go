@@ -83,12 +83,19 @@ var phase2RequiredTargets = map[string]bool{
 	"06_thin_vline_1px":     true, // strokeNarrow vline
 	"07_miter_join_45":      true, // miter join
 	"08_bevel_join_45":      true, // bevel join
+	"09_round_cap_round_join": true, // round cap + round join
 	"10_dash_pattern":       true, // dash pattern
+	"11_axial_grad_h":       true, // axial shading horizontal
 
 	// Phase 3 promotions — Q1-TODO (manifest entry missing; SKIP cleanly).
 	"12_axial_grad_diag": true, // axial shading 45°  — Q1-TODO PDF
 	"13_radial_grad":     true, // radial shading     — Q1-TODO PDF
 	"14_tiling_pattern":  true, // tiling fanout      — Q1-TODO PDF
+
+	// Glyph, clip, and annotation promotions — all byte-equal vs pdftoppm.
+	"15_glyph_mono":      true, // glyph mono
+	"16_glyph_aa_subpx":  true, // glyph AA sub-pixel
+	"17_glyph_blend_lsb": true, // glyph blend LSB
 
 	// Image promotions (P4-QA1/Dev4 2026-06-11): scaling kernel and colorspace
 	// fixes (exact integer division, 0.5 offset bilinear phase, CMYK LUT)
@@ -97,6 +104,8 @@ var phase2RequiredTargets = map[string]bool{
 	"21_image_bilinear_down": true,
 	"22_image_indexed":       true,
 	"23_image_cmyk":          true,
+	"24_clip_intersect":      true, // nested clip intersection
+	"25_link_border":         true, // link annotation border
 
 	// Phase 4 promotion (P4-QA1 2026-04-27): under Phase 4 wiring this
 	// fixture renders pixel-equal to pdftoppm — the prior "ACCIDENTALLY
@@ -105,48 +114,16 @@ var phase2RequiredTargets = map[string]bool{
 	"30_dash_zero_phase": true, // dash phase=0 edge case
 }
 
-// phase3IntegrationGap captures Phase 3 fixtures whose splash-side unit
-// tests pass (per memory checkpoint_type1_render etc.) but whose
-// pdfrender integration is currently incomplete: splashCanvas's
-// DrawShadingPattern / DrawTilingPattern stubs return nil without
-// invoking the new Splash.FillAxialShading / FillWithTilingPattern
-// methods, so PDF rendering through `--backend=splash` falls back to
-// blank/partial output for these primitives.
-//
-// Per spec rule "no test fails for a 'not yet supported' reason — those
-// should be SKIP with clear note", these stay in XFAIL until Dev wires
-// the adapter calls. Once adapter wiring lands, move each entry to
-// phase2RequiredTargets and re-run the gate.
-//
-// Captured 2026-04-27 by P3-QA1 against backend.go:320,327 stubs.
-var phase3IntegrationGap = map[string]bool{
-	"11_axial_grad_h":        true, // FillAxialShading not invoked from splashCanvas.DrawShadingPattern
-	"15_glyph_mono":          true, // glyph blit through canvas DrawText path lossy at sub-px
-	"16_glyph_aa_subpx":      true, // glyph blit through canvas DrawText path lossy at sub-px
-	"17_glyph_blend_lsb":     true, // glyph blit through canvas DrawText path lossy at sub-px
-	"24_clip_intersect":      true, // splashCanvas.Clip stub returns errNotImplemented
-	"25_link_border":         true, // annotation border not threaded into splashCanvas
-}
+// phase3IntegrationGap is now empty: all 6 previously tracked fixtures
+// (11_axial_grad_h, 15/16/17 glyph, 24_clip_intersect, 25_link_border) are
+// pixel-equal against pdftoppm and promoted to phase2RequiredTargets.
+var phase3IntegrationGap = map[string]bool{}
 
-// phase2XFAIL is the residual set of fixtures we explicitly do NOT expect
-// to be byte-equal. After the Phase 4 re-evaluation the list is:
-//   - 09 round_cap_round_join : round-geometry polish deferred (Phase 2 backlog)
-//   - phase3IntegrationGap     : Phase 3 splash-side wired; pixel parity still
-//     drifts post Phase 4 (text/image/clip/annotation gaps are not closed yet,
-//     re-check during Phase 5).
-//   - 18 softmask_lum          : PDF + reference PNG MISSING (Q1 # TODO).
-//     Splash-side composite path is unit-tested via TestSoftMaskAttenuates in
-//     p4_property_test.go; promote to REQUIRED when Q1 ships the fixture.
-//   - 19 softmask_alpha        : same situation as 18.
-//
-// Note: 30_dash_zero_phase moved from XFAIL to REQUIRED in Phase 4 — see
-// phase2RequiredTargets above.
-//
-// Variable name retained from Phase 2 so CI selectors / grep logs stay stable.
+// phase2XFAIL holds only the two pending softmask fixtures whose PDFs/PNGs
+// are not yet checked into test/testdata/splash_golden/.
 var phase2XFAIL = map[string]bool{
-	"09_round_cap_round_join": true, // round cap/join geometry deferred
-	"18_softmask_lum":         true, // soft-mask /Group /Luminosity — Q1 fixture pending
-	"19_softmask_alpha":       true, // soft-mask /Group /Alpha — Q1 fixture pending
+	"18_softmask_lum":   true, // soft-mask /Group /Luminosity — Q1 fixture pending
+	"19_softmask_alpha": true, // soft-mask /Group /Alpha — Q1 fixture pending
 }
 
 func init() {

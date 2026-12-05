@@ -77,7 +77,6 @@ func (d *Decoder) Decode(data *image.ImageData) (image.Image, error) {
 	switch data.Filter {
 	case image.FilterDCT:
 		// JPEG
-		traceDeviceCMYKDCTDecodeCandidate(rawData, data)
 		if shouldDecodeDeviceCMYKDCTWithPopplerLine(data) {
 			if img, err = decodeDeviceCMYKDCTWithPopplerLine(rawData, data.Width, data.Height); err == nil {
 				colorSpace = data.ColorSpace
@@ -186,8 +185,7 @@ func shouldDecodeDeviceCMYKDCTWithPopplerLine(data *image.ImageData) bool {
 	// System Poppler/libjpeg matches the Splash line conversion for DeviceCMYK
 	// DCT images in the 2nd corpus; keep it enabled unless explicitly disabled
 	// for diagnostics.
-	popplerLineEnabled := os.Getenv(disableDCTDeviceCMYKPopplerLineEnv) != "1" ||
-		forcedDCTDeviceCMYKBranch() != dctDeviceCMYKBranchAuto
+	popplerLineEnabled := os.Getenv(disableDCTDeviceCMYKPopplerLineEnv) != "1"
 	return popplerLineEnabled &&
 		data != nil &&
 		data.Filter == image.FilterDCT &&
@@ -535,8 +533,7 @@ func (d *Decoder) decodeIndexedImage(
 	// GfxImageColorMap::getRGB(), not the direct DeviceCMYK getRGBLine path.
 	usePopplerIndexedCMYKLookup := base == image.ColorSpaceDeviceCMYK &&
 		cmykConversionMode == image.CMYKConversionModeDefault &&
-		len(iccProfile) == 0 &&
-		os.Getenv("PDF_DEBUG_DISABLE_INDEXED_CMYK_POPPLER_LOOKUP") != "1"
+		len(iccProfile) == 0
 
 	img := stdimage.NewRGBA(stdimage.Rect(0, 0, width, height))
 	pix := img.Pix
@@ -849,6 +846,11 @@ func cmykToRGBA(c, m, y, k uint8) color.RGBA {
 	return colorspace.ConvertDeviceCMYKBytesToRGBA(c, m, y, k)
 }
 
+// ConvertCMYKToRGBA converts a single CMYK pixel using the active conversion mode.
+func ConvertCMYKToRGBA(c, m, y, k uint8, mode string) color.RGBA {
+	return convertCMYKToRGBA(c, m, y, k, mode)
+}
+
 func convertCMYKToRGBA(c, m, y, k uint8, mode string) color.RGBA {
 	switch mode {
 	case image.CMYKConversionModeSimpleSubtractive:
@@ -1016,15 +1018,6 @@ func readRawImageComponent(data []byte, rowStart, bitOffset, bpc int) uint8 {
 func scaleSampleToByte(value float64, maxValue float64) uint8 {
 	if maxValue <= 0 {
 		return 0
-	}
-	if os.Getenv("PDF_DEBUG_IMAGE_BYTE_LOOKUP_QUANT") == "1" {
-		mapped := value / maxValue
-		if mapped < 0 {
-			mapped = 0
-		} else if mapped > 1 {
-			mapped = 1
-		}
-		return uint8(mapped*255.0 + 0.5)
 	}
 	return colorspace.ConvertComponentToByte(value / maxValue)
 }

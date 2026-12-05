@@ -152,39 +152,47 @@ func (m *ColorKeyMask) IsTransparent(color []uint8) bool {
 }
 
 // ApplyColorKeyMask applies a color key mask to an image.
+// Per ISO 32000-1 §8.9.6.4 and Poppler SplashOutputDev::imageSrc
+// (SplashOutputDev.cc:3046-3065), masked-out pixels receive alpha=0 while
+// retaining their original straight RGB samples in NRGBA so downstream
+// interpolation/filtering matches Poppler's separate colorLine/alphaLine model.
 func ApplyColorKeyMask(img stdimage.Image, mask *ColorKeyMask) (stdimage.Image, error) {
 	if mask == nil {
 		return img, nil
 	}
 
 	bounds := img.Bounds()
-	result := stdimage.NewRGBA(bounds)
+	result := stdimage.NewNRGBA(bounds)
 
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			pixel := img.At(x, y)
 
 			var colorComponents []uint8
+			var outR, outG, outB, outA uint8
 			switch p := pixel.(type) {
 			case color.Gray:
 				colorComponents = []uint8{p.Y}
+				outR, outG, outB, outA = p.Y, p.Y, p.Y, 255
 			case color.RGBA:
 				colorComponents = []uint8{p.R, p.G, p.B}
+				outR, outG, outB, outA = p.R, p.G, p.B, p.A
+			case color.NRGBA:
+				colorComponents = []uint8{p.R, p.G, p.B}
+				outR, outG, outB, outA = p.R, p.G, p.B, p.A
 			case color.YCbCr:
-				// Convert to RGB
 				r, g, b := color.YCbCrToRGB(p.Y, p.Cb, p.Cr)
 				colorComponents = []uint8{r, g, b}
+				outR, outG, outB, outA = r, g, b, 255
 			default:
-				// Default to opaque
 				result.Set(x, y, pixel)
 				continue
 			}
 
 			if mask.IsTransparent(colorComponents) {
-				// Make transparent
-				result.SetRGBA(x, y, color.RGBA{R: 0, G: 0, B: 0, A: 0})
+				result.SetNRGBA(x, y, color.NRGBA{R: outR, G: outG, B: outB, A: 0})
 			} else {
-				result.Set(x, y, pixel)
+				result.SetNRGBA(x, y, color.NRGBA{R: outR, G: outG, B: outB, A: outA})
 			}
 		}
 	}
@@ -231,5 +239,8 @@ func DecodeMaskData(data []byte, width, height, bitsPerComponent int, inverted b
 		}
 	}
 
-	return NewBitmapMaskFromImage(mask, inverted), nil
+	// DecodeMaskData has already applied the inverted polarity into mask pixels
+	// (255 = paint, 0 = transparent), so the resulting BitmapMask must have
+	// inverted=false to avoid double-inverting in ApplyMask / DrawImageMask.
+	return NewBitmapMaskFromImage(mask, false), nil
 }

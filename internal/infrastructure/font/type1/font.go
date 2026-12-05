@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"strings"
+	"sync"
 
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
@@ -18,6 +18,7 @@ import (
 
 // Font represents a Type1 font.
 type Font struct {
+	mu                 sync.RWMutex
 	file               *FontFile
 	glyphs             map[uint32]*Glyph
 	encoding           map[byte]string
@@ -452,19 +453,28 @@ func (f *Font) extractMetrics() {
 
 // CharCodeToGlyph maps a character code to a glyph ID.
 func (f *Font) CharCodeToGlyph(code uint32) (uint32, error) {
-	// Check if glyph exists
-	if _, ok := f.glyphs[code]; ok {
+	f.mu.RLock()
+	_, ok := f.glyphs[code]
+	f.mu.RUnlock()
+	if ok {
 		return code, nil
 	}
 
 	// Try to create a default glyph
-	f.createDefaultGlyph(code)
+	f.mu.Lock()
+	if _, ok := f.glyphs[code]; !ok {
+		f.createDefaultGlyph(code)
+	}
+	f.mu.Unlock()
 	return code, nil
 }
 
 // GlyphName returns the name for a glyph ID.
 func (f *Font) GlyphName(glyph uint32) string {
-	if g, ok := f.glyphs[glyph]; ok {
+	f.mu.RLock()
+	g, ok := f.glyphs[glyph]
+	f.mu.RUnlock()
+	if ok {
 		return g.Name
 	}
 
@@ -487,11 +497,14 @@ func (f *Font) GlyphIDByName(name string) (uint32, bool) {
 	}
 	glyph, ok := f.chars[name]
 	if ok && glyph != nil {
+		f.mu.RLock()
 		for glyphID, candidate := range f.glyphs {
 			if candidate == glyph {
+				f.mu.RUnlock()
 				return glyphID, true
 			}
 		}
+		f.mu.RUnlock()
 	}
 	// Glyph name not in encoding — try FreeType name lookup for unencoded glyphs.
 	// Validate that the located glyph has a non-empty outline before returning it.
@@ -521,7 +534,10 @@ func (f *Font) EncodingName(code byte) string {
 
 // GetGlyphWidth returns the width of a glyph in font units.
 func (f *Font) GetGlyphWidth(glyph uint32) (float64, error) {
-	if g, ok := f.glyphs[glyph]; ok {
+	f.mu.RLock()
+	g, ok := f.glyphs[glyph]
+	f.mu.RUnlock()
+	if ok {
 		return g.Width, nil
 	}
 
@@ -569,7 +585,10 @@ func (f *Font) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPath, error
 		}
 	}
 
-	if g, ok := f.glyphs[glyph]; ok {
+	f.mu.RLock()
+	g, ok := f.glyphs[glyph]
+	f.mu.RUnlock()
+	if ok {
 		// Fallback: generate path from decoded commands
 		path, err := f.generatePath(g.Commands, size)
 		if err != nil {
@@ -579,7 +598,6 @@ func (f *Font) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPath, error
 			return g.fallback.font.RenderGlyph(g.fallback.glyph, size)
 		}
 
-		g.Path = path
 		return path, nil
 	}
 
@@ -850,19 +868,6 @@ func (f *Font) freeTypeSourceData() [][]byte {
 		return nil
 	}
 
-	switch strings.TrimSpace(os.Getenv("PDF_DEBUG_TYPE1_FT_SOURCE")) {
-	case "raw":
-		if f.file != nil && len(f.file.rawData) > 0 {
-			return [][]byte{f.file.rawData}
-		}
-		return nil
-	case "otf":
-		if len(f.otfData) > 0 {
-			return [][]byte{f.otfData}
-		}
-		return nil
-	}
-
 	sources := make([][]byte, 0, 2)
 	if f.file != nil && len(f.file.rawData) > 0 {
 		sources = append(sources, f.file.rawData)
@@ -1102,7 +1107,9 @@ func (f *Font) GetAdvanceWidth(charCode uint32, size float64) (float64, error) {
 
 // HasGlyph returns true if the font contains a glyph for the character.
 func (f *Font) HasGlyph(charCode uint32) bool {
+	f.mu.RLock()
 	_, ok := f.glyphs[charCode]
+	f.mu.RUnlock()
 	return ok
 }
 

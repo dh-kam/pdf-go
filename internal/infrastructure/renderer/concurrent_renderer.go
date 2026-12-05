@@ -275,49 +275,62 @@ func pointsToPixels(points, dpi, scale float64) int {
 	return roundedUp
 }
 
-// RenderPages renders multiple pages concurrently.
+// RenderPages renders multiple pages concurrently using a bounded worker pool
+// of size min(maxWorkers, len(pageNumbers)) to prevent O(N) goroutine fan-out.
 func (r *ConcurrentRenderer) RenderPages(ctx context.Context, doc *entity.Document, pageNumbers []int, options domainrenderer.RenderOptions) <-chan domainrenderer.RenderResult {
 	resultChan := make(chan domainrenderer.RenderResult, len(pageNumbers))
+	if len(pageNumbers) == 0 {
+		close(resultChan)
+		return resultChan
+	}
+
+	workers := r.maxWorkers
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(pageNumbers) {
+		workers = len(pageNumbers)
+	}
 
 	var wg sync.WaitGroup
-	workerSemaphore := make(chan struct{}, r.maxWorkers)
+	var nextIdx atomic.Int64
 
-	for _, pageNum := range pageNumbers {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-
-		go func(pn int) {
+		go func() {
 			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(pageNumbers) {
+					return
+				}
+				pn := pageNumbers[idx]
 
-			// Acquire worker slot
-			select {
-			case workerSemaphore <- struct{}{}:
-				defer func() { <-workerSemaphore }()
-			case <-ctx.Done():
+				if err := ctx.Err(); err != nil {
+					resultChan <- domainrenderer.RenderResult{
+						PageNum: pn,
+						Error:   err,
+					}
+					continue
+				}
+
+				page, err := doc.GetPage(pn)
+				if err != nil {
+					resultChan <- domainrenderer.RenderResult{
+						PageNum: pn,
+						Error:   fmt.Errorf("get page %d: %w", pn, err),
+					}
+					continue
+				}
+
+				img, err := r.RenderPage(ctx, page, options)
 				resultChan <- domainrenderer.RenderResult{
 					PageNum: pn,
-					Error:   ctx.Err(),
+					Image:   img,
+					Error:   err,
 				}
-				return
 			}
-
-			// Get page
-			page, err := doc.GetPage(pn)
-			if err != nil {
-				resultChan <- domainrenderer.RenderResult{
-					PageNum: pn,
-					Error:   fmt.Errorf("get page %d: %w", pn, err),
-				}
-				return
-			}
-
-			// Render page
-			img, err := r.RenderPage(ctx, page, options)
-			resultChan <- domainrenderer.RenderResult{
-				PageNum: pn,
-				Image:   img,
-				Error:   err,
-			}
-		}(pageNum)
+		}()
 	}
 
 	// Close channel when all workers complete
@@ -590,11 +603,11 @@ func (s RendererStats) FormCacheHitRate() float64 {
 }
 
 // useYDownBase enables composing the page CTM directly in y-down device space
-// (Poppler GfxState upsideDown), eliminating the per-point page-height flip
-// whose float cancellation flips AA subcells on rotated geometry. Gated while
-// the corpus validates the migration; enable with GO_PDF_YDOWN_BASE=1.
+// (Poppler GfxState upsideDown), matching Poppler's floating-point CTM
+// accumulation and eliminating per-point page-height flip cancellation.
+// Enabled by default; set GO_PDF_YDOWN_BASE=0 to fall back to legacy y-up CTM.
 func useYDownBase() bool {
-	return os.Getenv("GO_PDF_YDOWN_BASE") == "1"
+	return os.Getenv("GO_PDF_YDOWN_BASE") != "0"
 }
 
 func normalizePageRotation(rotation int) int {

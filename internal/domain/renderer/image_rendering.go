@@ -9,7 +9,6 @@ import (
 	stdimage "image"
 	"image/color"
 	"math"
-	"os"
 	"strconv"
 	"strings"
 
@@ -174,9 +173,6 @@ func (e *Evaluator) evaluateImageXObject(xobj *entity.Stream, name entity.Name) 
 		iccComponents = e.resolveICCBasedComponentCount(colorSpaceObj)
 	}
 
-	if shouldSkipAllImagesForDebug() {
-		return nil
-	}
 	if imageMask {
 		decode := e.resolveImageDecodeArray(dict.Get(pdfNameDecode))
 		paintBitOne := resolveImageMaskPaintBit(decode)
@@ -200,19 +196,11 @@ func (e *Evaluator) evaluateImageXObject(xobj *entity.Stream, name entity.Name) 
 	// Resolve color space for raw image decoding.
 	colorSpace, ok := e.resolveImageColorSpace(colorSpaceObj)
 	if !ok {
-		if debugImageDecodeErrors() {
-			fmt.Fprintf(os.Stderr, "PDF_IMAGE_SKIP name=%s reason=colorspace raw_cs=%T:%v filter=%v w=%.0f h=%.0f bpc=%d data=%d\n",
-				name, colorSpaceObj, colorSpaceObj, filterObj, width, height, bpc, len(data))
-		}
 		// Unsupported color space: skip image rendering for now.
 		return nil
 	}
 	colorMapper, ok := e.resolveImageColorMapper(colorSpace, colorSpaceObj)
 	if !ok {
-		if debugImageDecodeErrors() {
-			fmt.Fprintf(os.Stderr, "PDF_IMAGE_SKIP name=%s reason=colorspace_mapper cs=%s raw_cs=%T:%v filter=%v w=%.0f h=%.0f bpc=%d data=%d\n",
-				name, colorSpace, colorSpaceObj, colorSpaceObj, filterObj, width, height, bpc, len(data))
-		}
 		return nil
 	}
 
@@ -221,10 +209,6 @@ func (e *Evaluator) evaluateImageXObject(xobj *entity.Stream, name entity.Name) 
 	if colorSpace == "Indexed" {
 		base, lookup, indexedOK := e.resolveIndexedColorSpace(colorSpaceObj, 0)
 		if !indexedOK {
-			if debugImageDecodeErrors() {
-				fmt.Fprintf(os.Stderr, "PDF_IMAGE_SKIP name=%s reason=indexed raw_cs=%T:%v filter=%v w=%.0f h=%.0f bpc=%d data=%d\n",
-					name, colorSpaceObj, colorSpaceObj, filterObj, width, height, bpc, len(data))
-			}
 			return nil
 		}
 		indexedBase = base
@@ -265,11 +249,6 @@ func (e *Evaluator) evaluateImageXObject(xobj *entity.Stream, name entity.Name) 
 		if mask != nil {
 			// When soft mask is present, favor SMask alpha and ignore color-key masking.
 			colorKeyMask = nil
-		}
-		if os.Getenv("PDF_DEBUG_EVAL_GS") != "" {
-			fmt.Fprintf(os.Stderr, "IMGDRAW w=%.0f h=%.0f cs=%s filter=%s smask=%t mask=%t matte=%t colorKey=%t fillAlpha=%.4f blend=%s\n",
-				width, height, colorSpace, imageFilter, dict.Get(pdfNameSMask) != nil, dict.Get(pdfNameMask) != nil, maskMatte != nil, colorKeyMask != nil,
-				e.graphics.fillAlpha, e.graphics.blendMode)
 		}
 		e.renderImageToCanvas(
 			xobj,
@@ -397,11 +376,13 @@ func isImageMaskDict(dict *entity.Dict) bool {
 
 func resolveImageMaskPaintBit(decode []float64) bool {
 	if len(decode) < 2 {
-		// According to PDF image mask semantics, a missing decode array defaults to [1 0].
-		// That means bit value 0 is painted (opaque) and bit value 1 is transparent.
+		// ISO 32000-1 §8.9.6.2 (Table 90) & Poppler Gfx::doImage (Gfx.cc:4330):
+		// Default ImageMask /Decode is [0 1], where sample 0 paints and sample 1
+		// is masked (transparent). /Decode [1 0] (decode[0] > decode[1]) inverts
+		// this so sample 1 paints.
 		return false
 	}
-	return decode[0] < decode[1]
+	return decode[0] > decode[1]
 }
 
 func (e *Evaluator) resolveImageDecodeParms(obj entity.Object, filterIndex int) map[string]interface{} {
@@ -573,7 +554,7 @@ func (e *Evaluator) renderImageToCanvas(
 	softMask := domainimage.ImageMask(nil)
 	explicitImageMask := false
 	var err error
-	img, fastRawRGB := newPackedRawRGBImageForCanvas(data, imgData, sourceICCBased, colorKeyMask, maskMatte)
+	img, fastRawRGB := newStreamingRawImageForCanvas(data, imgData, sourceICCBased, colorKeyMask, maskMatte)
 	if !fastRawRGB && mask != nil && !explicitMask && len(maskMatte) > 0 && canvasSupportsSoftMaskedImages(e.canvas) {
 		img, fastRawRGB = e.packedRawRGBMatteImageForCanvas(
 			imageStream,
@@ -595,10 +576,6 @@ func (e *Evaluator) renderImageToCanvas(
 		// Decode the image
 		decodedImg, decodeErr := e.decodeImageData(imgData)
 		if decodeErr != nil {
-			if debugImageDecodeErrors() {
-				fmt.Fprintf(os.Stderr, "PDF_IMAGE_DECODE_ERROR cs=%s indexed_base=%s filter=%s source_filter=%s w=%d h=%d bpc=%d data=%d lookup=%d decode=%v decode_parms=%v err=%v\n",
-					colorSpace, indexedBase, filter, sourceFilter, imgData.Width, imgData.Height, imgData.BitsPerComponent, len(data), len(indexedLookup), decode, decodeParms, decodeErr)
-			}
 			// If decoding fails, fall back to placeholder
 			e.renderPlaceholderImage(width, height)
 			return
@@ -607,10 +584,6 @@ func (e *Evaluator) renderImageToCanvas(
 		// Convert decoded domain image to std image for canvas drawing.
 		img = decodedImg.Image()
 		if img == nil {
-			if debugImageDecodeErrors() {
-				fmt.Fprintf(os.Stderr, "PDF_IMAGE_DECODE_ERROR cs=%s indexed_base=%s filter=%s w=%d h=%d bpc=%d data=%d err=nil-image\n",
-					colorSpace, indexedBase, filter, imgData.Width, imgData.Height, imgData.BitsPerComponent, len(data))
-			}
 			e.renderPlaceholderImage(width, height)
 			return
 		}
@@ -646,8 +619,8 @@ func (e *Evaluator) renderImageToCanvas(
 		return
 	}
 
-	// Compute effective destination size in device space (before sampling policy / trace).
-	x, y := transformPointWithMatrix(imageCTM, 0, 0)
+	// Compute effective destination origin and size in device space (before sampling policy / trace).
+	x, y := imageDestinationOrigin(imageCTM)
 	imgWidth, imgHeight := projectedImageDimensions(imageCTM, srcWidth, srcHeight)
 	decision := chooseImageSamplingPolicy(
 		e.imageSamplingMode,
@@ -749,6 +722,16 @@ func (e *Evaluator) renderImageToCanvas(
 				imgData.ImageEdgeMode,
 			)
 		}
+	} else if colorKeyMask != nil {
+		err = e.drawSourceAlphaImageUsingCurrentTransform(
+			img,
+			imageCTM,
+			effectiveInterpolate,
+			sampler,
+			phaseX,
+			phaseY,
+			imgData.ImageEdgeMode,
+		)
 	} else {
 		err = e.drawImageUsingCurrentTransform(
 			img,
@@ -761,10 +744,6 @@ func (e *Evaluator) renderImageToCanvas(
 		)
 	}
 	if err != nil {
-		if debugImageDecodeErrors() {
-			fmt.Fprintf(os.Stderr, "PDF_IMAGE_DRAW_ERROR cs=%s indexed_base=%s filter=%s source_filter=%s w=%d h=%d bpc=%d img=%dx%d ctm=%v err=%v\n",
-				colorSpace, indexedBase, filter, sourceFilter, imgData.Width, imgData.Height, imgData.BitsPerComponent, srcWidth, srcHeight, imageCTM, err)
-		}
 		// Fallback to placeholder if drawing fails
 		e.renderPlaceholderImage(width, height)
 	}
@@ -1007,6 +986,218 @@ func (i *packedRawRGBMatteImage) RGB8Row(y int, dst []byte) bool {
 	return true
 }
 
+// newStreamingRawImageForCanvas wraps raw 8-bit DeviceRGB, DeviceGray,
+// DeviceCMYK, and Indexed streams in row-streaming image.Image adapters so
+// Splash can downscale scanline-by-scanline without allocating a full-resolution
+// intermediate image.RGBA buffer (saving 4*W*H peak RSS on large 300 DPI images).
+func newStreamingRawImageForCanvas(
+	data []byte,
+	imgData *domainimage.ImageData,
+	sourceICCBased bool,
+	colorKeyMask *image.ColorKeyMask,
+	maskMatte []float64,
+) (stdimage.Image, bool) {
+	if img, ok := newPackedRawRGBImageForCanvas(data, imgData, sourceICCBased, colorKeyMask, maskMatte); ok {
+		return img, true
+	}
+	if imgData == nil ||
+		imgData.Filter != domainimage.FilterNone ||
+		imgData.BitsPerComponent != 8 ||
+		sourceICCBased ||
+		len(imgData.ICCProfile) != 0 ||
+		imgData.ICCComponents != 0 ||
+		colorKeyMask != nil ||
+		len(maskMatte) != 0 ||
+		imgData.Mask != nil ||
+		imgData.Width <= 0 || imgData.Height <= 0 {
+		return nil, false
+	}
+	w, h := imgData.Width, imgData.Height
+	rect := stdimage.Rect(0, 0, w, h)
+
+	switch imgData.ColorSpace {
+	case domainimage.ColorSpaceDeviceGray:
+		if !isDefaultRawChannelDecodeArray(imgData.Decode, 1) {
+			return nil, false
+		}
+		needed := w * h
+		if needed <= 0 || len(data) < needed {
+			return nil, false
+		}
+		return &stdimage.Gray{Pix: data[:needed], Stride: w, Rect: rect}, true
+
+	case domainimage.ColorSpaceDeviceCMYK:
+		if !isDefaultRawChannelDecodeArray(imgData.Decode, 4) {
+			return nil, false
+		}
+		stride := w * 4
+		needed := stride * h
+		if needed <= 0 || len(data) < needed {
+			return nil, false
+		}
+		return &streamingRawCMYK8Image{
+			pix:    data[:needed],
+			stride: stride,
+			rect:   rect,
+			mode:   imgData.CMYKConversionMode,
+		}, true
+
+	case domainimage.ColorSpaceIndexed:
+		if len(imgData.Decode) != 0 || len(imgData.IndexedLookup) == 0 {
+			return nil, false
+		}
+		if imgData.IndexedBase != domainimage.ColorSpaceDeviceRGB &&
+			imgData.IndexedBase != domainimage.ColorSpaceDeviceGray {
+			return nil, false
+		}
+		needed := w * h
+		if needed <= 0 || len(data) < needed {
+			return nil, false
+		}
+		s := &streamingRawIndexed8Image{
+			pix:    data[:needed],
+			stride: w,
+			rect:   rect,
+		}
+		lookup := imgData.IndexedLookup
+		if imgData.IndexedBase == domainimage.ColorSpaceDeviceRGB {
+			if len(lookup) < 3 {
+				return nil, false
+			}
+			maxIdx := len(lookup)/3 - 1
+			for i := 0; i < 256; i++ {
+				idx := i
+				if idx > maxIdx {
+					idx = maxIdx
+				}
+				s.palette[i] = [3]byte{lookup[idx*3], lookup[idx*3+1], lookup[idx*3+2]}
+			}
+		} else {
+			maxIdx := len(lookup) - 1
+			for i := 0; i < 256; i++ {
+				idx := i
+				if idx > maxIdx {
+					idx = maxIdx
+				}
+				v := lookup[idx]
+				s.palette[i] = [3]byte{v, v, v}
+			}
+		}
+		return s, true
+	}
+	return nil, false
+}
+
+func isDefaultRawChannelDecodeArray(decode []float64, channels int) bool {
+	if len(decode) == 0 {
+		return true
+	}
+	if len(decode) != channels*2 {
+		return false
+	}
+	for i := 0; i < channels; i++ {
+		if decode[i*2] != 0 || decode[i*2+1] != 1 {
+			return false
+		}
+	}
+	return true
+}
+
+type streamingRawCMYK8Image struct {
+	pix    []byte
+	stride int
+	rect   stdimage.Rectangle
+	mode   string
+}
+
+func (i *streamingRawCMYK8Image) ColorModel() color.Model { return color.RGBAModel }
+func (i *streamingRawCMYK8Image) Bounds() stdimage.Rectangle {
+	if i == nil {
+		return stdimage.Rectangle{}
+	}
+	return i.rect
+}
+func (i *streamingRawCMYK8Image) At(x, y int) color.Color {
+	if i == nil || !stdimage.Pt(x, y).In(i.rect) {
+		return color.RGBA{}
+	}
+	off := (y-i.rect.Min.Y)*i.stride + (x-i.rect.Min.X)*4
+	if off < 0 || off+3 >= len(i.pix) {
+		return color.RGBA{}
+	}
+	return image.ConvertCMYKToRGBA(i.pix[off], i.pix[off+1], i.pix[off+2], i.pix[off+3], i.mode)
+}
+func (i *streamingRawCMYK8Image) RGB8Row(y int, dst []byte) bool {
+	if i == nil || y < i.rect.Min.Y || y >= i.rect.Max.Y {
+		return false
+	}
+	w := i.rect.Dx()
+	if w <= 0 || len(dst) < w*3 {
+		return false
+	}
+	srcOff := (y - i.rect.Min.Y) * i.stride
+	if srcOff < 0 || srcOff+w*4 > len(i.pix) {
+		return false
+	}
+	row := i.pix[srcOff : srcOff+w*4]
+	_ = dst[w*3-1]
+	for x, si, di := 0, 0, 0; x < w; x, si, di = x+1, si+4, di+3 {
+		rgba := image.ConvertCMYKToRGBA(row[si], row[si+1], row[si+2], row[si+3], i.mode)
+		dst[di] = rgba.R
+		dst[di+1] = rgba.G
+		dst[di+2] = rgba.B
+	}
+	return true
+}
+
+type streamingRawIndexed8Image struct {
+	pix     []byte
+	stride  int
+	rect    stdimage.Rectangle
+	palette [256][3]byte
+}
+
+func (i *streamingRawIndexed8Image) ColorModel() color.Model { return color.RGBAModel }
+func (i *streamingRawIndexed8Image) Bounds() stdimage.Rectangle {
+	if i == nil {
+		return stdimage.Rectangle{}
+	}
+	return i.rect
+}
+func (i *streamingRawIndexed8Image) At(x, y int) color.Color {
+	if i == nil || !stdimage.Pt(x, y).In(i.rect) {
+		return color.RGBA{}
+	}
+	off := (y-i.rect.Min.Y)*i.stride + (x - i.rect.Min.X)
+	if off < 0 || off >= len(i.pix) {
+		return color.RGBA{}
+	}
+	rgb := i.palette[i.pix[off]]
+	return color.RGBA{R: rgb[0], G: rgb[1], B: rgb[2], A: 0xff}
+}
+func (i *streamingRawIndexed8Image) RGB8Row(y int, dst []byte) bool {
+	if i == nil || y < i.rect.Min.Y || y >= i.rect.Max.Y {
+		return false
+	}
+	w := i.rect.Dx()
+	if w <= 0 || len(dst) < w*3 {
+		return false
+	}
+	srcOff := (y - i.rect.Min.Y) * i.stride
+	if srcOff < 0 || srcOff+w > len(i.pix) {
+		return false
+	}
+	row := i.pix[srcOff : srcOff+w]
+	_ = dst[w*3-1]
+	for x, di := 0, 0; x < w; x, di = x+1, di+3 {
+		rgb := i.palette[row[x]]
+		dst[di] = rgb[0]
+		dst[di+1] = rgb[1]
+		dst[di+2] = rgb[2]
+	}
+	return true
+}
+
 func isDefaultRawRGBDecodeArray(decode []float64) bool {
 	if len(decode) == 0 {
 		return true
@@ -1020,10 +1211,6 @@ func isDefaultRawRGBDecodeArray(decode []float64) bool {
 		}
 	}
 	return true
-}
-
-func debugImageDecodeErrors() bool {
-	return os.Getenv("PDF_DEBUG_IMAGE_DECODE_ERRORS") == "1"
 }
 
 func canApplyExplicitImageMaskAtSourceResolution(img stdimage.Image, mask domainimage.ImageMask) bool {
@@ -1271,10 +1458,11 @@ func (e *Evaluator) renderImageMaskToCanvas(
 		return e.fillImageMaskWithCurrentClip(intWidth, intHeight, imageCTM)
 	}
 
-	if os.Getenv("GO_PDF_ENABLE_SPLASH_IMAGE_MASK_DIRECT") == "1" {
-		if drawer, ok := e.canvas.(imageMaskCanvas); ok {
-			return e.drawImageMaskUsingCurrentTransform(drawer, mask, imageCTM)
-		}
+	// Route 1-bit stencil ImageMasks directly to Splash::fillImageMask via
+	// imageMaskCanvas (matching Poppler SplashOutputDev::drawImageMask,
+	// SplashOutputDev.cc:2597).
+	if drawer, ok := e.canvas.(imageMaskCanvas); ok {
+		return e.drawImageMaskUsingCurrentTransform(drawer, mask, imageCTM)
 	}
 
 	fill := colorFromGraphicsState(e.graphics.fillColor, e.graphics.fillAlpha)
@@ -1304,7 +1492,7 @@ func (e *Evaluator) renderImageMaskToCanvas(
 		return errors.Invalid("image_mask_size", nil)
 	}
 
-	x, y := transformPointWithMatrix(imageCTM, 0, 0)
+	x, y := imageDestinationOrigin(imageCTM)
 	imgWidth, imgHeight := projectedImageDimensions(imageCTM, srcWidth, srcHeight)
 	var effectiveInterpolate bool
 	var sampler string
@@ -1730,6 +1918,7 @@ func (e *Evaluator) drawImageMaskUsingCurrentTransform(
 	mask domainimage.ImageMask,
 	imageCTM [6]float64,
 ) error {
+	e.syncCanvasColors()
 	e.canvas.Save()
 	e.canvas.Transform(imageCTM)
 	defer e.canvas.Restore()
@@ -1792,7 +1981,8 @@ func (e *Evaluator) drawSoftMaskedImageUsingCurrentTransform(
 
 func imageSamplingPhase(sampler, reason string, interpolate bool, ctm [6]float64) (float64, float64) {
 	if sampler == "experimental_indexed_origin_downscale_bilinear" {
-		if math.Abs(ctm[4]) <= 1e-6 && math.Abs(ctm[5]) <= 1e-6 {
+		originX, originY := imageDestinationOrigin(ctm)
+		if math.Abs(originX) <= 1e-6 && math.Abs(originY) <= 1e-6 {
 			return 0.5, 0.5
 		}
 		return 0, 0
@@ -1839,6 +2029,16 @@ func imageSamplingPhase(sampler, reason string, interpolate bool, ctm [6]float64
 		}
 	}
 	return 0.5, 0.5
+}
+
+func imageDestinationOrigin(ctm [6]float64) (float64, float64) {
+	x0, y0 := transformPointWithMatrix(ctm, 0, 0)
+	x1, y1 := transformPointWithMatrix(ctm, 1, 0)
+	x2, y2 := transformPointWithMatrix(ctm, 0, 1)
+	x3, y3 := transformPointWithMatrix(ctm, 1, 1)
+	minX := math.Min(math.Min(x0, x1), math.Min(x2, x3))
+	minY := math.Min(math.Min(y0, y1), math.Min(y2, y3))
+	return minX, minY
 }
 
 func projectedImageDimensions(ctm [6]float64, srcWidth, srcHeight int) (float64, float64) {

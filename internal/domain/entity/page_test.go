@@ -232,6 +232,85 @@ func TestPage_CropBox(t *testing.T) {
 		// Should return MediaBox
 		assert.Equal(t, [4]float64{0, 0, 100, 200}, box)
 	})
+
+	t.Run("MediaBox rejects all-zero array and defaults to US Letter", func(t *testing.T) {
+		dict := NewDict()
+		dict.Set(NewName("MediaBox"), NewArray(
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(0),
+		))
+		page := NewPage(nil, dict, Ref{}, 0)
+		assert.Equal(t, [4]float64{0, 0, 612, 792}, page.MediaBox())
+		assert.Equal(t, [4]float64{0, 0, 612, 792}, page.CropBox())
+	})
+
+	t.Run("CropBox rejects all-zero array and falls back to MediaBox", func(t *testing.T) {
+		dict := NewDict()
+		dict.Set(NewName("MediaBox"), NewArray(
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(800),
+			NewInteger(600),
+		))
+		dict.Set(NewName("CropBox"), NewArray(
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(0),
+		))
+		page := NewPage(nil, dict, Ref{}, 0)
+		assert.Equal(t, [4]float64{0, 0, 800, 600}, page.CropBox())
+	})
+
+	t.Run("CropBox larger than MediaBox is clamped to MediaBox", func(t *testing.T) {
+		dict := NewDict()
+		dict.Set(NewName("MediaBox"), NewArray(
+			NewInteger(39),
+			NewInteger(39),
+			NewInteger(696),
+			NewInteger(759),
+		))
+		dict.Set(NewName("CropBox"), NewArray(
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(735),
+			NewInteger(798),
+		))
+		page := NewPage(nil, dict, Ref{}, 0)
+		assert.Equal(t, [4]float64{39, 39, 696, 759}, page.CropBox())
+	})
+
+	t.Run("Disjoint CropBox clips to empty box on MediaBox boundary", func(t *testing.T) {
+		dict := NewDict()
+		dict.Set(NewName("MediaBox"), NewArray(
+			NewInteger(0),
+			NewInteger(0),
+			NewInteger(600),
+			NewInteger(800),
+		))
+		dict.Set(NewName("CropBox"), NewArray(
+			NewInteger(600),
+			NewInteger(800),
+			NewInteger(1000),
+			NewInteger(1000),
+		))
+		page := NewPage(nil, dict, Ref{}, 0)
+		assert.Equal(t, [4]float64{600, 800, 600, 800}, page.CropBox())
+	})
+
+	t.Run("Reversed box coordinates are normalized", func(t *testing.T) {
+		dict := NewDict()
+		dict.Set(NewName("MediaBox"), NewArray(
+			NewInteger(200),
+			NewInteger(300),
+			NewInteger(10),
+			NewInteger(20),
+		))
+		page := NewPage(nil, dict, Ref{}, 0)
+		assert.Equal(t, [4]float64{10, 20, 200, 300}, page.MediaBox())
+	})
 }
 
 // TestPage_Rotate tests the Rotate method.
@@ -524,6 +603,31 @@ func TestPage_Contents(t *testing.T) {
 		assert.Len(t, contents, 2)
 		assert.Equal(t, validStream, contents[0])
 		assert.Equal(t, inlineStream, contents[1])
+	})
+
+	t.Run("Annotations resolves indirect Annots array ref", func(t *testing.T) {
+		annotRef := NewRef(14, 0)
+		annotsArrRef := NewRef(15, 0)
+		annotDict := NewDict()
+		annotDict.Set(NewName("Type"), NewName("Annot"))
+		annotDict.Set(NewName("Subtype"), NewName("Underline"))
+		xref := &pageContentsXRefMock{
+			objects: map[Ref]Object{
+				annotRef:     annotDict,
+				annotsArrRef: NewArray(annotRef),
+			},
+		}
+
+		doc := NewDocument(xref)
+		pageDict := NewDict()
+		pageDict.Set(NewName("Annots"), annotsArrRef)
+		page := NewPage(doc, pageDict, NewRef(1, 0), 0)
+
+		annots, err := page.Annotations()
+		assert.NoError(t, err)
+		if assert.Len(t, annots, 1) {
+			assert.Equal(t, "Underline", annots[0].Type().Value())
+		}
 	})
 
 	t.Run("Contents returns error when fetch fails with non-notfound", func(t *testing.T) {

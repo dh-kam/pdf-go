@@ -156,7 +156,7 @@ func assertCLITinyGray4x4DownscaleTrace(
 		"sampler=" + sampler,
 		"reason=" + reason,
 		"experimental_candidate=rejected_strict_downscale",
-		"ctm=[3.840000 0.000000 0.000000 3.840000 0.000000 0.000000]",
+		"ctm=[3.840000 0.000000 0.000000 -3.840000 0.000000 3.840000]",
 		"dst=(x=0.0000 y=0.0000 w=3.8400 h=3.8400) src=16x16",
 	})
 }
@@ -244,10 +244,12 @@ func TestCLI_PDFRender_ImageSamplingTrace_007TinyGrayDownscale(t *testing.T) {
 		sample,
 	)
 
-	assert.Equal(t, 6, strings.Count(out, "sampler=auto_box_tiny_iccbased_gray_downscale"))
+	// Non-encoded Flate tiny ICC gray → nearest; one encoded (DCT) survivor → box.
+	assert.Equal(t, 5, strings.Count(out, "sampler=auto_nearest_tiny_iccbased_gray_downscale"))
+	assert.Equal(t, 1, strings.Count(out, "sampler=auto_box_tiny_iccbased_gray_downscale"))
 	assert.Equal(t, 6, strings.Count(out, "reason=auto_interpolate=false_downscale_tiny_iccbased_gray"))
 	assert.Equal(t, 6, strings.Count(out, "experimental_candidate=rejected_strict_downscale"))
-	assert.Equal(t, 6, strings.Count(out, "ctm=[3.840000 0.000000 0.000000 3.840000 0.000000 0.000000]"))
+	assert.Equal(t, 6, strings.Count(out, "ctm=[3.840000 0.000000 0.000000 -3.840000 0.000000 3.840000]"))
 	assert.Equal(t, 6, strings.Count(out, "dst=(x=0.0000 y=0.0000 w=3.8400 h=3.8400) src=16x16"))
 }
 
@@ -260,7 +262,7 @@ func TestCLI_PDFRender_ImageSamplingTrace_007CCITTFaxMatchesSmileBucket(t *testi
 		root,
 		sample,
 		"CCITTFaxDecode",
-		"auto_approx_bilinear_tiny_gray_ccittfax_downscale",
+		"auto_downscale_bilinear",
 		"auto_interpolate=false_downscale_tiny_gray_ccittfax",
 	)
 	assertCLIImageSamplingTraceContains(t, root, sample, []string{
@@ -278,9 +280,9 @@ func TestCLI_PDFRender_ImageSamplingTrace_007TinyGrayDownscaleAt150DPI(t *testin
 		sample,
 		"150",
 		"FlateDecode",
-		"auto_box_tiny_iccbased_gray_downscale",
+		"auto_nearest_tiny_iccbased_gray_downscale",
 		"auto_interpolate=false_downscale_tiny_iccbased_gray",
-		"ctm=[8.000000 0.000000 0.000000 8.000000 0.000000 0.000000]",
+		"ctm=[8.000000 0.000000 0.000000 -8.000000 0.000000 8.000000]",
 		"dst=(x=0.0000 y=0.0000 w=8.0000 h=8.0000) src=16x16",
 	)
 }
@@ -348,7 +350,7 @@ func TestCLI_PDFRender_ImageSamplingTrace_019LargeSourceDownscale(t *testing.T) 
 		"indexed_palette_entries=256",
 		"indexed_gray_candidate=candidate_large_indexed_gray_origin_downscale",
 		"cmyk_candidate=rejected_non_cmyk_indexed_base",
-		"ctm=[243.000000 0.000000 0.000000 337.500000 0.000000 0.000000]",
+		"ctm=[243.000000 0.000000 0.000000 -337.500000 0.000000 337.500000]",
 		"phase=(x=0.5000 y=0.5000)",
 		"dst=(x=0.0000 y=0.0000 w=243.0000 h=337.5000) src=324x450",
 	})
@@ -377,9 +379,9 @@ func TestCLI_PDFRender_ImageSamplingTrace_018RGBSubpixelDownscale(t *testing.T) 
 	assert.Contains(t, out, "sampler=auto_downscale_bilinear")
 	assert.Contains(t, out, "reason=auto_interpolate=false_downscale")
 	assert.Contains(t, out, "experimental_candidate=rejected_colorspace")
-	assert.Contains(t, out, "ctm=[374.880000 0.000000 0.000000 300.960000 4.830200 536.099500]")
+	assert.Contains(t, out, "ctm=[374.880000 0.000000 0.000000 -300.960000 4.830200 305.790300]")
 	assert.Contains(t, out, "phase=(x=0.0000 y=0.0000)")
-	assert.Contains(t, out, "dst=(x=4.8302 y=536.0995 w=374.8800 h=300.9600) src=781x627")
+	assert.Contains(t, out, "dst=(x=4.8302 y=4.8303 w=374.8800 h=300.9600) src=781x627")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_003RGBSubpixelUpscale(t *testing.T) {
@@ -407,9 +409,9 @@ func TestCLI_PDFRender_ImageSamplingTrace_003RGBSubpixelUpscale(t *testing.T) {
 	assert.Contains(t, out, "experimental_candidate=rejected_colorspace")
 	assert.Contains(t, out, "edge_candidate=rejected_non_upscale")
 	assert.Contains(t, out, "edge_mode=default")
-	assert.Contains(t, out, "ctm=[300.000000 0.000000 0.000000 200.000000 147.638000 412.576000]")
+	assert.Contains(t, out, "ctm=[300.000000 0.000000 0.000000 -200.000000 147.638000 429.314000]")
 	assert.Contains(t, out, "phase=(x=0.0000 y=0.0000)")
-	assert.Contains(t, out, "dst=(x=147.6380 y=412.5760 w=300.0000 h=200.0000) src=300x200")
+	assert.Contains(t, out, "dst=(x=147.6380 y=229.3140 w=300.0000 h=200.0000) src=300x200")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_008InlineRGBUpscale(t *testing.T) {
@@ -435,9 +437,9 @@ func TestCLI_PDFRender_ImageSamplingTrace_008InlineRGBUpscale(t *testing.T) {
 	assert.Contains(t, out, "sampler=auto_nearest")
 	assert.Contains(t, out, "reason=auto_interpolate=false_upscale")
 	assert.Contains(t, out, "experimental_candidate=rejected_colorspace")
-	assert.Contains(t, out, "ctm=[100.000000 0.000000 0.000000 100.000000 100.000000 100.000000]")
+	assert.Contains(t, out, "ctm=[100.000000 0.000000 0.000000 -100.000000 100.000000 741.889800]")
 	assert.Contains(t, out, "phase=(x=0.0000 y=0.0000)")
-	assert.Contains(t, out, "dst=(x=100.0000 y=100.0000 w=100.0000 h=100.0000) src=16x16")
+	assert.Contains(t, out, "dst=(x=100.0000 y=641.8898 w=100.0000 h=100.0000) src=16x16")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_004TextOnlyHasNoImageTrace(t *testing.T) {
@@ -471,7 +473,7 @@ func TestCLI_PDFRender_ImageSamplingTrace_SmileMatchesTinyGrayCCITTFaxSignature(
 		root,
 		sample,
 		"CCITTFaxDecode",
-		"auto_approx_bilinear_tiny_gray_ccittfax_downscale",
+		"auto_downscale_bilinear",
 		"auto_interpolate=false_downscale_tiny_gray_ccittfax",
 	)
 	assertCLIImageSamplingTraceContains(t, root, sample, []string{
@@ -497,17 +499,17 @@ func TestCLI_PDFRender_ImageSamplingTrace_023OffsetLargeSourceDownscale(t *testi
 		sample,
 	)
 
-	assert.Contains(t, out, "sampler=auto_downscale_bilinear")
-	assert.Contains(t, out, "reason=auto_interpolate=false_downscale")
+	assert.Contains(t, out, "sampler=auto_indexed_flate_splash_scale_downscale")
+	assert.Contains(t, out, "reason=auto_interpolate=false_indexed_flate_downscale")
 	assert.Contains(t, out, "experimental_candidate=rejected_large_source")
 	assert.Contains(t, out, "colorspace=Indexed")
 	assert.Contains(t, out, "indexed_base=DeviceCMYK")
 	assert.Contains(t, out, "indexed_palette_entries=256")
 	assert.Contains(t, out, "cmyk_conversion_mode=hybrid-75")
 	assert.Contains(t, out, "cmyk_candidate=candidate_large_indexed_cmyk_downscale")
-	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 624.000000 72.000000 96.000000]")
-	assert.Contains(t, out, "phase=(x=0.0000 y=0.0000)")
-	assert.Contains(t, out, "dst=(x=72.0000 y=96.0000 w=468.0000 h=624.0000) src=756x1008")
+	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 -624.000000 72.000000 696.000000]")
+	assert.Contains(t, out, "phase=(x=0.5000 y=0.5000)")
+	assert.Contains(t, out, "dst=(x=72.0000 y=72.0000 w=468.0000 h=624.0000) src=756x1008")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_SampleCorpusIndexedDeviceCMYKOnlyDoc023(t *testing.T) {
@@ -575,7 +577,7 @@ func TestCLI_PDFRender_ImageSamplingTrace_019ExperimentalIndexedOriginDownscaleP
 	assert.Contains(t, out, "sampler=experimental_indexed_origin_downscale_bilinear")
 	assert.Contains(t, out, "reason=experimental_indexed_origin_downscale_phase")
 	assert.Contains(t, out, "phase=(x=0.5000 y=0.5000)")
-	assert.Contains(t, out, "ctm=[243.000000 0.000000 0.000000 337.500000 0.000000 0.000000]")
+	assert.Contains(t, out, "ctm=[243.000000 0.000000 0.000000 -337.500000 0.000000 337.500000]")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedOriginDownscalePhaseKeepsZeroPhase(t *testing.T) {
@@ -600,7 +602,7 @@ func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedOriginDownscaleP
 	assert.Contains(t, out, "reason=experimental_indexed_origin_downscale_phase")
 	assert.Contains(t, out, "cmyk_conversion_mode=default")
 	assert.Contains(t, out, "phase=(x=0.0000 y=0.0000)")
-	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 624.000000 72.000000 96.000000]")
+	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 -624.000000 72.000000 696.000000]")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedCMYKStdlib(t *testing.T) {
@@ -621,13 +623,13 @@ func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedCMYKStdlib(t *te
 		sample,
 	)
 
-	assert.Contains(t, out, "sampler=auto_downscale_bilinear")
-	assert.Contains(t, out, "reason=auto_interpolate=false_downscale")
+	assert.Contains(t, out, "sampler=auto_indexed_flate_splash_scale_downscale")
+	assert.Contains(t, out, "reason=auto_interpolate=false_indexed_flate_downscale")
 	assert.Contains(t, out, "colorspace=Indexed")
 	assert.Contains(t, out, "indexed_base=DeviceCMYK")
 	assert.Contains(t, out, "cmyk_conversion_mode=stdlib")
 	assert.Contains(t, out, "cmyk_candidate=candidate_large_indexed_cmyk_downscale")
-	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 624.000000 72.000000 96.000000]")
+	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 -624.000000 72.000000 696.000000]")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedCMYKSimple(t *testing.T) {
@@ -648,13 +650,13 @@ func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedCMYKSimple(t *te
 		sample,
 	)
 
-	assert.Contains(t, out, "sampler=auto_downscale_bilinear")
-	assert.Contains(t, out, "reason=auto_interpolate=false_downscale")
+	assert.Contains(t, out, "sampler=auto_indexed_flate_splash_scale_downscale")
+	assert.Contains(t, out, "reason=auto_interpolate=false_indexed_flate_downscale")
 	assert.Contains(t, out, "colorspace=Indexed")
 	assert.Contains(t, out, "indexed_base=DeviceCMYK")
 	assert.Contains(t, out, "cmyk_conversion_mode=simple-subtractive")
 	assert.Contains(t, out, "cmyk_candidate=candidate_large_indexed_cmyk_downscale")
-	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 624.000000 72.000000 96.000000]")
+	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 -624.000000 72.000000 696.000000]")
 }
 
 func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedCMYKHybrid75(t *testing.T) {
@@ -675,13 +677,13 @@ func TestCLI_PDFRender_ImageSamplingTrace_023ExperimentalIndexedCMYKHybrid75(t *
 		sample,
 	)
 
-	assert.Contains(t, out, "sampler=auto_downscale_bilinear")
-	assert.Contains(t, out, "reason=auto_interpolate=false_downscale")
+	assert.Contains(t, out, "sampler=auto_indexed_flate_splash_scale_downscale")
+	assert.Contains(t, out, "reason=auto_interpolate=false_indexed_flate_downscale")
 	assert.Contains(t, out, "colorspace=Indexed")
 	assert.Contains(t, out, "indexed_base=DeviceCMYK")
 	assert.Contains(t, out, "cmyk_conversion_mode=hybrid-75")
 	assert.Contains(t, out, "cmyk_candidate=candidate_large_indexed_cmyk_downscale")
-	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 624.000000 72.000000 96.000000]")
+	assert.Contains(t, out, "ctm=[468.000000 0.000000 0.000000 -624.000000 72.000000 696.000000]")
 }
 
 func TestCLI_PDFRender_ExactBaseline(t *testing.T) {

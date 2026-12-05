@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
-	"github.com/dh-kam/pdf-go/internal/infrastructure/font/cff"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/font/standard"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/pdf/xref"
 )
@@ -264,17 +263,6 @@ func TestEncodingGlyphNameCandidates_ExtendsType1ProgramAliases(t *testing.T) {
 	assert.Contains(t, encodingGlyphNameCandidates("plusminus"), "+")
 }
 
-func TestNewEmbeddedType1FontCanPreferCFFForRawType1CBytes(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TYPE1C_CFF_FIRST", "1")
-	eval := NewEvaluator(nil)
-
-	font := eval.newEmbeddedType1Font(minimalCFFFontDataForRendererTest(), nil)
-
-	require.NotNil(t, font)
-	_, ok := font.(*cff.Font)
-	assert.True(t, ok, "raw Type1C/CFF bytes must not be accepted as permissive Type1")
-}
-
 func TestResolveEmbeddedType1EncodingUsesCFFBuiltinEncoding(t *testing.T) {
 	data, err := os.ReadFile("../../../test/integration/pdf/testdata/009-pdflatex-geotopo/GeoTopo-komprimiert.pdf")
 	require.NoError(t, err)
@@ -338,137 +326,6 @@ func minimalCFFFontDataForRendererTest() []byte {
 		0x00, 0x01,
 		0x00, 0x01,
 	}
-}
-
-func TestShouldUseEmbeddedType1ForBaseFontDebug_MatchesNormalizedBaseFontName(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TYPE1_EMBEDDED_FOR_BASE", "cmr10,sfrm1095")
-
-	assert.True(t, shouldUseEmbeddedType1ForBaseFontDebug("IYCZZB+CMR10"))
-	assert.True(t, shouldUseEmbeddedType1ForBaseFontDebug("/FJKNGJ+SFRM1095"))
-	assert.False(t, shouldUseEmbeddedType1ForBaseFontDebug("CMSY10"))
-}
-
-func TestShouldUseFallbackType1ForBaseFontDebug_MatchesSubsetFreeBaseFontName(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TYPE1_FALLBACK_FOR_BASE", "sftt1095,nimbussanl-bold")
-
-	assert.True(t, shouldUseFallbackType1ForBaseFontDebug("CNQMHB+SFTT1095"))
-	assert.True(t, shouldUseFallbackType1ForBaseFontDebug("/OUCZRR+NimbusSanL-Bold"))
-	assert.False(t, shouldUseFallbackType1ForBaseFontDebug("CMR10"))
-}
-
-func TestForcedFallbackFontNameForBaseFontDebug_MatchesSubsetFreeBaseFontName(t *testing.T) {
-	t.Setenv("PDF_DEBUG_FORCE_BASE_FONT_MAP", "cmr10=Helvetica,sftt1095=Courier")
-
-	assert.Equal(t, "Helvetica", forcedFallbackFontNameForBaseFontDebug("IYCZZB+CMR10"))
-	assert.Equal(t, "Courier", forcedFallbackFontNameForBaseFontDebug("/CNQMHB+SFTT1095"))
-	assert.Empty(t, forcedFallbackFontNameForBaseFontDebug("CMSY10"))
-}
-
-func TestGlyphSourceOverridesForBaseFontDebug_MatchesNormalizedBaseFontName(t *testing.T) {
-	t.Setenv(
-		"PDF_DEBUG_FORCE_GLYPH_SOURCE_MAP",
-		"cmr10:47=Helvetica,/CNQMHB+SFTT1095:65=Courier,sfrm1095:47=Times-Roman,broken,cmr10:oops=Helvetica",
-	)
-
-	cmr := glyphSourceOverridesForBaseFontDebug("IYCZZB+CMR10")
-	require.Equal(t, map[int]string{47: "Helvetica"}, cmr)
-
-	sftt := glyphSourceOverridesForBaseFontDebug("/CNQMHB+SFTT1095")
-	require.Equal(t, map[int]string{65: "Courier"}, sftt)
-
-	assert.Empty(t, glyphSourceOverridesForBaseFontDebug("CMSY10"))
-}
-
-func TestFormatGlyphSourceOverrideSpecForDebug(t *testing.T) {
-	assert.Equal(t, "SFRM1095:47=Helvetica", formatGlyphSourceOverrideSpecForDebug("SFRM1095", 47, "Helvetica"))
-}
-
-func TestShouldSkipDebugTextFont_MatchesBaseAndResolvedNames(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_TEXT_BASE_FONTS", "cmr10")
-
-	font := &encodingTestFont{
-		widths: map[uint32]float64{200: 500},
-		names:  map[uint32]string{200: "A"},
-	}
-
-	assert.True(t, shouldSkipDebugTextFont("IYCZZB+CMR10", font))
-	assert.True(t, shouldSkipDebugTextFont("/IYCZZB+CMR10", font))
-	assert.False(t, shouldSkipDebugTextFont("CMSY10", font))
-}
-
-func TestShouldSkipAllTextForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_TEXT", "1")
-	assert.True(t, shouldSkipAllTextForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_TEXT", " 0 ")
-	assert.False(t, shouldSkipAllTextForDebug())
-}
-
-func TestShouldSkipAllImagesForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_IMAGES", "1")
-	assert.True(t, shouldSkipAllImagesForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_IMAGES", " 0 ")
-	assert.False(t, shouldSkipAllImagesForDebug())
-}
-
-func TestShouldSkipAllXObjectsForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_XOBJECTS", "1")
-	assert.True(t, shouldSkipAllXObjectsForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_XOBJECTS", " 0 ")
-	assert.False(t, shouldSkipAllXObjectsForDebug())
-}
-
-func TestShouldSkipStrokePathsForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_STROKE_PATHS", "1")
-	assert.True(t, shouldSkipStrokePathsForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_STROKE_PATHS", " 0 ")
-	assert.False(t, shouldSkipStrokePathsForDebug())
-}
-
-func TestShouldSkipFillPathsForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_FILL_PATHS", "1")
-	assert.True(t, shouldSkipFillPathsForDebug())
-
-	t.Setenv("PDF_DEBUG_SKIP_FILL_PATHS", " 0 ")
-	assert.False(t, shouldSkipFillPathsForDebug())
-}
-
-func TestShouldUseFastPathTextRenderModeForDebug(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TEXT_RENDER_MODE", "fast-path")
-	assert.True(t, shouldUseFastPathTextRenderModeForDebug())
-
-	t.Setenv("PDF_DEBUG_TEXT_RENDER_MODE", " char-by-char ")
-	assert.False(t, shouldUseFastPathTextRenderModeForDebug())
-}
-
-func TestShouldSkipTextFontForDebug_DelegatesToFontMatcher(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_TEXT_BASE_FONTS", "cmr10")
-
-	font := &encodingTestFont{
-		widths: map[uint32]float64{200: 500},
-		names:  map[uint32]string{200: "A"},
-	}
-
-	assert.True(t, shouldSkipTextFontForDebug("IYCZZB+CMR10", font))
-	assert.False(t, shouldSkipTextFontForDebug("CMSY10", font))
-}
-
-func TestShouldSkipTextCodeForDebug_MatchesBaseAndCode(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SKIP_TEXT_CODES_FOR_BASE", "cmr10=101,116;sfrm1095=97")
-
-	font := &encodingTestFont{
-		widths: map[uint32]float64{200: 500},
-		names:  map[uint32]string{200: "A"},
-	}
-
-	assert.True(t, hasSkippedTextCodesForDebug("IYCZZB+CMR10", font))
-	assert.True(t, shouldSkipTextCodeForDebug("IYCZZB+CMR10", font, 101))
-	assert.True(t, shouldSkipTextCodeForDebug("IYCZZB+CMR10", font, 116))
-	assert.False(t, shouldSkipTextCodeForDebug("IYCZZB+CMR10", font, 97))
-	assert.False(t, shouldSkipTextCodeForDebug("CMSY10", font, 101))
 }
 
 func TestGetFontFromDict_UsesInjectedFontResolver(t *testing.T) {
@@ -662,4 +519,46 @@ func TestMoveTextOperators_UseInjectedTextPlacementForMovement(t *testing.T) {
 		{0, -6},
 	}, placement.moves)
 	assert.Equal(t, 6.0, eval.graphics.currentState.GetTextLeading())
+}
+
+func TestResolveSimpleFontEncoding_StandardBaseTables(t *testing.T) {
+	eval := NewEvaluator(nil)
+
+	winAnsi := eval.resolveSimpleFontEncoding(entity.Name("WinAnsiEncoding"))
+	assert.Equal(t, "Euro", winAnsi[0x80])
+	assert.Equal(t, "bullet", winAnsi[0x95])
+	assert.Equal(t, "emdash", winAnsi[0x97])
+	assert.Equal(t, "quotesingle", winAnsi[0x27])
+	assert.Equal(t, "adieresis", winAnsi[0xE4])
+
+	macRoman := eval.resolveSimpleFontEncoding(entity.Name("MacRomanEncoding"))
+	assert.Equal(t, "bullet", macRoman[0xA5])
+	assert.Equal(t, "emdash", macRoman[0xD1])
+	assert.Equal(t, "quotesingle", macRoman[0x27])
+
+	stdEnc := eval.resolveSimpleFontEncoding(entity.Name("StandardEncoding"))
+	assert.Equal(t, "quoteright", stdEnc[0x27])
+	assert.Equal(t, "quoteleft", stdEnc[0x60])
+	assert.Equal(t, "bullet", stdEnc[0xB7])
+
+	macExpert := eval.resolveSimpleFontEncoding(entity.Name("MacExpertEncoding"))
+	assert.NotEmpty(t, macExpert)
+	assert.Equal(t, "space", macExpert[0x20])
+}
+
+func TestEvaluatorEvaluate_ConcatenatesMultiStreamContentsAcrossBoundaries(t *testing.T) {
+	// ISO 32000-1 §7.7.3.3 & Poppler Gfx::display(): multi-stream /Contents arrays
+	// form a single logical byte stream separated by whitespace, so operators and
+	// dictionaries may span chunk boundaries.
+	eval := NewEvaluator(nil)
+	s1 := entity.NewStream(entity.NewDict(), []byte("q 1 0 0 1 12"))
+	s2 := entity.NewStream(entity.NewDict(), []byte("34 cm /Span << /MCID"))
+	s3 := entity.NewStream(entity.NewDict(), []byte("7 >> BDC EMC"))
+
+	err := eval.Evaluate([]entity.Object{s1, s2, s3})
+	require.NoError(t, err)
+
+	ctm := eval.graphics.transform
+	assert.InDelta(t, 12.0, ctm[4], 1e-9)
+	assert.InDelta(t, 34.0, ctm[5], 1e-9)
 }

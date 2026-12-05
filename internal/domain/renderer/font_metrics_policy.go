@@ -117,6 +117,7 @@ func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Fo
 	}
 
 	codeWidths := map[uint32]float64{}
+	widthsByCode := map[uint32]float64{}
 	for i := 0; i < widthsArray.Len(); {
 		firstCID, ok := objectInt(widthsArray.Get(i))
 		if !ok {
@@ -135,7 +136,12 @@ func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Fo
 				if !ok {
 					continue
 				}
-				e.addCIDWidth(codeWidths, font, firstCID+offset, width*widthScale)
+				cid := firstCID + offset
+				scaledWidth := width * widthScale
+				if cid >= 0 {
+					widthsByCode[uint32(cid)] = scaledWidth
+				}
+				e.addCIDWidth(codeWidths, font, cid, scaledWidth)
 			}
 			continue
 		}
@@ -154,12 +160,16 @@ func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Fo
 		if !ok || lastCID < firstCID {
 			continue
 		}
+		scaledWidth := width * widthScale
 		for cid := firstCID; cid <= lastCID; cid++ {
-			e.addCIDWidth(codeWidths, font, cid, width*widthScale)
+			if cid >= 0 {
+				widthsByCode[uint32(cid)] = scaledWidth
+			}
+			e.addCIDWidth(codeWidths, font, cid, scaledWidth)
 		}
 	}
 
-	if len(codeWidths) == 0 {
+	if len(codeWidths) == 0 && len(widthsByCode) == 0 {
 		if !hasDefaultWidth {
 			return nil
 		}
@@ -167,6 +177,7 @@ func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Fo
 	return &widthMappedFont{
 		base:                        font,
 		widths:                      codeWidths,
+		widthsByCode:                widthsByCode,
 		defaultWidth:                defaultWidth,
 		forceDefaultWidthForMissing: true,
 	}

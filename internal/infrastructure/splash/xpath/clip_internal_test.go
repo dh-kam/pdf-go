@@ -417,7 +417,6 @@ func TestClipToPathSnapsNearIntegerYBoundaryForClipScanners(t *testing.T) {
 	snappedRow := leakyRow + 1
 
 	t.Setenv("PDF_DISABLE_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP", "0")
-	t.Setenv("PDF_DEBUG_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP_EPS", "")
 	scanner := clipScannerForNearIntegerYBoundary(t, nearIntegerY)
 	if got := scannerIntersectionsAtRow(scanner, leakyRow); got != 0 {
 		t.Fatalf("default clip scanner row %d intersections = %d, want 0", leakyRow, got)
@@ -469,6 +468,25 @@ func clippedPixelShape(path *Path, matrix [6]float64, clip *Clip, x, y, bitmapWi
 	before := countFullWidthAABufPixel(aaBuf, rowSize, x)
 	_, _ = clip.ClipAALineFullWidth(y, aaBuf, x0, x1, bitmapWidth)
 	return before, countFullWidthAABufPixel(aaBuf, rowSize, x)
+}
+
+func countFullWidthAABufPixel(aaBuf []byte, rowSize, x int) int {
+	cell := x * aaSize
+	count := 0
+	for yy := 0; yy < aaSize; yy++ {
+		rowOff := yy * rowSize
+		for xx := 0; xx < aaSize; xx++ {
+			bit := cell + xx
+			byteIdx := rowOff + (bit >> 3)
+			if byteIdx < 0 || byteIdx >= len(aaBuf) {
+				continue
+			}
+			if aaBuf[byteIdx]&(1<<(7-(bit&7))) != 0 {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func buildETicketRoundedFrameClipPaths(t *testing.T, yMin, yMax float64) []*Path {

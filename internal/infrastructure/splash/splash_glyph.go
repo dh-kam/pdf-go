@@ -1,12 +1,8 @@
 package splash
 
 import (
-	"fmt"
 	"image"
 	"math"
-	"os"
-	"strconv"
-	"strings"
 
 	"golang.org/x/image/vector"
 
@@ -84,17 +80,10 @@ func fillGlyph2(s *Splash, x0, y0 int, g *GlyphBitmap) {
 					s.pipeIncX(&p)
 					continue
 				}
-				alpha := adjustGlyphAlpha(g.Data[rowBase+xx])
+				alpha := g.Data[rowBase+xx]
 				if alpha != 0 {
-					dstX := xStart + xx
-					if shouldTraceGlyphPixel(dstX, dstY) {
-						traceGlyphPixelBefore(&p, dstX, dstY, xx, yy, alpha, g, xStart, yStart)
-					}
 					p.shape = alpha
 					p.run(&p)
-					if shouldTraceGlyphPixel(dstX, dstY) {
-						traceGlyphPixelAfter(&p, dstX, dstY)
-					}
 				} else {
 					s.pipeIncX(&p)
 				}
@@ -146,87 +135,6 @@ func glyphRowClipResult(clip *xpath.Clip, x0, x1, y int) xpath.ClipResult {
 
 func glyphPixelOutsideClip(clip *xpath.Clip, x, y int) bool {
 	return clip != nil && !clip.Test(x, y)
-}
-
-var glyphTracePixels = parseSplashTracePixels(os.Getenv("PDF_DEBUG_SPLASH_GLYPH_TRACE"))
-var glyphAlphaBias = parseGlyphAlphaBias(os.Getenv("PDF_DEBUG_SPLASH_GLYPH_ALPHA_BIAS"))
-
-func shouldTraceGlyphPixel(x, y int) bool {
-	for _, pixel := range glyphTracePixels {
-		if pixel.x == x && pixel.y == y {
-			return true
-		}
-	}
-	return false
-}
-
-func parseGlyphAlphaBias(raw string) int {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	if v < -255 {
-		return -255
-	}
-	if v > 255 {
-		return 255
-	}
-	return v
-}
-
-func adjustGlyphAlpha(alpha byte) byte {
-	if glyphAlphaBias == 0 || alpha == 0 {
-		return alpha
-	}
-	v := int(alpha) + glyphAlphaBias
-	if v <= 0 {
-		return 0
-	}
-	if v > 255 {
-		return 255
-	}
-	return byte(v)
-}
-
-func traceGlyphPixelBefore(p *pipe, x, y, glyphX, glyphY int, alpha byte, g *GlyphBitmap, xStart, yStart int) {
-	if p.colorBytesPerPixel < 3 || p.destOff+2 >= len(p.destRow) {
-		return
-	}
-	aDest := byte(0xff)
-	if p.aDestRow != nil && p.aDestOff < len(p.aDestRow) {
-		aDest = p.aDestRow[p.aDestOff]
-	}
-	src := p.cSrc
-	if p.pattern != nil {
-		var patternSrc Color
-		if p.pattern.GetColor(x, y, &patternSrc) {
-			src = patternSrc
-		}
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_GLYPH_TRACE before x=%d y=%d glyphXY=(%d,%d) alpha=%d g=(x:%d y:%d w:%d h:%d aa:%t) start=(%d,%d) src=(%d,%d,%d) dst=(%d,%d,%d) aDest=%d\n",
-		x, y, glyphX, glyphY, alpha, g.X, g.Y, g.W, g.H, g.AA, xStart, yStart,
-		src[0], src[1], src[2],
-		p.destRow[p.destOff], p.destRow[p.destOff+1], p.destRow[p.destOff+2], aDest)
-}
-
-func traceGlyphPixelAfter(p *pipe, x, y int) {
-	off := p.destOff - p.colorBytesPerPixel
-	if p.colorBytesPerPixel < 3 || off < 0 || off+2 >= len(p.destRow) {
-		return
-	}
-	aDest := byte(0xff)
-	if p.aDestRow != nil {
-		aOff := p.aDestOff - 1
-		if aOff >= 0 && aOff < len(p.aDestRow) {
-			aDest = p.aDestRow[aOff]
-		}
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_GLYPH_TRACE after x=%d y=%d dst=(%d,%d,%d) aDest=%d\n",
-		x, y, p.destRow[off], p.destRow[off+1], p.destRow[off+2], aDest)
 }
 
 // RasterizeGlyph rasterizes a glyph outline path into an 8-bit alpha

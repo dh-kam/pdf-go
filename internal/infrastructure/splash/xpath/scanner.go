@@ -1,23 +1,9 @@
 package xpath
 
 import (
-	"fmt"
 	"math"
-	"os"
 	"slices"
-	"sort"
 )
-
-var (
-	debugScannerAddTrace      = os.Getenv("PDF_DEBUG_SPLASH_SCANNER_ADD_TRACE") != ""
-	debugScannerUnstableSort  = os.Getenv("PDF_DEBUG_SPLASH_SCANNER_UNSTABLE_SORT") == "1"
-	debugScannerRenderTrace   = os.Getenv("PDF_DEBUG_SPLASH_SCANNER_RENDER_TRACE") != ""
-	debugScannerClipTrace     = os.Getenv("PDF_DEBUG_SPLASH_SCANNER_CLIP_TRACE") != ""
-	debugScannerClipFullTrace = os.Getenv("PDF_DEBUG_SPLASH_SCANNER_CLIP_FULL_TRACE") != ""
-)
-
-// segTraceActive gates the T3SEG slope-segment magnitude dump.
-func segTraceActive() bool { return os.Getenv("PDF_DEBUG_T3SEG") != "" }
 
 // intersect mirrors SplashIntersect (SplashXPathScanner.h:39-44).
 type intersect struct {
@@ -35,7 +21,6 @@ type Scanner struct {
 	xMaxFP, yMaxFP   float64
 	partialClip      bool
 	yFloorSnapEps    float64
-	traceAdds        bool
 	allIntersections [][]intersect
 	countScratch     []int32
 	intersections    []intersect
@@ -69,7 +54,6 @@ func (s *Scanner) reset(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int, yFloo
 		xPath:         x,
 		eo:            eo,
 		yFloorSnapEps: yFloorSnapEps,
-		traceAdds:     debugScannerAddTrace,
 		countScratch:  countScratch[:0],
 		intersections: intersections[:0],
 	}
@@ -161,12 +145,7 @@ func (s *Scanner) computeIntersections() {
 	}
 	rowCount := s.yMax - s.yMin + 1
 	counts := s.ensureCountScratch(rowCount)
-	s.visitIntersections(func(_ int, _ string, _ *XPathSeg, _ float64, _ float64, y int, _ int, _ int, _ int) {
-		row := y - s.yMin
-		if row >= 0 && row < len(counts) {
-			counts[row]++
-		}
-	})
+	s.countIntersections(counts)
 	totalIntersections := 0
 	for _, count := range counts {
 		totalIntersections += int(count)
@@ -186,32 +165,154 @@ func (s *Scanner) computeIntersections() {
 		nextOffsets[row] = int32(offset)
 		offset += int(count)
 	}
+	s.populateIntersections(nextOffsets)
 
-	s.visitIntersections(func(segIndex int, kind string, seg *XPathSeg, segYMin, segYMax float64, y, x0, x1 int, count int) {
-		row := y - s.yMin
-		if row < 0 || row >= len(nextOffsets) {
-			return
-		}
-		idx := int(nextOffsets[row])
-		if idx < 0 || idx >= len(s.intersections) {
-			return
-		}
-		s.intersections[idx] = makeIntersection(segYMin, segYMax, y, x0, x1, count)
-		nextOffsets[row] = int32(idx + 1)
-		s.traceAddIntersection(segIndex, kind, seg, segYMin, segYMax, y, x0, x1, count)
-	})
-	// Per-row sort by x0 (SplashXPathScanner.cc:320-322). Poppler uses
-	// std::sort, so keep the historical stable order by default while allowing
-	// exact-parity probes for equal-x0 intersection ordering.
+	// Per-row sort by x0 (SplashXPathScanner.cc:320-322).
 	for i := range s.allIntersections {
 		line := s.allIntersections[i]
-		less := func(a, b int) bool { return line[a].X0 < line[b].X0 }
-		if debugScannerUnstableSort {
-			sort.Slice(line, less)
-		} else if len(line) <= 128 {
+		n := len(line)
+		if n <= 1 {
+			continue
+		}
+		if n <= 128 {
 			sortIntersectionsStableByX0(line)
 		} else {
 			slices.SortStableFunc(line, compareIntersectionsByX0)
+		}
+	}
+}
+
+// countIntersections performs Pass 1 row counting directly without evaluating
+// per-row slope X coordinates or invoking per-row closures.
+func (s *Scanner) countIntersections(counts []int32) {
+	yMin, yMax := s.yMin, s.yMax
+	segs := s.xPath.Segs
+	for i := 0; i < len(segs); i++ {
+		seg := &segs[i]
+		if seg.Flags&XPathHoriz != 0 {
+			y := s.floorY(seg.Y0)
+			if y >= yMin && y <= yMax {
+				counts[y-yMin]++
+			}
+			continue
+		}
+		var segYMin, segYMax float64
+		if seg.Flags&XPathFlip != 0 {
+			segYMin, segYMax = seg.Y1, seg.Y0
+		} else {
+			segYMin, segYMax = seg.Y0, seg.Y1
+		}
+		y0 := s.floorY(segYMin)
+		if y0 < yMin {
+			y0 = yMin
+		}
+		y1 := s.floorY(segYMax)
+		if y1 > yMax {
+			y1 = yMax
+		}
+		if y0 <= y1 {
+			sub := counts[y0-yMin : y1-yMin+1]
+			for r := range sub {
+				sub[r]++
+			}
+		}
+	}
+}
+
+// populateIntersections performs Pass 2 directly into s.intersections without
+// closure dispatch overhead.
+func (s *Scanner) populateIntersections(nextOffsets []int32) {
+	yMin, yMax := s.yMin, s.yMax
+	intersections := s.intersections
+	eo := s.eo
+	segs := s.xPath.Segs
+
+	for i := 0; i < len(segs); i++ {
+		seg := &segs[i]
+		var segYMin, segYMax float64
+		if seg.Flags&XPathFlip != 0 {
+			segYMin, segYMax = seg.Y1, seg.Y0
+		} else {
+			segYMin, segYMax = seg.Y0, seg.Y1
+		}
+		switch {
+		case seg.Flags&XPathHoriz != 0:
+			y := s.floorY(seg.Y0)
+			if y >= yMin && y <= yMax {
+				row := y - yMin
+				idx := int(nextOffsets[row])
+				if idx >= 0 && idx < len(intersections) {
+					x0, x1 := splashFloor(seg.X0), splashFloor(seg.X1)
+					intersections[idx] = makeIntersection(segYMin, segYMax, y, x0, x1, 0)
+					nextOffsets[row] = int32(idx + 1)
+				}
+			}
+		case seg.Flags&XPathVert != 0:
+			y0 := s.floorY(segYMin)
+			if y0 < yMin {
+				y0 = yMin
+			}
+			y1 := s.floorY(segYMax)
+			if y1 > yMax {
+				y1 = yMax
+			}
+			x := splashFloor(seg.X0)
+			count := -1
+			if eo || (seg.Flags&XPathFlip != 0) {
+				count = 1
+			}
+			for y := y0; y <= y1; y++ {
+				row := y - yMin
+				idx := int(nextOffsets[row])
+				if idx >= 0 && idx < len(intersections) {
+					intersections[idx] = makeIntersection(segYMin, segYMax, y, x, x, count)
+					nextOffsets[row] = int32(idx + 1)
+				}
+			}
+		default:
+			var segXMin, segXMax float64
+			if seg.X0 < seg.X1 {
+				segXMin, segXMax = seg.X0, seg.X1
+			} else {
+				segXMin, segXMax = seg.X1, seg.X0
+			}
+			y0 := s.floorY(segYMin)
+			if y0 < yMin {
+				y0 = yMin
+			}
+			y1 := s.floorY(segYMax)
+			if y1 > yMax {
+				y1 = yMax
+			}
+			count := -1
+			if eo || (seg.Flags&XPathFlip != 0) {
+				count = 1
+			}
+			dxdy := seg.DXDY
+			xbase := seg.X0 - seg.Y0*dxdy
+			xx0 := xbase + float64(y0)*dxdy
+			if xx0 < segXMin {
+				xx0 = segXMin
+			} else if xx0 > segXMax {
+				xx0 = segXMax
+			}
+			x0 := splashFloor(xx0)
+			for y := y0; y <= y1; y++ {
+				xx1 := xbase + float64(y+1)*dxdy
+				if xx1 < segXMin {
+					xx1 = segXMin
+				} else if xx1 > segXMax {
+					xx1 = segXMax
+				}
+				x1 := splashFloor(xx1)
+				row := y - yMin
+				idx := int(nextOffsets[row])
+				if idx >= 0 && idx < len(intersections) {
+					intersections[idx] = makeIntersection(segYMin, segYMax, y, x0, x1, count)
+					nextOffsets[row] = int32(idx + 1)
+				}
+				x0 = x1
+			}
 		}
 	}
 }
@@ -316,10 +417,6 @@ func (s *Scanner) visitIntersections(visit func(segIndex int, kind string, seg *
 			// xbase = x0 - y0_seg * dxdy → x at y=0 (SplashXPathScanner.cc:292).
 			dxdy := seg.DXDY
 			xbase := seg.X0 - seg.Y0*dxdy
-			if segTraceActive() {
-				fmt.Fprintf(os.Stderr, "T3SEG seg=(%.17g,%.17g)->(%.17g,%.17g) dxdy=%.17g xbase=%.17g |X0|=%.3g |Y0|=%.3g\n",
-					seg.X0, seg.Y0, seg.X1, seg.Y1, dxdy, xbase, math.Abs(seg.X0), math.Abs(seg.Y0))
-			}
 			xx0 := xbase + float64(y0)*dxdy
 			if xx0 < segXMin {
 				xx0 = segXMin
@@ -387,38 +484,6 @@ func makeIntersection(segYMin, segYMax float64, y, x0, x1, count int) intersect 
 		ent.Count = int32(count)
 	}
 	return ent
-}
-
-func (s *Scanner) traceAddIntersection(segIndex int, kind string, seg *XPathSeg, segYMin, segYMax float64, y, x0, x1, count int) {
-	if !s.traceAdds {
-		return
-	}
-	if seg == nil {
-		return
-	}
-	lo, hi := x0, x1
-	if lo > hi {
-		lo, hi = hi, lo
-	}
-	for _, target := range parseClipAABufTraceTargets() {
-		ty0 := target.y * aaSize
-		ty1 := ty0 + aaSize - 1
-		if y < ty0 || y > ty1 {
-			continue
-		}
-		tx0 := target.x * aaSize
-		tx1 := tx0 + aaSize - 1
-		if hi < tx0-aaSize*2 || lo > tx1+aaSize*2 {
-			continue
-		}
-		entCount := 0
-		if segYMin <= float64(y) && float64(y) < segYMax {
-			entCount = count
-		}
-		fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_ADD_TRACE seg=%d kind=%s y=%d x0=%d x1=%d stored=(%d,%d) count=%d entCount=%d seg=(%.17g,%.17g)->(%.17g,%.17g) dxdy=%.17g flags=0x%02x segY=(%.17g,%.17g)\n",
-			segIndex, kind, y, x0, x1, lo, hi, count, entCount,
-			seg.X0, seg.Y0, seg.X1, seg.Y1, seg.DXDY, seg.Flags, segYMin, segYMax)
-	}
 }
 
 // BBox returns the path bounding box in integer coords (SplashXPathScanner.h:62-68).
@@ -654,18 +719,10 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 	if totalBytes > len(aaBuf) {
 		totalBytes = len(aaBuf)
 	}
-	for i := 0; i < totalBytes; i++ {
-		aaBuf[i] = 0
-	}
+	clear(aaBuf[:totalBytes])
 
 	xxMin := width
 	xxMax := -1
-	traceX, trace := scannerRenderTraceTarget(y, bitmapWidth)
-	traceCell := traceX * aaSize
-	if trace {
-		fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_RENDER_TRACE phase=start x=%d y=%d cell=%d width=%d scannerY=(%d,%d) eo=%t\n",
-			traceX, y, traceCell, width, s.yMin, s.yMax, s.eo)
-	}
 	if s.yMin <= s.yMax && s.allIntersections != nil {
 		yy := 0
 		yyMax := aaSize - 1
@@ -681,15 +738,6 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 				continue
 			}
 			line := s.allIntersections[idx]
-			if trace {
-				fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_RENDER_TRACE yy=%d lineSize=%d intersectionIndex=%d\n", yy, len(line), idx)
-				for traceIdx, ent := range line {
-					if int(ent.X1) >= traceCell-aaSize && int(ent.X0) <= traceCell+aaSize*2 {
-						fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_RENDER_TRACE yy=%d entry=%d x0=%d x1=%d count=%d\n",
-							yy, traceIdx, ent.X0, ent.X1, ent.Count)
-					}
-				}
-			}
 			interIdx, interCount := 0, 0
 			for interIdx < len(line) {
 				xx0 := int(line[interIdx].X0)
@@ -720,9 +768,6 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 				if xx1 > width {
 					xx1 = width
 				}
-				if trace && xx1 > traceCell && xx0 < traceCell+aaSize {
-					fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_RENDER_TRACE yy=%d span=[%d,%d) coversTarget=true\n", yy, xx0, xx1)
-				}
 				if xx0 < xx1 {
 					setBitsRange(aaBuf, yy*rowSize, xx0, xx1)
 					if xx0 < xxMin {
@@ -738,42 +783,7 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 	if xxMin > xxMax {
 		xxMin = xxMax
 	}
-	if trace {
-		fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_RENDER_TRACE phase=end x=%d y=%d shape=%d x0=%d x1=%d xxMin=%d xxMax=%d\n",
-			traceX, y, countFullWidthAABufPixel(aaBuf, rowSize, traceX), xxMin/aaSize, (xxMax-1)/aaSize, xxMin, xxMax)
-	}
 	return xxMin / aaSize, (xxMax - 1) / aaSize
-}
-
-func scannerRenderTraceTarget(y, bitmapWidth int) (int, bool) {
-	if !debugScannerRenderTrace {
-		return 0, false
-	}
-	for _, target := range parseClipAABufTraceTargets() {
-		if target.y == y && target.x >= 0 && target.x < bitmapWidth {
-			return target.x, true
-		}
-	}
-	return 0, false
-}
-
-func countFullWidthAABufPixel(aaBuf []byte, rowSize, x int) int {
-	cell := x * aaSize
-	count := 0
-	for yy := 0; yy < aaSize; yy++ {
-		rowOff := yy * rowSize
-		for xx := 0; xx < aaSize; xx++ {
-			bit := cell + xx
-			byteIdx := rowOff + (bit >> 3)
-			if byteIdx < 0 || byteIdx >= len(aaBuf) {
-				continue
-			}
-			if aaBuf[byteIdx]&(1<<(7-(bit&7))) != 0 {
-				count++
-			}
-		}
-	}
-	return count
 }
 
 // ClipAALine ANDs the scanner's per-row coverage into existing aaBuf bits
@@ -792,7 +802,6 @@ func (s *Scanner) ClipAALine(y int, aaBuf []byte, xMin, xMax int) {
 	}
 	rowSize := (width + 7) >> 3
 	subOriginBit := xMin * aaSize
-	traceX, trace := scannerClipTraceTarget(y, xMin, xMax)
 	// :439-447 — sub-row clamp: rows OUTSIDE [yyMin..yyMax] get fully zeroed.
 	yyMin, yyMax := 0, aaSize-1
 	if s.yMin > s.yMax || s.allIntersections == nil {
@@ -814,21 +823,10 @@ func (s *Scanner) ClipAALine(y int, aaBuf []byte, xMin, xMax int) {
 		rowOff := yy * rowSize
 		// :449 — start cursor at xMin*aaSize in absolute coords (= 0 local).
 		xx := 0 // local sub-cell cursor.
-		if trace {
-			fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_TRACE yy=%d phase=start x=%d y=%d shape=%d xx=%d x0=%d x1=%d yyMin=%d yyMax=%d scannerY=(%d,%d) eo=%t\n",
-				yy, traceX, y, countClipAABufPixel(aaBuf, rowSize, xMin, traceX), xx, xMin, xMax, yyMin, yyMax, s.yMin, s.yMax, s.eo)
-		}
 		if yy >= yyMin && yy <= yyMax {
 			idx := aaSize*y + yy - s.yMin
 			if idx >= 0 && idx < len(s.allIntersections) {
 				line := s.allIntersections[idx]
-				if trace {
-					fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_TRACE yy=%d lineSize=%d intersectionIndex=%d\n", yy, len(line), idx)
-					for traceIdx, ent := range line {
-						fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_TRACE yy=%d entry=%d x0=%d x1=%d count=%d\n",
-							yy, traceIdx, ent.X0, ent.X1, ent.Count)
-					}
-				}
 				interIdx, interCount := 0, 0
 				for interIdx < len(line) && xx < width {
 					xx0 := int(line[interIdx].X0)
@@ -876,23 +874,7 @@ func (s *Scanner) ClipAALine(y int, aaBuf []byte, xMin, xMax int) {
 		if xx < width {
 			xx = clearBitsRangePopplerClip(aaBuf, rowOff, xx, width)
 		}
-		if trace {
-			fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_TRACE yy=%d phase=end x=%d y=%d shape=%d finalXX=%d\n",
-				yy, traceX, y, countClipAABufPixel(aaBuf, rowSize, xMin, traceX), xx)
-		}
 	}
-}
-
-func scannerClipTraceTarget(y, xMin, xMax int) (int, bool) {
-	if !debugScannerClipTrace {
-		return 0, false
-	}
-	for _, target := range parseClipAABufTraceTargets() {
-		if target.y == y && target.x >= xMin && target.x <= xMax {
-			return target.x, true
-		}
-	}
-	return 0, false
 }
 
 // ClipAALineFullWidth mirrors Poppler's full-width AA buffer clipping path.
@@ -902,8 +884,6 @@ func (s *Scanner) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth i
 		return
 	}
 	rowSize := (width + 7) >> 3
-	traceX, trace := scannerClipFullWidthTraceTarget(y, bitmapWidth)
-	traceCell := traceX * aaSize
 	yyMin, yyMax := 0, aaSize-1
 	if s.yMin > s.yMax || s.allIntersections == nil {
 		for yy := 0; yy < aaSize; yy++ {
@@ -924,23 +904,10 @@ func (s *Scanner) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth i
 		if limit > width {
 			limit = width
 		}
-		if trace {
-			fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d phase=start x=%d y=%d shape=%d xx=%d limit=%d x0=%d x1=%d yyMin=%d yyMax=%d scannerY=(%d,%d) eo=%t\n",
-				yy, traceX, y, countFullWidthAABufPixel(aaBuf, rowSize, traceX), xx, limit, x0, x1, yyMin, yyMax, s.yMin, s.yMax, s.eo)
-		}
 		if yy >= yyMin && yy <= yyMax {
 			idx := aaSize*y + yy - s.yMin
 			if idx >= 0 && idx < len(s.allIntersections) {
 				line := s.allIntersections[idx]
-				if trace {
-					fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d lineSize=%d intersectionIndex=%d\n", yy, len(line), idx)
-					for traceIdx, ent := range line {
-						if int(ent.X1) >= traceCell-aaSize*2 && int(ent.X0) <= traceCell+aaSize*3 {
-							fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d entry=%d x0=%d x1=%d count=%d\n",
-								yy, traceIdx, ent.X0, ent.X1, ent.Count)
-						}
-					}
-				}
 				interIdx, interCount := 0, 0
 				for interIdx < len(line) && xx < limit {
 					xx0 := int(line[interIdx].X0)
@@ -967,19 +934,11 @@ func (s *Scanner) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth i
 					if xx0 > width {
 						xx0 = width
 					}
-					if trace && xx0 > traceCell && xx < traceCell+aaSize {
-						fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d gap=[%d,%d) clearsTarget=true beforeShape=%d\n",
-							yy, xx, xx0, countFullWidthAABufPixel(aaBuf, rowSize, traceX))
-					}
 					if xx < xx0 {
 						// Poppler uses a slightly different partial-byte mask for
 						// the gap before a covered span than for the trailing gap
 						// below (SplashXPathScanner.cc:470-489).
 						xx = clearBitsRangePopplerClipGap(aaBuf, rowOff, xx, xx0)
-					}
-					if trace && xx0 > traceCell && xx < traceCell+aaSize {
-						fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d gap=[%d,%d) afterShape=%d\n",
-							yy, xx, xx0, countFullWidthAABufPixel(aaBuf, rowSize, traceX))
 					}
 					if xx1 >= xx {
 						xx = xx1 + 1
@@ -990,30 +949,10 @@ func (s *Scanner) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth i
 		if xx < 0 {
 			xx = 0
 		}
-		if trace && limit > traceCell && xx < traceCell+aaSize {
-			fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d tail=[%d,%d) clearsTarget=true beforeShape=%d\n",
-				yy, xx, limit, countFullWidthAABufPixel(aaBuf, rowSize, traceX))
-		}
 		if xx < limit {
 			xx = clearBitsRangePopplerClip(aaBuf, rowOff, xx, limit)
 		}
-		if trace {
-			fmt.Fprintf(os.Stderr, "SPLASH_SCANNER_CLIP_FULL_TRACE yy=%d phase=end x=%d y=%d shape=%d finalXX=%d\n",
-				yy, traceX, y, countFullWidthAABufPixel(aaBuf, rowSize, traceX), xx)
-		}
 	}
-}
-
-func scannerClipFullWidthTraceTarget(y, bitmapWidth int) (int, bool) {
-	if !debugScannerClipFullTrace {
-		return 0, false
-	}
-	for _, target := range parseClipAABufTraceTargets() {
-		if target.y == y && target.x >= 0 && target.x < bitmapWidth {
-			return target.x, true
-		}
-	}
-	return 0, false
 }
 
 // setBitsRange OR-sets aaBuf bits in [a, b) (sub-cell indices local to the

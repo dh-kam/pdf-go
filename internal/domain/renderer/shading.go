@@ -6,8 +6,6 @@ import (
 	"image/color"
 	"io"
 	"math"
-	"os"
-	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/domain/colorspace"
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -17,6 +15,9 @@ import (
 
 // paintShading paints a shading pattern - 'sh' operator.
 func (e *Evaluator) paintShading(op Operator) error {
+	if e.ocHidden() {
+		return nil
+	}
 	if len(op.Operands) != 1 {
 		return errors.Invalid("operator_sh", nil)
 	}
@@ -26,7 +27,6 @@ func (e *Evaluator) paintShading(op Operator) error {
 	if !ok {
 		return errors.Invalid("operator_sh", fmt.Errorf("shading name must be a name"))
 	}
-	e.traceShadingResourceLookup(shadingName)
 
 	// Get the shading pattern from resources
 	if !e.hasResourceFrames() {
@@ -46,7 +46,6 @@ func (e *Evaluator) paintShading(op Operator) error {
 	if err != nil {
 		return errors.Invalid("parse_shading", err)
 	}
-	e.traceSelectedShading(shadingName, shading)
 
 	// Render the shading to canvas if set
 	if e.canvas != nil && shading != nil {
@@ -54,90 +53,6 @@ func (e *Evaluator) paintShading(op Operator) error {
 	}
 
 	return nil
-}
-
-func (e *Evaluator) traceShadingResourceLookup(name entity.Name) {
-	if os.Getenv("PDF_DEBUG_SHADING_RESOURCE_TRACE") == "" {
-		return
-	}
-	path := "page"
-	if len(e.debugPath) > 0 {
-		path = strings.Join(e.debugPath, "/")
-	}
-	frames := e.resourceFramesForLookup()
-	for i, resources := range frames {
-		raw := e.rawResourceCategoryEntry(resources, entity.Name("Shading"), name)
-		if raw == nil {
-			continue
-		}
-		resolved := e.resolveResourceEntryObject(raw, 0)
-		fmt.Fprintf(os.Stderr, "PDF_SHADING_RESOURCE_TRACE path=%s name=%s frame=%d raw=%s resolved=%T\n",
-			path, name.String(), i, describeResourceObject(raw), resolved)
-	}
-}
-
-func (e *Evaluator) rawResourceCategoryEntry(resources *entity.Dict, category entity.Name, name entity.Name) entity.Object {
-	if resources == nil {
-		return nil
-	}
-	categoryObj := e.resolveResourceEntryObject(resources.Get(category), 0)
-	if categoryStream, ok := categoryObj.(*entity.Stream); ok {
-		categoryObj = categoryStream.Dict()
-	}
-	if categoryDict, ok := categoryObj.(*entity.Dict); ok {
-		return categoryDict.Get(name)
-	}
-	return nil
-}
-
-func describeResourceObject(obj entity.Object) string {
-	if obj == nil {
-		return "<nil>"
-	}
-	if ref, ok := obj.(entity.Ref); ok {
-		return ref.String()
-	}
-	return fmt.Sprintf("%T", obj)
-}
-
-func (e *Evaluator) traceSelectedShading(name entity.Name, shading *entity.Shading) {
-	if os.Getenv("PDF_DEBUG_SHADING_RESOURCE_TRACE") == "" || shading == nil {
-		return
-	}
-	path := "page"
-	if len(e.debugPath) > 0 {
-		path = strings.Join(e.debugPath, "/")
-	}
-	fmt.Fprintf(os.Stderr, "PDF_SHADING_SELECTED_TRACE path=%s name=%s type=%d colorSpace=%s coords=%v domain=%v functions=%s\n",
-		path, name.String(), shading.GetShadingType(), shading.GetColorSpace(), shading.GetCoords(), shading.GetDomain(), describeShadingFunctionsForTrace(shading.GetFunctions()))
-}
-
-func describeShadingFunctionsForTrace(functions []entity.Function) string {
-	if len(functions) == 0 {
-		return "[]"
-	}
-	parts := make([]string, 0, len(functions))
-	for i, fn := range functions {
-		parts = append(parts, describeShadingFunctionForTrace(i, fn))
-	}
-	return strings.Join(parts, ";")
-}
-
-func describeShadingFunctionForTrace(index int, fn entity.Function) string {
-	if fn == nil {
-		return fmt.Sprintf("%d:<nil>", index)
-	}
-	out0, err0 := fn.Evaluate([]float64{0})
-	out1, err1 := fn.Evaluate([]float64{1})
-	desc := fmt.Sprintf("%d:%T t0=%v err0=%v t1=%v err1=%v", index, fn, out0, err0, out1, err1)
-	if stitching, ok := fn.(*entity.StitchingFunction); ok {
-		children := make([]string, 0, len(stitching.Functions))
-		for childIndex, child := range stitching.Functions {
-			children = append(children, describeShadingFunctionForTrace(childIndex, child))
-		}
-		desc += fmt.Sprintf(" bounds=%v encode=%v children=[%s]", stitching.Bounds, stitching.Encode, strings.Join(children, "|"))
-	}
-	return desc
 }
 
 // getResourceEntry resolves named entries from a resource category dictionary.
@@ -483,7 +398,6 @@ func (e *Evaluator) parseShadingFunctionList(obj entity.Object) ([]entity.Functi
 }
 
 func (e *Evaluator) parseShadingFunctionObject(obj entity.Object) (entity.Function, error) {
-	rawObj := obj
 	obj = e.resolveResourceEntryObject(obj, 0)
 	var dict *entity.Dict
 	switch v := obj.(type) {
@@ -503,7 +417,6 @@ func (e *Evaluator) parseShadingFunctionObject(obj entity.Object) (entity.Functi
 	if !ok {
 		return nil, fmt.Errorf("invalid function type")
 	}
-	traceShadingFunctionParse(rawObj, obj, functionType)
 
 	switch functionType {
 	case 0:
@@ -574,7 +487,6 @@ func (e *Evaluator) parseSampledShadingFunction(obj entity.Object, dict *entity.
 	if err != nil {
 		return nil, fmt.Errorf("decode sampled function stream: %w", err)
 	}
-	traceSampledFunctionStream(decodedData, bitsPerSample)
 
 	totalPoints, err := sampledFunctionTotalPoints(fn.Size)
 	if err != nil {
@@ -596,36 +508,6 @@ func (e *Evaluator) parseSampledShadingFunction(obj entity.Object, dict *entity.
 	fn.Samples = samples
 
 	return fn, nil
-}
-
-func traceShadingFunctionParse(rawObj, resolvedObj entity.Object, functionType int) {
-	if os.Getenv("PDF_DEBUG_SHADING_FUNCTION_TRACE") == "" {
-		return
-	}
-	fmt.Fprintf(os.Stderr, "PDF_SHADING_FUNCTION_TRACE raw=%s resolved=%T functionType=%d\n",
-		describeResourceObject(rawObj), resolvedObj, functionType)
-}
-
-func traceSampledFunctionStream(data []byte, bitsPerSample int) {
-	if os.Getenv("PDF_DEBUG_SHADING_FUNCTION_TRACE") == "" {
-		return
-	}
-	fmt.Fprintf(os.Stderr, "PDF_SHADING_SAMPLED_STREAM_TRACE bits=%d len=%d first=%s last=%s\n",
-		bitsPerSample, len(data), sampleBytesForTrace(data, true), sampleBytesForTrace(data, false))
-}
-
-func sampleBytesForTrace(data []byte, first bool) string {
-	if len(data) == 0 {
-		return ""
-	}
-	n := len(data)
-	if n > 12 {
-		n = 12
-	}
-	if first {
-		return fmt.Sprintf("% x", data[:n])
-	}
-	return fmt.Sprintf("% x", data[len(data)-n:])
 }
 
 func (e *Evaluator) parseExponentialShadingFunction(dict *entity.Dict) (*entity.ExponentialFunction, error) {
@@ -935,8 +817,15 @@ func (e *Evaluator) populateMeshShadingVertices(shading *entity.Shading, streamO
 		}
 		shading.SetVertices(vertices)
 		return nil
+	case entity.ShadingCoonsPatch:
+		patches, err := decodePatchMesh(streamObj, shading, true)
+		if err != nil {
+			return err
+		}
+		shading.SetPatches(patches)
+		return nil
 	case entity.ShadingTensorProductPatch:
-		patches, err := decodeTensorProductPatchMesh(streamObj, shading)
+		patches, err := decodePatchMesh(streamObj, shading, false)
 		if err != nil {
 			return err
 		}
@@ -1020,12 +909,19 @@ func decodeFreeFormGouraudVertices(streamObj *entity.Stream, shading *entity.Sha
 }
 
 func decodeTensorProductPatchMesh(streamObj *entity.Stream, shading *entity.Shading) ([]entity.Patch, error) {
+	return decodePatchMesh(streamObj, shading, false)
+}
+
+// decodePatchMesh decodes Type 6 (Coons, isCoons=true) and Type 7 (Tensor-Product,
+// isCoons=false) patch mesh shadings per ISO 32000-1 §8.7.4.5.7–8.7.4.5.8 and
+// Poppler GfxPatchMeshShading::parse (GfxState.cc:4880-5388).
+func decodePatchMesh(streamObj *entity.Stream, shading *entity.Shading, isCoons bool) ([]entity.Patch, error) {
 	if streamObj == nil || shading == nil {
 		return nil, nil
 	}
 	data, err := stream.NewFromEntity(streamObj).Decode()
 	if err != nil {
-		return nil, fmt.Errorf("decode tensor patch shading stream: %w", err)
+		return nil, fmt.Errorf("decode patch mesh shading stream: %w", err)
 	}
 	colorComponents, err := meshShadingColorComponentCount(shading)
 	if err != nil {
@@ -1034,7 +930,7 @@ func decodeTensorProductPatchMesh(streamObj *entity.Stream, shading *entity.Shad
 	decode := shading.GetDecode()
 	requiredDecode := 4 + colorComponents*2
 	if len(decode) < requiredDecode {
-		return nil, fmt.Errorf("tensor patch shading decode array too short: got %d want %d", len(decode), requiredDecode)
+		return nil, fmt.Errorf("patch mesh shading decode array too short: got %d want %d", len(decode), requiredDecode)
 	}
 	reader := &shadingBitReader{data: data}
 	patches := make([]entity.Patch, 0)
@@ -1047,9 +943,19 @@ func decodeTensorProductPatchMesh(streamObj *entity.Stream, shading *entity.Shad
 			return nil, err
 		}
 		flag := int(flagRaw)
-		nPts, nColors := 12, 2
-		if flag == 0 {
-			nPts, nColors = 16, 4
+		var nPts, nColors int
+		if isCoons {
+			if flag == 0 {
+				nPts, nColors = 12, 4
+			} else {
+				nPts, nColors = 8, 2
+			}
+		} else {
+			if flag == 0 {
+				nPts, nColors = 16, 4
+			} else {
+				nPts, nColors = 12, 2
+			}
 		}
 		points := make([][2]float64, nPts)
 		for i := 0; i < nPts; i++ {
@@ -1090,7 +996,12 @@ func decodeTensorProductPatchMesh(streamObj *entity.Stream, shading *entity.Shad
 			}
 			colors[i] = colorValues
 		}
-		patch, err := buildTensorProductPatch(flag, points, colors, patches)
+		var patch entity.Patch
+		if isCoons {
+			patch, err = buildCoonsPatch(flag, points, colors, patches)
+		} else {
+			patch, err = buildTensorProductPatch(flag, points, colors, patches)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1098,6 +1009,75 @@ func decodeTensorProductPatchMesh(streamObj *entity.Stream, shading *entity.Shad
 		reader.alignToByte()
 	}
 	return patches, nil
+}
+
+// buildCoonsPatch converts a Type 6 Coons patch record into the equivalent
+// bicubic tensor-product patch per ISO 32000-1 §8.7.4.5.7 & Poppler
+// GfxPatchMeshShading::parse (GfxState.cc:5052-5195, 5375-5387).
+func buildCoonsPatch(flag int, points [][2]float64, colors [][]float64, previous []entity.Patch) (entity.Patch, error) {
+	var patch entity.Patch
+	setPoint := func(i, j, src int) {
+		patch.X[i][j] = points[src][0]
+		patch.Y[i][j] = points[src][1]
+	}
+	copyColor := func(i, j int, src []float64) {
+		patch.Colors[i][j] = append([]float64(nil), src...)
+	}
+	switch flag {
+	case 0:
+		for _, req := range []struct{ i, j, src int }{
+			{0, 0, 0}, {0, 1, 1}, {0, 2, 2}, {0, 3, 3},
+			{1, 3, 4}, {2, 3, 5}, {3, 3, 6}, {3, 2, 7},
+			{3, 1, 8}, {3, 0, 9}, {2, 0, 10}, {1, 0, 11},
+		} {
+			setPoint(req.i, req.j, req.src)
+		}
+		copyColor(0, 0, colors[0])
+		copyColor(0, 1, colors[1])
+		copyColor(1, 1, colors[2])
+		copyColor(1, 0, colors[3])
+	case 1, 2, 3:
+		if len(previous) == 0 {
+			return entity.Patch{}, fmt.Errorf("coons patch continuation without base patch")
+		}
+		prev := previous[len(previous)-1]
+		switch flag {
+		case 1:
+			copyPatchEdge(&patch, prev, [][4]int{{0, 0, 0, 3}, {0, 1, 1, 3}, {0, 2, 2, 3}, {0, 3, 3, 3}})
+			copyColor(0, 0, prev.Colors[0][1])
+			copyColor(0, 1, prev.Colors[1][1])
+		case 2:
+			copyPatchEdge(&patch, prev, [][4]int{{0, 0, 3, 3}, {0, 1, 3, 2}, {0, 2, 3, 1}, {0, 3, 3, 0}})
+			copyColor(0, 0, prev.Colors[1][1])
+			copyColor(0, 1, prev.Colors[1][0])
+		case 3:
+			copyPatchEdge(&patch, prev, [][4]int{{0, 0, 3, 0}, {0, 1, 2, 0}, {0, 2, 1, 0}, {0, 3, 0, 0}})
+			copyColor(0, 0, prev.Colors[1][0])
+			copyColor(0, 1, prev.Colors[0][0])
+		}
+		for _, req := range []struct{ i, j, src int }{
+			{1, 3, 0}, {2, 3, 1}, {3, 3, 2}, {3, 2, 3},
+			{3, 1, 4}, {3, 0, 5}, {2, 0, 6}, {1, 0, 7},
+		} {
+			setPoint(req.i, req.j, req.src)
+		}
+		copyColor(1, 1, colors[0])
+		copyColor(1, 0, colors[1])
+	default:
+		return patch, nil
+	}
+	// Compute the 4 interior bicubic control points from the 12 boundary points
+	// (Poppler GfxState.cc:5378-5385).
+	p := &patch
+	p.X[1][1] = (-4*p.X[0][0] + 6*(p.X[0][1]+p.X[1][0]) - 2*(p.X[0][3]+p.X[3][0]) + 3*(p.X[3][1]+p.X[1][3]) - p.X[3][3]) / 9
+	p.Y[1][1] = (-4*p.Y[0][0] + 6*(p.Y[0][1]+p.Y[1][0]) - 2*(p.Y[0][3]+p.Y[3][0]) + 3*(p.Y[3][1]+p.Y[1][3]) - p.Y[3][3]) / 9
+	p.X[1][2] = (-4*p.X[0][3] + 6*(p.X[0][2]+p.X[1][3]) - 2*(p.X[0][0]+p.X[3][3]) + 3*(p.X[3][2]+p.X[1][0]) - p.X[3][0]) / 9
+	p.Y[1][2] = (-4*p.Y[0][3] + 6*(p.Y[0][2]+p.Y[1][3]) - 2*(p.Y[0][0]+p.Y[3][3]) + 3*(p.Y[3][2]+p.Y[1][0]) - p.Y[3][0]) / 9
+	p.X[2][1] = (-4*p.X[3][0] + 6*(p.X[3][1]+p.X[2][0]) - 2*(p.X[3][3]+p.X[0][0]) + 3*(p.X[0][1]+p.X[2][3]) - p.X[0][3]) / 9
+	p.Y[2][1] = (-4*p.Y[3][0] + 6*(p.Y[3][1]+p.Y[2][0]) - 2*(p.Y[3][3]+p.Y[0][0]) + 3*(p.Y[0][1]+p.Y[2][3]) - p.Y[0][3]) / 9
+	p.X[2][2] = (-4*p.X[3][3] + 6*(p.X[3][2]+p.X[2][3]) - 2*(p.X[3][0]+p.X[0][3]) + 3*(p.X[0][2]+p.X[2][0]) - p.X[0][0]) / 9
+	p.Y[2][2] = (-4*p.Y[3][3] + 6*(p.Y[3][2]+p.Y[2][3]) - 2*(p.Y[3][0]+p.Y[0][3]) + 3*(p.Y[0][2]+p.Y[2][0]) - p.Y[0][0]) / 9
+	return patch, nil
 }
 
 func buildTensorProductPatch(flag int, points [][2]float64, colors [][]float64, previous []entity.Patch) (entity.Patch, error) {
@@ -1311,7 +1291,9 @@ func (e *Evaluator) renderShadingWithName(shading *entity.Shading, shadingName s
 	if e.canvas != nil {
 		e.syncCanvasColors()
 		pattern := entity.NewShadingPattern(shadingName, deviceShading)
-		if shading.GetShadingType() == entity.ShadingAxial || shading.GetShadingType() == entity.ShadingRadial {
+		switch shading.GetShadingType() {
+		case entity.ShadingAxial, entity.ShadingRadial,
+			entity.ShadingCoonsPatch, entity.ShadingTensorProductPatch:
 			pattern = entity.NewShadingPattern(shadingName, shading)
 			pattern.SetMatrix(e.graphics.transform)
 		}

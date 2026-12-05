@@ -2,7 +2,6 @@
 package xref
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -21,8 +20,7 @@ func (x *Table) parseXRefStreamWithDetails(offset uint64) error {
 	// Format: "N N obj << /Type /XRef /Index [start count] /W [n1 n2 n3] /Size N >> stream"
 	// But we're already at offset, so we need to parse the object
 
-	reader := bytes.NewReader(x.stream[offset:])
-	lexer := parser.NewLexer(reader)
+	lexer := parser.NewLexerBytes(x.stream[offset:])
 
 	// Parse object header: "N N obj"
 	token1, err := lexer.NextToken()

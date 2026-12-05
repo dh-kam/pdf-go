@@ -2,11 +2,8 @@ package xpath
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"os"
-	"strconv"
-	"strings"
 )
 
 // errEmptyClip is the sentinel returned when ClipToRect collapses the clip to empty.
@@ -202,10 +199,6 @@ func (c *Clip) ResetToRect(x0, y0, x1, y1 float64) {
 // downstream callers can short-circuit. The sentinel is NOT propagated up the
 // stack — TestRect/TestSpan must still work correctly on an empty clip.
 func (c *Clip) ClipToRect(x0, y0, x1, y1 float64) error {
-	if os.Getenv("PDF_DEBUG_SPLASH_CLIPRECT_TRACE") != "" {
-		fmt.Fprintf(os.Stderr, "SPLASH_CLIPRECT (%.17g,%.17g)-(%.17g,%.17g) prev=(%.17g,%.17g)-(%.17g,%.17g)\n",
-			x0, y0, x1, y1, c.xMinFP, c.yMinFP, c.xMaxFP, c.yMaxFP)
-	}
 	if x0 < x1 {
 		if x0 > c.xMinFP {
 			c.xMinFP = x0
@@ -423,15 +416,7 @@ func clipScannerYFloorSnapEps() float64 {
 	if os.Getenv("PDF_DISABLE_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP") == "1" {
 		return 0
 	}
-	text := os.Getenv("PDF_DEBUG_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP_EPS")
-	if text == "" {
-		return 1e-9
-	}
-	eps, err := strconv.ParseFloat(text, 64)
-	if err != nil || eps <= 0 {
-		return 1e-9
-	}
-	return eps
+	return 1e-9
 }
 
 func (c *Clip) intersectPathBounds(xPath *XPath) {
@@ -625,17 +610,14 @@ func (c *Clip) ClipAALine(y int, aaBuf []byte, xMin, xMax int) {
 		return
 	}
 	rowSize := (width + 7) >> 3
-	traceTargets := parseClipAABufTraceTargets()
 	if c.xMaxFP < c.xMinFP || c.yMaxFP < c.yMinFP ||
 		float64(y+1) <= c.yMinFP || float64(y) >= c.yMaxFP {
 		for yy := 0; yy < aaSize; yy++ {
 			clearBitsRange(aaBuf, yy*rowSize, 0, width)
 		}
-		traceClipAABufTargets("empty", -1, c, nil, traceTargets, y, aaBuf, rowSize, xMin, xMax)
 		return
 	}
 
-	traceClipAABufTargets("before-rect", -1, c, nil, traceTargets, y, aaBuf, rowSize, xMin, xMax)
 	left := splashFloor(c.xMinFP*aaSize) - xMin*aaSize
 	if left > 0 {
 		if left > width {
@@ -655,85 +637,12 @@ func (c *Clip) ClipAALine(y int, aaBuf []byte, xMin, xMax int) {
 			clearBitsRange(aaBuf, yy*rowSize, right, width)
 		}
 	}
-	traceClipAABufTargets("after-rect", -1, c, nil, traceTargets, y, aaBuf, rowSize, xMin, xMax)
 
-	for i, scanner := range c.scanners {
+	for _, scanner := range c.scanners {
 		if scanner != nil {
-			traceClipAABufTargets("before-scanner", i, c, scanner, traceTargets, y, aaBuf, rowSize, xMin, xMax)
 			scanner.ClipAALine(y, aaBuf, xMin, xMax)
-			traceClipAABufTargets("after-scanner", i, c, scanner, traceTargets, y, aaBuf, rowSize, xMin, xMax)
 		}
 	}
-}
-
-type clipAABufTraceTarget struct {
-	x int
-	y int
-}
-
-func parseClipAABufTraceTargets() []clipAABufTraceTarget {
-	spec := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_CLIP_AABUF_TRACE"))
-	if spec == "" {
-		return nil
-	}
-	parts := strings.FieldsFunc(spec, func(r rune) bool {
-		return r == ';' || r == ' '
-	})
-	targets := make([]clipAABufTraceTarget, 0, len(parts))
-	for _, part := range parts {
-		xy := strings.Split(part, ",")
-		if len(xy) != 2 {
-			continue
-		}
-		x, errX := strconv.Atoi(strings.TrimSpace(xy[0]))
-		y, errY := strconv.Atoi(strings.TrimSpace(xy[1]))
-		if errX == nil && errY == nil {
-			targets = append(targets, clipAABufTraceTarget{x: x, y: y})
-		}
-	}
-	return targets
-}
-
-func traceClipAABufTargets(phase string, scannerIndex int, c *Clip, scanner *Scanner, targets []clipAABufTraceTarget, y int, aaBuf []byte, rowSize, xMin, xMax int) {
-	if len(targets) == 0 {
-		return
-	}
-	for _, target := range targets {
-		if target.y != y || target.x < xMin || target.x > xMax {
-			continue
-		}
-		shape := countClipAABufPixel(aaBuf, rowSize, xMin, target.x)
-		if scanner != nil {
-			sx0, sy0, sx1, sy1 := scanner.BBox()
-			fmt.Fprintf(os.Stderr, "SPLASH_CLIP_AABUF_TRACE phase=%s scanner=%d x=%d y=%d shape=%d xMin=%d xMax=%d clip=(%.6f,%.6f)-(%.6f,%.6f) scannerBBox=(%d,%d)-(%d,%d)\n",
-				phase, scannerIndex, target.x, target.y, shape, xMin, xMax, c.xMinFP, c.yMinFP, c.xMaxFP, c.yMaxFP, sx0, sy0, sx1, sy1)
-			continue
-		}
-		fmt.Fprintf(os.Stderr, "SPLASH_CLIP_AABUF_TRACE phase=%s scanner=%d x=%d y=%d shape=%d xMin=%d xMax=%d clip=(%.6f,%.6f)-(%.6f,%.6f)\n",
-			phase, scannerIndex, target.x, target.y, shape, xMin, xMax, c.xMinFP, c.yMinFP, c.xMaxFP, c.yMaxFP)
-	}
-}
-
-func countClipAABufPixel(aaBuf []byte, rowSize, xMin, x int) int {
-	cell := (x - xMin) * aaSize
-	if cell < 0 {
-		return 0
-	}
-	count := 0
-	for yy := 0; yy < aaSize; yy++ {
-		rowOff := yy * rowSize
-		for xx := 0; xx < aaSize; xx++ {
-			bit := cell + xx
-			byteIdx := rowOff + (bit >> 3)
-			if byteIdx < 0 || byteIdx >= len(aaBuf) {
-				continue
-			}
-			if aaBuf[byteIdx]&(1<<(7-(bit&7))) != 0 {
-				count++
-			}
-		}
-	}
-	return count
 }
 
 // ClipAALineFullWidth intersects a Poppler-style full-width AA buffer with the
@@ -751,11 +660,6 @@ func (c *Clip) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth int)
 	leftLimit := x0 * aaSize
 	rightLimit := (x1 + 1) * aaSize
 	adjustedX0, adjustedX1 := x0, x1
-	traceTargets := parseClipAABufTraceTargets()
-	trace := os.Getenv("PDF_DEBUG_SPLASH_CLIP_AABUF_TRACE") != "" && len(traceTargets) > 0
-	if trace {
-		traceClipAABufTargets("full-before-rect", -1, c, nil, traceTargets, y, aaBuf, rowSize, 0, bitmapWidth-1)
-	}
 	if rightLimit > width {
 		rightLimit = width
 	}
@@ -763,9 +667,6 @@ func (c *Clip) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth int)
 		float64(y+1) <= c.yMinFP || float64(y) >= c.yMaxFP {
 		for yy := 0; yy < aaSize; yy++ {
 			clearBitsRange(aaBuf, yy*rowSize, leftLimit, rightLimit)
-		}
-		if trace {
-			traceClipAABufTargets("full-empty", -1, c, nil, traceTargets, y, aaBuf, rowSize, 0, bitmapWidth-1)
 		}
 		return clampFullWidthClipBounds(adjustedX0, adjustedX1, rowSize)
 	}
@@ -787,19 +688,10 @@ func (c *Clip) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth int)
 		clearFullWidthClipRightPoppler(aaBuf, rowSize, right, rightLimit)
 		adjustedX1 = splashFloor(c.xMaxFP)
 	}
-	if trace {
-		traceClipAABufTargets("full-after-rect", -1, c, nil, traceTargets, y, aaBuf, rowSize, 0, bitmapWidth-1)
-	}
 
-	for i, scanner := range c.scanners {
+	for _, scanner := range c.scanners {
 		if scanner != nil {
-			if trace {
-				traceClipAABufTargets("full-before-scanner", i, c, scanner, traceTargets, y, aaBuf, rowSize, 0, bitmapWidth-1)
-			}
 			scanner.ClipAALineFullWidth(y, aaBuf, adjustedX0, adjustedX1, bitmapWidth)
-			if trace {
-				traceClipAABufTargets("full-after-scanner", i, c, scanner, traceTargets, y, aaBuf, rowSize, 0, bitmapWidth-1)
-			}
 		}
 	}
 	return clampFullWidthClipBounds(adjustedX0, adjustedX1, rowSize)

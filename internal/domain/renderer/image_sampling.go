@@ -232,7 +232,8 @@ func classifyExperimentalIndexedGrayOriginCandidate(
 	if math.Abs(ctm[1]) > 1e-6 || math.Abs(ctm[2]) > 1e-6 {
 		return "rejected_non_axis_aligned"
 	}
-	if math.Abs(ctm[4]) > 1e-6 || math.Abs(ctm[5]) > 1e-6 {
+	originX, originY := imageDestinationOrigin(ctm)
+	if math.Abs(originX) > 1e-6 || math.Abs(originY) > 1e-6 {
 		return "rejected_non_origin_placement"
 	}
 	return "candidate_large_indexed_gray_origin_downscale"

@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
 
 func TestLexer_SkipsWhitespaceAndComments(t *testing.T) {
@@ -105,4 +107,39 @@ func TestLexer_Helpers(t *testing.T) {
 	assert.False(t, isHexDigit('Z'))
 	assert.Equal(t, byte(0x0B), hexDecode('0', 'B'))
 	assert.Equal(t, byte(13), octalDecode([]byte("15")))
+}
+
+func TestLexer_StrayDelimitersAdvanceWithoutInfiniteLoop(t *testing.T) {
+	lexer := NewLexerBytes([]byte(") { } BT"))
+	expected := []string{")", "{", "}", "BT"}
+	for _, want := range expected {
+		tok, err := lexer.NextToken()
+		require.NoError(t, err)
+		assert.Equal(t, TokenKeyword, tok.Type)
+		assert.Equal(t, want, tok.Value)
+	}
+	eof, err := lexer.NextToken()
+	require.NoError(t, err)
+	assert.Equal(t, TokenEOF, eof.Type)
+}
+
+func TestLexer_NULIsPDFWhitespace(t *testing.T) {
+	// ISO 32000-1 §7.2.2 Table 1 & Poppler Lexer.cc:45-48 treat 0x00 as whitespace.
+	p := NewParser(NewLexerBytes([]byte("<< /ColorSpace [/Indexed /DeviceRGB 0 <000000>]\x00 /BitsPerComponent 8 >>")), nil)
+	obj, err := p.ParseObject()
+	require.NoError(t, err)
+	dict, ok := obj.(*entity.Dict)
+	require.True(t, ok)
+	bpc, ok := dict.Get(entity.Name("BitsPerComponent")).(*entity.Integer)
+	require.True(t, ok)
+	assert.Equal(t, int64(8), bpc.Value())
+}
+
+func TestLexer_LiteralStringIgnoresUnknownBackslashEscape(t *testing.T) {
+	// ISO 32000-1 §7.3.4.2 & Poppler Lexer.cc:325-335: unknown \x emits x literally.
+	lexer := NewLexerBytes([]byte(`(1.\ Strip\ the\ cable\ \/\ \(M\))`))
+	tok, err := lexer.NextToken()
+	require.NoError(t, err)
+	assert.Equal(t, TokenString, tok.Type)
+	assert.Equal(t, "1. Strip the cable / (M)", tok.Value)
 }

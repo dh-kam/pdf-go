@@ -1,8 +1,12 @@
 package splash
 
 import (
+	"math"
+
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
+
+const maxDashSubdivisions = 1_000_000
 
 // makeDashedPath converts the solid path p into a dashed path using the
 // state.lineDash array and state.lineDashPhase (Splash.cc:2162-2280).
@@ -21,16 +25,24 @@ func (s *Splash) makeDashedPath(p *xpath.Path) (*xpath.Path, error) {
 	// (Splash.cc:2171-2178).
 	var lineDashTotal float64
 	for _, d := range s.state.lineDash {
+		if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
+			return p.Clone(), nil
+		}
 		lineDashTotal += d
 	}
-	if lineDashTotal == 0 {
+	if lineDashTotal <= 0 || math.IsNaN(lineDashTotal) || math.IsInf(lineDashTotal, 0) {
 		return dPath, nil
 	}
 
 	// Reduce phase modulo total length (Splash.cc:2179-2181).
 	lineDashStartPhase := s.state.lineDashPhase
-	i := Floor(lineDashStartPhase / lineDashTotal)
-	lineDashStartPhase -= float64(i) * lineDashTotal
+	if math.IsNaN(lineDashStartPhase) || math.IsInf(lineDashStartPhase, 0) {
+		return p.Clone(), nil
+	}
+	lineDashStartPhase = math.Mod(lineDashStartPhase, lineDashTotal)
+	if lineDashStartPhase < 0 {
+		lineDashStartPhase += lineDashTotal
+	}
 
 	// Find the dash entry the phase lands inside (Splash.cc:2182-2193).
 	lineDashStartOn := true
@@ -65,14 +77,25 @@ func (s *Splash) makeDashedPath(p *xpath.Path) (*xpath.Path, error) {
 		lineDashDist := s.state.lineDash[lineDashIdx] - lineDashStartPhase
 
 		newPath := true
+		dashOps := 0
 		for k := idx; k < j; k++ {
 			pa, _ := p.Point(k)
 			pb, _ := p.Point(k + 1)
 			x0, y0 := pa.X, pa.Y
 			x1, y1 := pb.X, pb.Y
 			segLen := splashDistLocal(x0, y0, x1, y1)
+			if math.IsNaN(segLen) || math.IsInf(segLen, 0) {
+				continue
+			}
+			if segLen/lineDashTotal > float64(maxDashSubdivisions) {
+				return p.Clone(), nil
+			}
 
 			for segLen > 0 {
+				dashOps++
+				if dashOps > maxDashSubdivisions {
+					return p.Clone(), nil
+				}
 				if lineDashDist >= segLen {
 					if lineDashOn {
 						if newPath {

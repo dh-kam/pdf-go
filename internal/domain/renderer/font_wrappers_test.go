@@ -119,38 +119,6 @@ func TestApplyFontEncodingFromDict_UsesGlyphNameLookupThroughWrappedFonts(t *tes
 	assert.Equal(t, uint32('γ'), glyph)
 }
 
-func TestWidthMappedFontGetGlyphWidth_UsesBaseWidthWhenDebugIgnoringMapped500MatchesFont(t *testing.T) {
-	t.Setenv("PDF_DEBUG_IGNORE_MAPPED_WIDTH_500", "EncodingTestFont")
-
-	font := &widthMappedFont{
-		base: &encodingTestFont{
-			widths: map[uint32]float64{200: 612},
-			names:  map[uint32]string{200: "A"},
-		},
-		widths: map[uint32]float64{200: 500},
-	}
-
-	width, err := font.GetGlyphWidth(200)
-	require.NoError(t, err)
-	assert.Equal(t, 612.0, width)
-}
-
-func TestWidthMappedFontGetGlyphWidth_KeepsMapped500WhenDebugFontDoesNotMatch(t *testing.T) {
-	t.Setenv("PDF_DEBUG_IGNORE_MAPPED_WIDTH_500", "OtherFont")
-
-	font := &widthMappedFont{
-		base: &encodingTestFont{
-			widths: map[uint32]float64{200: 612},
-			names:  map[uint32]string{200: "A"},
-		},
-		widths: map[uint32]float64{200: 500},
-	}
-
-	width, err := font.GetGlyphWidth(200)
-	require.NoError(t, err)
-	assert.Equal(t, 500.0, width)
-}
-
 type glyphRenderTestFont struct {
 	name    string
 	widths  map[uint32]float64
@@ -340,8 +308,6 @@ func TestCIDIdentityFontCanMapThroughToUnicodeCMap(t *testing.T) {
 }
 
 func TestShouldUseToUnicodeCMapForCIDIdentity_AutoOnlyLatinFallback(t *testing.T) {
-	t.Setenv("PDF_DEBUG_CID_IDENTITY_TOUNICODE_CMAP", "auto")
-
 	latinMap := map[uint32]rune{
 		0x002c: 'I',
 		0x0057: 't',
@@ -355,19 +321,6 @@ func TestShouldUseToUnicodeCMapForCIDIdentity_AutoOnlyLatinFallback(t *testing.T
 	}
 	assert.False(t, shouldUseToUnicodeCMapForCIDIdentity("QOXWJG+ArialUnicodeMS", cjkMap, []byte("bad truetype"), nil))
 	assert.False(t, shouldUseToUnicodeCMapForCIDIdentity("BCDIEE+MalgunGothic", cjkMap, []byte("bad truetype"), nil))
-}
-
-func TestShouldUseToUnicodeCMapForCIDIdentity_DefaultAutoCanBeDisabledAndForced(t *testing.T) {
-	latinMap := map[uint32]rune{0x002c: 'I'}
-
-	assert.True(t, shouldUseToUnicodeCMapForCIDIdentity("ArialMT", latinMap, nil, assert.AnError))
-	assert.False(t, shouldUseToUnicodeCMapForCIDIdentity("QOXWJG+ArialUnicodeMS", map[uint32]rune{0x95b5: 0xac00}, nil, nil))
-
-	t.Setenv("PDF_DEBUG_CID_IDENTITY_TOUNICODE_CMAP", "0")
-	assert.False(t, shouldUseToUnicodeCMapForCIDIdentity("ArialMT", latinMap, nil, assert.AnError))
-
-	t.Setenv("PDF_DEBUG_CID_IDENTITY_TOUNICODE_CMAP", "1")
-	assert.True(t, shouldUseToUnicodeCMapForCIDIdentity("QOXWJG+ArialUnicodeMS", map[uint32]rune{0x95b5: 0xac00}, nil, nil))
 }
 
 func TestApplyFontMetricsFromDict_CIDWAfterToUnicodeWrapperUsesRenderedGlyph(t *testing.T) {

@@ -17,6 +17,9 @@ func NewStack(initialStack []float64) *Stack {
 	if initialStack == nil {
 		return &Stack{stack: make([]float64, 0, maxStackSize)}
 	}
+	if len(initialStack) > maxStackSize {
+		initialStack = initialStack[:maxStackSize]
+	}
 	s := &Stack{stack: make([]float64, len(initialStack), maxStackSize)}
 	copy(s.stack, initialStack)
 	return s

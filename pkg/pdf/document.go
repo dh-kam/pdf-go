@@ -628,9 +628,10 @@ func (r *Renderer) RenderPages(ctx context.Context, doc *Document, pageNumbers [
 // RenderAllPages renders all pages in the document concurrently.
 func (r *Renderer) RenderAllPages(ctx context.Context, doc *Document, options RenderOptions) <-chan RenderResult {
 	opts := domainrenderer.RenderOptions{
-		DPI:         options.DPI,
-		Scale:       options.Scale,
-		EnableCache: options.EnableCache,
+		DPI:               options.DPI,
+		Scale:             options.Scale,
+		EnableCache:       options.EnableCache,
+		ImageSamplingMode: options.ImageSamplingMode,
 	}
 
 	resultChan := r.renderer.RenderAllPages(ctx, doc.doc, opts)

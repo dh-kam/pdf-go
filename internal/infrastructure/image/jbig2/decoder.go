@@ -5,6 +5,7 @@
 package jbig2
 
 import (
+	stderrors "errors"
 	"fmt"
 	stdimage "image"
 	"image/color"
@@ -162,12 +163,45 @@ func (d *Decoder) decodeFirstBitmapFallback(doc *nativeDocument) (*stdimage.Gray
 }
 
 func (d *Decoder) decodePageAssociatedBitmap(doc *nativeDocument) (*stdimage.Gray, bool, error) {
-	page := d.createPlaceholderImage(doc.pageInfo).(*stdimage.Gray)
+	if doc.pageInfo != nil {
+		if doc.pageInfo.UnknownHeight {
+			checkH := doc.pageInfo.Height
+			if checkH <= 0 {
+				checkH = 1
+			}
+			if doc.pageInfo.Width > 0 {
+				if err := validateJBIG2Dimensions(doc.pageInfo.Width, checkH); err != nil {
+					return nil, false, errors.Invalid("jbig2_page_dimensions", err)
+				}
+			}
+		} else if doc.pageInfo.Width > 0 && doc.pageInfo.Height > 0 {
+			if err := validateJBIG2Dimensions(doc.pageInfo.Width, doc.pageInfo.Height); err != nil {
+				return nil, false, errors.Invalid("jbig2_page_dimensions", err)
+			}
+		}
+	}
+	page := d.createPageBitmap(doc.pageInfo)
 	patternDicts := map[uint32]patternDictionary{}
 	symbolDicts := map[uint32]symbolDictionary{}
 	codeTables := map[uint32][]huffmanTableEntry{}
 	bitmaps := map[uint32]*stdimage.Gray{}
 	decoded := false
+
+	maybeExpandPage := func(info regionInfo) error {
+		if doc.pageInfo == nil || !doc.pageInfo.UnknownHeight {
+			return nil
+		}
+		neededH := info.y + info.height
+		if neededH <= page.Bounds().Dy() {
+			return nil
+		}
+		expanded, err := expandPageBitmap(page, neededH, doc.pageInfo.DefaultPixel)
+		if err != nil {
+			return err
+		}
+		page = expanded
+		return nil
+	}
 
 	for _, segment := range doc.segments {
 		if segment.typ == SegmentTables {
@@ -200,9 +234,19 @@ func (d *Decoder) decodePageAssociatedBitmap(doc *nativeDocument) (*stdimage.Gra
 		if segment.isHalftoneRegion() {
 			regionInfo, img, err := decodeHalftoneRegionSegment(segment, patternDicts)
 			if err != nil {
+				// Poppler JBIG2Stream::readHalftoneRegionSeg (JBIG2Stream.cc:2695-2700)
+				// aborts only the offending halftone region on an out-of-range pattern
+				// index, leaving pageBitmap intact instead of failing the whole stream.
+				if stderrors.Is(err, errInvalidHalftonePatternIndex) {
+					decoded = true
+					continue
+				}
 				return nil, false, err
 			}
 			if segment.isImmediateHalftoneRegion() {
+				if err := maybeExpandPage(regionInfo); err != nil {
+					return nil, false, err
+				}
 				composeRegionIntoPage(page, regionInfo, img)
 				decoded = true
 			} else {
@@ -217,6 +261,9 @@ func (d *Decoder) decodePageAssociatedBitmap(doc *nativeDocument) (*stdimage.Gra
 			}
 			discardReferencedBitmap(segment, bitmaps)
 			if segment.isImmediateGenericRefinementRegion() {
+				if err := maybeExpandPage(regionInfo); err != nil {
+					return nil, false, err
+				}
 				composeRegionIntoPage(page, regionInfo, img)
 				decoded = true
 			} else {
@@ -230,6 +277,9 @@ func (d *Decoder) decodePageAssociatedBitmap(doc *nativeDocument) (*stdimage.Gra
 				return nil, false, err
 			}
 			if segment.isImmediateTextRegion() {
+				if err := maybeExpandPage(regionInfo); err != nil {
+					return nil, false, err
+				}
 				composeRegionIntoPage(page, regionInfo, img)
 				decoded = true
 			} else {
@@ -249,6 +299,9 @@ func (d *Decoder) decodePageAssociatedBitmap(doc *nativeDocument) (*stdimage.Gra
 			return nil, false, err
 		}
 		if segment.isImmediateGenericRegion() {
+			if err := maybeExpandPage(region.info); err != nil {
+				return nil, false, err
+			}
 			composeRegionIntoPage(page, region.info, img)
 			decoded = true
 		} else {
@@ -257,6 +310,55 @@ func (d *Decoder) decodePageAssociatedBitmap(doc *nativeDocument) (*stdimage.Gra
 	}
 
 	return page, decoded, nil
+}
+
+func (d *Decoder) createPageBitmap(hdr *JBIG2Header) *stdimage.Gray {
+	if hdr != nil && hdr.UnknownHeight {
+		width := hdr.Width
+		if width <= 0 {
+			width = 100
+		}
+		height := hdr.Height
+		if height < 0 {
+			height = 0
+		}
+		img := stdimage.NewGray(stdimage.Rect(0, 0, width, height))
+		pixel := uint8(0xff)
+		if hdr.DefaultPixel {
+			pixel = 0x00
+		}
+		for i := range img.Pix {
+			img.Pix[i] = pixel
+		}
+		return img
+	}
+	return d.createPlaceholderImage(hdr).(*stdimage.Gray)
+}
+
+func expandPageBitmap(page *stdimage.Gray, newHeight int, defaultPixel bool) (*stdimage.Gray, error) {
+	width := page.Bounds().Dx()
+	oldHeight := page.Bounds().Dy()
+	if newHeight <= oldHeight {
+		return page, nil
+	}
+	if err := validateJBIG2Dimensions(width, newHeight); err != nil {
+		return nil, errors.Invalid("jbig2_page_dimensions", err)
+	}
+	expanded := stdimage.NewGray(stdimage.Rect(0, 0, width, newHeight))
+	fill := uint8(0xff)
+	if defaultPixel {
+		fill = 0x00
+	}
+	for y := 0; y < oldHeight; y++ {
+		copy(expanded.Pix[y*expanded.Stride:y*expanded.Stride+width], page.Pix[y*page.Stride:y*page.Stride+width])
+	}
+	for y := oldHeight; y < newHeight; y++ {
+		row := expanded.Pix[y*expanded.Stride : y*expanded.Stride+width]
+		for x := range row {
+			row[x] = fill
+		}
+	}
+	return expanded, nil
 }
 
 func discardReferencedBitmap(segment segmentHeader, bitmaps map[uint32]*stdimage.Gray) {
@@ -295,6 +397,7 @@ type JBIG2Header struct {
 	DefaultPixel  bool
 	IsStriped     bool
 	MaxStripeSize int
+	UnknownHeight bool
 }
 
 // parseFileHeader parses the JBIG2 file header.
@@ -327,6 +430,11 @@ func (d *Decoder) decodeEmbedded(data []byte) (stdimage.Image, error) {
 	if err != nil {
 		return nil, errors.Invalid("jbig2_embedded", err)
 	}
+	if doc.pageInfo != nil && doc.pageInfo.Width > 0 && doc.pageInfo.Height > 0 {
+		if err := validateJBIG2Dimensions(doc.pageInfo.Width, doc.pageInfo.Height); err != nil {
+			return nil, errors.Invalid("jbig2_page_dimensions", err)
+		}
+	}
 	return d.createPlaceholderImage(doc.pageInfo), nil
 }
 
@@ -339,6 +447,10 @@ func (d *Decoder) createPlaceholderImage(hdr *JBIG2Header) stdimage.Image {
 		width = 100
 	}
 	if height <= 0 {
+		height = 100
+	}
+	if err := validateJBIG2Dimensions(width, height); err != nil {
+		width = 100
 		height = 100
 	}
 
@@ -438,215 +550,438 @@ const (
 	RegionTypeGenericRefinement RegionType = 3
 )
 
-// MMRDecoder implements Modified Modified READ (MMR) compression.
+// MMRDecoder implements ITU-T T.6 Modified Modified READ (MMR) compression
+// matching upstream Poppler JBIG2MMRDecoder + JBIG2Stream::readGenericBitmap
+// (poppler/JBIG2Stream.cc:384-546, 2804-3074).
 type MMRDecoder struct {
-	bitOffset    int
-	decodedLines int
 	data         []byte
-	reference    []byte
+	pos          int
+	buf          uint32
+	bufLen       int
 	width        int
 	height       int
+	decodedLines int
+	codingLine   []int
+	refLine      []int
 }
 
 // NewMMRDecoder creates a new MMR decoder.
 func NewMMRDecoder(data []byte, width, height int) *MMRDecoder {
-	return &MMRDecoder{
+	md := &MMRDecoder{
 		data:   data,
 		width:  width,
 		height: height,
 	}
+	if width > 0 {
+		md.codingLine = make([]int, width+1)
+		md.refLine = make([]int, width+2)
+		for i := range md.codingLine {
+			md.codingLine[i] = width
+		}
+	}
+	return md
 }
 
-// DecodeLine decodes one line using MMR compression.
+// ResetForNextPlane consumes an optional 24-bit EOFB (0x001001) + byte padding
+// and resets the coding/reference lines for the next MMR bit plane (matching
+// Poppler JBIG2Stream::readGenericBitmap mmrDataLength == -1 + mmrDecoder->reset()).
+func (md *MMRDecoder) ResetForNextPlane() {
+	if md.peek24Bits() == 0x001001 {
+		md.consume24BitsAndAlign()
+	}
+	md.decodedLines = 0
+	for i := range md.codingLine {
+		md.codingLine[i] = md.width
+	}
+	for i := range md.refLine {
+		md.refLine[i] = 0
+	}
+}
+
+func (md *MMRDecoder) readByteRaw() uint32 {
+	if md.pos >= len(md.data) {
+		return 0xff
+	}
+	b := uint32(md.data[md.pos])
+	md.pos++
+	return b
+}
+
+func (md *MMRDecoder) peek24Bits() uint32 {
+	buf := md.buf
+	bufLen := md.bufLen
+	pos := md.pos
+	for bufLen < 24 {
+		var b uint32 = 0xff
+		if pos < len(md.data) {
+			b = uint32(md.data[pos])
+			pos++
+		}
+		buf = (buf << 8) | b
+		bufLen += 8
+	}
+	return (buf >> (bufLen - 24)) & 0xffffff
+}
+
+func (md *MMRDecoder) consume24BitsAndAlign() {
+	for md.bufLen < 24 {
+		md.buf = (md.buf << 8) | md.readByteRaw()
+		md.bufLen += 8
+	}
+	// Poppler calls get24Bits() then reset() at the start of the next bitmap,
+	// dropping any remaining padding bits in the final EOFB byte.
+	md.buf = 0
+	md.bufLen = 0
+}
+
+func (md *MMRDecoder) get2DCode() (int16, bool) {
+	var p ccittCode
+	if md.bufLen == 0 {
+		md.buf = md.readByteRaw()
+		md.bufLen = 8
+		p = twoDimTab1[(md.buf>>1)&0x7f]
+	} else if md.bufLen == 8 {
+		p = twoDimTab1[(md.buf>>1)&0x7f]
+	} else if md.bufLen < 8 {
+		p = twoDimTab1[(md.buf<<(7-md.bufLen))&0x7f]
+		if p.bits < 0 || int(p.bits) > md.bufLen {
+			md.buf = (md.buf << 8) | md.readByteRaw()
+			md.bufLen += 8
+			p = twoDimTab1[(md.buf>>(md.bufLen-7))&0x7f]
+		}
+	} else {
+		p = twoDimTab1[(md.buf>>(md.bufLen-7))&0x7f]
+	}
+	if p.bits < 0 {
+		return -1, false
+	}
+	md.bufLen -= int(p.bits)
+	return p.n, true
+}
+
+func (md *MMRDecoder) getWhiteCode() int {
+	if md.bufLen == 0 {
+		md.buf = md.readByteRaw()
+		md.bufLen = 8
+	}
+	for {
+		var p ccittCode
+		if md.bufLen >= 11 && ((md.buf>>(md.bufLen-7))&0x7f) == 0 {
+			var code uint32
+			if md.bufLen <= 12 {
+				code = md.buf << (12 - md.bufLen)
+			} else {
+				code = md.buf >> (md.bufLen - 12)
+			}
+			p = whiteTab1[code&0x1f]
+		} else {
+			var code uint32
+			if md.bufLen <= 9 {
+				code = md.buf << (9 - md.bufLen)
+			} else {
+				code = md.buf >> (md.bufLen - 9)
+			}
+			p = whiteTab2[code&0x1ff]
+		}
+		if p.bits > 0 && int(p.bits) <= md.bufLen {
+			md.bufLen -= int(p.bits)
+			return int(p.n)
+		}
+		if md.bufLen >= 12 {
+			break
+		}
+		md.buf = (md.buf << 8) | md.readByteRaw()
+		md.bufLen += 8
+	}
+	md.bufLen--
+	return 1
+}
+
+func (md *MMRDecoder) getBlackCode() int {
+	if md.bufLen == 0 {
+		md.buf = md.readByteRaw()
+		md.bufLen = 8
+	}
+	for {
+		var p ccittCode
+		if md.bufLen >= 10 && ((md.buf>>(md.bufLen-6))&0x3f) == 0 {
+			var code uint32
+			if md.bufLen <= 13 {
+				code = md.buf << (13 - md.bufLen)
+			} else {
+				code = md.buf >> (md.bufLen - 13)
+			}
+			p = blackTab1[code&0x7f]
+		} else if md.bufLen >= 7 && ((md.buf>>(md.bufLen-4))&0x0f) == 0 && ((md.buf>>(md.bufLen-6))&0x03) != 0 {
+			var code uint32
+			if md.bufLen <= 12 {
+				code = md.buf << (12 - md.bufLen)
+			} else {
+				code = md.buf >> (md.bufLen - 12)
+			}
+			if (code & 0xff) < 64 {
+				break
+			}
+			p = blackTab2[(code&0xff)-64]
+		} else {
+			var code uint32
+			if md.bufLen <= 6 {
+				code = md.buf << (6 - md.bufLen)
+			} else {
+				code = md.buf >> (md.bufLen - 6)
+			}
+			p = blackTab3[code&0x3f]
+		}
+		if p.bits > 0 && int(p.bits) <= md.bufLen {
+			md.bufLen -= int(p.bits)
+			return int(p.n)
+		}
+		if md.bufLen >= 13 {
+			break
+		}
+		md.buf = (md.buf << 8) | md.readByteRaw()
+		md.bufLen += 8
+	}
+	md.bufLen--
+	return 1
+}
+
+func mmrAddPixels(a1, blackPixels int, codingLine []int, a0i *int, w int) {
+	if a1 > codingLine[*a0i] {
+		if a1 > w {
+			a1 = w
+		}
+		if ((*a0i & 1) ^ blackPixels) != 0 {
+			*a0i++
+		}
+		codingLine[*a0i] = a1
+	}
+}
+
+func mmrAddPixelsNeg(a1, blackPixels int, codingLine []int, a0i *int, w int) {
+	if a1 > codingLine[*a0i] {
+		if a1 > w {
+			a1 = w
+		}
+		if ((*a0i & 1) ^ blackPixels) != 0 {
+			*a0i++
+		}
+		codingLine[*a0i] = a1
+	} else if a1 < codingLine[*a0i] {
+		if a1 < 0 {
+			a1 = 0
+		}
+		for *a0i > 0 && a1 <= codingLine[*a0i-1] {
+			*a0i--
+		}
+		codingLine[*a0i] = a1
+	}
+}
+
+// DecodeLine decodes one line using MMR compression (Poppler JBIG2Stream::readGenericBitmap).
 func (md *MMRDecoder) DecodeLine() ([]byte, error) {
-	lineBytes := (md.width + 7) / 8
-	if lineBytes <= 0 {
-		return nil, fmt.Errorf("invalid MMR width: %d", md.width)
+	w := md.width
+	lineBytes := (w + 7) / 8
+	if w <= 0 || lineBytes <= 0 {
+		return nil, fmt.Errorf("invalid MMR width: %d", w)
 	}
 	if md.decodedLines >= md.height {
 		return nil, io.EOF
 	}
+	if len(md.codingLine) < w+1 || len(md.refLine) < w+2 {
+		md.codingLine = make([]int, w+1)
+		md.refLine = make([]int, w+2)
+		for i := range md.codingLine {
+			md.codingLine[i] = w
+		}
+	}
+
+	// Copy coding line to reference line.
+	refLen := 0
+	for refLen < w && md.codingLine[refLen] < w {
+		md.refLine[refLen] = md.codingLine[refLen]
+		refLen++
+	}
+	md.refLine[refLen] = w
+	md.refLine[refLen+1] = w
+
+	md.codingLine[0] = 0
+	a0i := 0
+	b1i := 0
+	blackPixels := 0
+
+	for md.codingLine[a0i] < w {
+		code1, ok := md.get2DCode()
+		if !ok {
+			return nil, fmt.Errorf("unsupported MMR code at byte offset %d", md.pos)
+		}
+		switch code1 {
+		case twoDimPass:
+			if b1i+1 >= w+2 {
+				break
+			}
+			mmrAddPixels(md.refLine[b1i+1], blackPixels, md.codingLine, &a0i, w)
+			if md.refLine[b1i+1] < w {
+				b1i += 2
+			}
+		case twoDimHoriz:
+			run1, run2 := 0, 0
+			if blackPixels != 0 {
+				for {
+					c := md.getBlackCode()
+					run1 += c
+					if c < 64 {
+						break
+					}
+				}
+				for {
+					c := md.getWhiteCode()
+					run2 += c
+					if c < 64 {
+						break
+					}
+				}
+			} else {
+				for {
+					c := md.getWhiteCode()
+					run1 += c
+					if c < 64 {
+						break
+					}
+				}
+				for {
+					c := md.getBlackCode()
+					run2 += c
+					if c < 64 {
+						break
+					}
+				}
+			}
+			mmrAddPixels(md.codingLine[a0i]+run1, blackPixels, md.codingLine, &a0i, w)
+			if md.codingLine[a0i] < w {
+				mmrAddPixels(md.codingLine[a0i]+run2, blackPixels^1, md.codingLine, &a0i, w)
+			}
+			for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+				b1i += 2
+			}
+		case twoDimVertR3:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixels(md.refLine[b1i]+3, blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				b1i++
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		case twoDimVertR2:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixels(md.refLine[b1i]+2, blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				b1i++
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		case twoDimVertR1:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixels(md.refLine[b1i]+1, blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				b1i++
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		case twoDimVert0:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixels(md.refLine[b1i], blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				b1i++
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		case twoDimVertL3:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixelsNeg(md.refLine[b1i]-3, blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				if b1i > 0 {
+					b1i--
+				} else {
+					b1i++
+				}
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		case twoDimVertL2:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixelsNeg(md.refLine[b1i]-2, blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				if b1i > 0 {
+					b1i--
+				} else {
+					b1i++
+				}
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		case twoDimVertL1:
+			if b1i >= w+2 {
+				break
+			}
+			mmrAddPixelsNeg(md.refLine[b1i]-1, blackPixels, md.codingLine, &a0i, w)
+			blackPixels ^= 1
+			if md.codingLine[a0i] < w {
+				if b1i > 0 {
+					b1i--
+				} else {
+					b1i++
+				}
+				for b1i < w+2 && md.refLine[b1i] <= md.codingLine[a0i] && md.refLine[b1i] < w {
+					b1i += 2
+				}
+			}
+		default:
+			mmrAddPixels(w, 0, md.codingLine, &a0i, w)
+		}
+	}
+	if a0i+1 < len(md.codingLine) {
+		md.codingLine[a0i+1] = w
+	}
 
 	line := make([]byte, lineBytes)
-	x := 0
-	black := false
-	for x < md.width {
-		modeBit, err := md.readBit()
-		if err != nil {
-			return nil, err
+	for i := 0; i+1 < len(md.codingLine); i += 2 {
+		start := md.codingLine[i]
+		end := md.codingLine[i+1]
+		if end > start {
+			setBilevelRun(line, start, end-start, 1)
 		}
-		if modeBit == 1 {
-			next := md.nextReferenceChangingElement(x, black)
-			if err := setVerticalRun(line, &x, next, black, md.width); err != nil {
-				return nil, err
-			}
-			black = !black
-			continue
+		if end >= w || i+2 >= len(md.codingLine) || md.codingLine[i+2] >= w {
+			break
 		}
-
-		modeOffset := md.bitOffset - 1
-		second, err := md.readBit()
-		if err != nil {
-			return nil, err
-		}
-		third, err := md.readBit()
-		if err != nil {
-			return nil, err
-		}
-		if second == 1 && third == 1 {
-			next := md.nextReferenceChangingElement(x, black) + 1
-			if err := setVerticalRun(line, &x, next, black, md.width); err != nil {
-				return nil, err
-			}
-			black = !black
-			continue
-		}
-		if second == 1 && third == 0 {
-			next := md.nextReferenceChangingElement(x, black) - 1
-			if err := setVerticalRun(line, &x, next, black, md.width); err != nil {
-				return nil, err
-			}
-			black = !black
-			continue
-		}
-		if second == 0 && third == 0 {
-			fourth, err := md.readBit()
-			if err != nil {
-				return nil, err
-			}
-			if fourth == 1 {
-				next := md.secondReferenceChangingElement(x, black)
-				if err := setVerticalRun(line, &x, next, black, md.width); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			return nil, fmt.Errorf("unsupported MMR code at bit offset %d", modeOffset)
-		}
-		if second != 0 || third != 1 {
-			return nil, fmt.Errorf("unsupported MMR code at bit offset %d", modeOffset)
-		}
-
-		whiteRun, err := md.readWhiteTerminatingRun()
-		if err != nil {
-			return nil, err
-		}
-		blackRun, err := md.readBlackTerminatingRun()
-		if err != nil {
-			return nil, err
-		}
-		x += whiteRun
-		if x+blackRun > md.width {
-			return nil, fmt.Errorf("MMR run exceeds line width: %d > %d", x+blackRun, md.width)
-		}
-		setBilevelRun(line, x, blackRun, 1)
-		x += blackRun
 	}
 
-	md.reference = append(md.reference[:0], line...)
 	md.decodedLines++
 	return line, nil
-}
-
-func setVerticalRun(line []byte, x *int, next int, black bool, width int) error {
-	if next < *x || next > width {
-		return fmt.Errorf("invalid vertical MMR transition: %d -> %d", *x, next)
-	}
-	if black {
-		setBilevelRun(line, *x, next-*x, 1)
-	}
-	*x = next
-	return nil
-}
-
-func (md *MMRDecoder) nextReferenceChangingElement(start int, black bool) int {
-	for x := start + 1; x < md.width; x++ {
-		if md.referencePixelBlack(x) == md.referencePixelBlack(x-1) {
-			continue
-		}
-		if md.referencePixelBlack(x) != black {
-			return x
-		}
-	}
-	return md.width
-}
-
-func (md *MMRDecoder) secondReferenceChangingElement(start int, black bool) int {
-	first := md.nextReferenceChangingElement(start, black)
-	if first >= md.width {
-		return md.width
-	}
-	return md.nextReferenceChangingElement(first, !black)
-}
-
-func (md *MMRDecoder) referencePixelBlack(x int) bool {
-	if len(md.reference) == 0 {
-		return false
-	}
-	byteOffset := x / 8
-	if byteOffset >= len(md.reference) {
-		return false
-	}
-	bitOffset := 7 - (x % 8)
-	return ((md.reference[byteOffset] >> bitOffset) & 0x01) == 1
-}
-
-func (md *MMRDecoder) readBit() (uint8, error) {
-	if md.bitOffset >= len(md.data)*8 {
-		return 0, io.EOF
-	}
-	byteOffset := md.bitOffset / 8
-	shift := 7 - (md.bitOffset % 8)
-	md.bitOffset++
-	return (md.data[byteOffset] >> shift) & 0x01, nil
-}
-
-func (md *MMRDecoder) readBits(count int) (uint32, error) {
-	var value uint32
-	for i := 0; i < count; i++ {
-		bit, err := md.readBit()
-		if err != nil {
-			return 0, err
-		}
-		value = (value << 1) | uint32(bit)
-	}
-	return value, nil
-}
-
-func (md *MMRDecoder) readWhiteTerminatingRun() (int, error) {
-	return md.readTerminatingRun(whiteTerminatingRunCodes, "white")
-}
-
-func (md *MMRDecoder) readBlackTerminatingRun() (int, error) {
-	return md.readTerminatingRun(blackTerminatingRunCodes, "black")
-}
-
-func (md *MMRDecoder) readTerminatingRun(codes []mmrRunCode, color string) (int, error) {
-	var value uint16
-	start := md.bitOffset
-	for width := uint8(1); width <= maxMMRTerminatingCodeLength(codes); width++ {
-		bit, err := md.readBit()
-		if err != nil {
-			return 0, err
-		}
-		value = (value << 1) | uint16(bit)
-		for _, code := range codes {
-			if code.width == width && code.bits == value {
-				return code.run, nil
-			}
-		}
-	}
-	return 0, fmt.Errorf("unsupported %s MMR terminating code at bit offset %d", color, start)
-}
-
-func maxMMRTerminatingCodeLength(codes []mmrRunCode) uint8 {
-	var max uint8
-	for _, code := range codes {
-		if code.width > max {
-			max = code.width
-		}
-	}
-	return max
 }
 
 func setBilevelRun(row []byte, start, length int, bit uint8) {

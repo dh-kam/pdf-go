@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 package pdf
 
 // AddDuplicatePageAfter duplicates one page after target page number.

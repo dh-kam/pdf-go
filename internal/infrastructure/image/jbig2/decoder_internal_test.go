@@ -205,6 +205,48 @@ func TestMMRDecoder_DecodeLine_InvalidWidth(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid MMR width")
 }
 
+func TestMMRDecoder_DecodeLine_FullITUWhiteBlackMakeupAndVert23(t *testing.T) {
+	// Line 1 (width 72): H(white makeup 64 + white term 2 = 66, black term 6 = 6).
+	// White 64 = 11011, white 2 = 0111, black 6 = 0010.
+	// Line 2: V(-3) shifts boundary from 66 -> 63 (0000010), V(0) to 72 (1).
+	// Line 3: V(+2) shifts boundary from 63 -> 65 (000011), V(0) to 72 (1).
+	bits := "001" + "11011" + "0111" + "0010" +
+		"0000010" + "1" +
+		"000011" + "1"
+	decoder := NewMMRDecoder(testBits(bits), 72, 3)
+
+	line1, err := decoder.DecodeLine()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0x3f}, line1)
+
+	line2, err := decoder.DecodeLine()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0, 0, 0, 0, 0, 0, 0, 0x01, 0xff}, line2)
+
+	line3, err := decoder.DecodeLine()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0, 0, 0, 0, 0, 0, 0, 0, 0x7f}, line3)
+}
+
+func TestMMRDecoder_ResetForNextPlaneConsumesEOFB(t *testing.T) {
+	// Plane 1 (width 8, height 1): V(0) all-white ("1"), followed by 24-bit EOFB
+	// (000000000001000000000001) + 7 zero padding bits to align byte boundary.
+	// Plane 2 (width 8, height 1): H(white 0, black 8) -> all-black (0xff).
+	plane1 := testBits("1" + "000000000001000000000001" + "0000000")
+	plane2 := []byte{0x26, 0xA2, 0x80}
+	payload := append(plane1, plane2...)
+
+	decoder := NewMMRDecoder(payload, 8, 1)
+	l1, err := decoder.DecodeLine()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x00}, l1)
+
+	decoder.ResetForNextPlane()
+	l2, err := decoder.DecodeLine()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0xff}, l2)
+}
+
 func testBits(bits string) []byte {
 	bits = strings.ReplaceAll(bits, " ", "")
 	if bits == "" {

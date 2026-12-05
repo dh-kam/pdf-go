@@ -92,10 +92,6 @@ func TestPopplerOrderFillPathCandidateRequiresSmallClosedOrCurvedPath(t *testing
 	if !popplerOrderFillPathCandidate(openCurve) {
 		t.Fatal("small curved open path should be a default Poppler-order fill candidate")
 	}
-	t.Setenv("PDF_DEBUG_SPLASH_POPPLER_ORDER_FILL_OPEN_CURVE_PATH", "0")
-	if popplerOrderFillPathCandidate(openCurve) {
-		t.Fatal("small curved open path should respect the legacy opt-out")
-	}
 
 	large := NewPath()
 	large.AddElement(&MoveTo{X: 0, Y: 0})
@@ -527,6 +523,44 @@ func TestFillAndStrokePathEvenOdd_UsesCombinedCanvasPath(t *testing.T) {
 	assert.True(t, e.graphics.path.IsEmpty())
 }
 
+type popplerOrderStrokeRecordingCanvas struct {
+	*testCanvas
+	strokeWithCTMCalls int
+	lastStrokeCTM      [6]float64
+	lastStrokeWidth    float64
+}
+
+func (c *popplerOrderStrokeRecordingCanvas) StrokePathWithCTM(elements []PathElement, ctm [6]float64, lineWidth float64, dash []float64, phase float64) {
+	c.strokeWithCTMCalls++
+	c.lastStrokeCTM = ctm
+	c.lastStrokeWidth = lineWidth
+}
+
+func TestFillAndStrokePath_RoutesStrokeHalfThroughPopplerOrderCTM(t *testing.T) {
+	for _, evenOdd := range []bool{false, true} {
+		e := NewEvaluator(nil)
+		canvas := &popplerOrderStrokeRecordingCanvas{testCanvas: newRecordingCanvas()}
+		e.SetCanvas(canvas)
+		ctm := [6]float64{120.0 / 72.0, 0, 0, -120.0 / 72.0, 0, 1320}
+		e.SetInitialTransform(ctm)
+
+		require.NoError(t, e.rectangle(Operator{Operands: []entity.Object{
+			entity.NewReal(100), entity.NewReal(650), entity.NewReal(100), entity.NewReal(50),
+		}}))
+		if evenOdd {
+			require.NoError(t, e.fillAndStrokePathEvenOdd())
+		} else {
+			require.NoError(t, e.fillAndStrokePath())
+		}
+
+		assert.Equal(t, 1, canvas.strokeWithCTMCalls)
+		assert.Equal(t, 0, canvas.strokeCalls)
+		assert.Equal(t, ctm, canvas.lastStrokeCTM)
+		assert.Equal(t, 1.0, canvas.lastStrokeWidth)
+		assert.True(t, e.graphics.path.IsEmpty())
+	}
+}
+
 func TestClipOperatorsAndBoundsFallback(t *testing.T) {
 	e := NewEvaluator(nil)
 	canvas := newRecordingCanvas()
@@ -569,7 +603,10 @@ func TestClipAppliedAtPathEndNotAtWOperator(t *testing.T) {
 	assert.Equal(t, 1, canvas.fillCalls)
 	assert.Equal(t, 1, canvas.clipCalls)
 	assert.False(t, e.graphics.pendingClip)
-	assert.NotNil(t, e.graphics.pathClip)
+	assert.Nil(t, e.graphics.pathClip)
+	assert.True(t, e.graphics.pathClipBoundsValid)
+	// Deferred clip applies the path present at paint time (here the fill rect).
+	assert.Equal(t, [4]float64{0, 0, 40, 40}, e.graphics.pathClipBounds)
 	assert.True(t, e.graphics.path.IsEmpty())
 }
 
@@ -1300,18 +1337,23 @@ func TestFormXObjectOperatorCacheReuse(t *testing.T) {
 	formDict.Set(entity.Name("Subtype"), entity.Name("Form"))
 	formStream := entity.NewStream(formDict, []byte("q Q"))
 
+	// First non-empty use streams bytes and skips operator caching.
 	require.NoError(t, e.evaluateFormXObject(formStream, entity.Name("Fm1")))
 	assert.Equal(t, 2, canvas.saveCalls)
 	assert.Equal(t, 2, canvas.restoreCalls)
-	require.Len(t, e.formOperatorCache, 1)
+	require.Empty(t, e.formOperatorCache)
 
-	// Mutate raw data after first evaluation.
-	// Cached parsed operators should still be reused for subsequent invocations.
-	formStream.SetData([]byte(""))
-
+	// Second use parses and populates the local form operator cache.
 	require.NoError(t, e.evaluateFormXObject(formStream, entity.Name("Fm1")))
 	assert.Equal(t, 4, canvas.saveCalls)
 	assert.Equal(t, 4, canvas.restoreCalls)
+	require.Len(t, e.formOperatorCache, 1)
+
+	// Mutate raw data after cache populate; cached operators must still replay.
+	formStream.SetData([]byte(""))
+	require.NoError(t, e.evaluateFormXObject(formStream, entity.Name("Fm1")))
+	assert.Equal(t, 6, canvas.saveCalls)
+	assert.Equal(t, 6, canvas.restoreCalls)
 	require.Len(t, e.formOperatorCache, 1)
 }
 
@@ -1324,6 +1366,12 @@ func TestFormXObjectOperatorCacheReuseAcrossEvaluators(t *testing.T) {
 	e1 := NewEvaluator(nil)
 	e1.SetCanvas(newRecordingCanvas())
 	e1.SetFormOperatorCache(shared)
+	// First use streams; shared cache stays empty.
+	require.NoError(t, e1.evaluateFormXObject(formStream, entity.Name("Fm1")))
+	assert.Equal(t, 0, shared.setCalls)
+	assert.Equal(t, 0, shared.setLen)
+
+	// Second use on the same evaluator populates the shared cache.
 	require.NoError(t, e1.evaluateFormXObject(formStream, entity.Name("Fm1")))
 	assert.Equal(t, 1, shared.setCalls)
 	assert.Equal(t, 2, shared.setLen)
@@ -1472,7 +1520,8 @@ func TestExecuteOperatorBranches(t *testing.T) {
 		require.NoError(t, e.executeOperator(op), op.Opcode)
 	}
 
-	assert.Greater(t, len(e.GetOperators()), 0)
+	// executeOperator runs ops without recording into GetOperators (parse path only).
+	assert.Empty(t, e.GetOperators())
 }
 
 func TestOperatorAliases(t *testing.T) {
@@ -1913,9 +1962,9 @@ func TestEvaluator_FilterShadingAndScaleHelpers(t *testing.T) {
 		4,
 		4,
 	)
-	assert.True(t, legacyTinyICCBased.Interpolate)
+	assert.False(t, legacyTinyICCBased.Interpolate)
 	assert.Equal(t, "auto_interpolate=false_downscale_tiny_iccbased_gray", legacyTinyICCBased.Reason)
-	assert.Equal(t, "auto_box_tiny_iccbased_gray_downscale", legacyTinyICCBased.Sampler)
+	assert.Equal(t, "auto_nearest_tiny_iccbased_gray_downscale", legacyTinyICCBased.Sampler)
 
 	legacyTinyCCITTFax := chooseImageSamplingPolicy(
 		ImageSamplingModeLegacy,
@@ -1931,7 +1980,7 @@ func TestEvaluator_FilterShadingAndScaleHelpers(t *testing.T) {
 	)
 	assert.True(t, legacyTinyCCITTFax.Interpolate)
 	assert.Equal(t, "auto_interpolate=false_downscale_tiny_gray_ccittfax", legacyTinyCCITTFax.Reason)
-	assert.Equal(t, "auto_approx_bilinear_tiny_gray_ccittfax_downscale", legacyTinyCCITTFax.Sampler)
+	assert.Equal(t, "auto_downscale_bilinear", legacyTinyCCITTFax.Sampler)
 
 	adaptiveTinyNearest := chooseImageSamplingPolicy(
 		ImageSamplingModeAdaptiveDCTICCBasedV1,
@@ -2012,7 +2061,25 @@ func TestEvaluator_FilterShadingAndScaleHelpers(t *testing.T) {
 		"experimental_indexed_origin_downscale_bilinear",
 		"experimental_indexed_origin_downscale_phase",
 		true,
+		[6]float64{243, 0, 0, -337.5, 0, 337.5},
+	)
+	assert.Equal(t, 0.5, phaseX)
+	assert.Equal(t, 0.5, phaseY)
+
+	phaseX, phaseY = imageSamplingPhase(
+		"experimental_indexed_origin_downscale_bilinear",
+		"experimental_indexed_origin_downscale_phase",
+		true,
 		[6]float64{468, 0, 0, 624, 72, 96},
+	)
+	assert.Zero(t, phaseX)
+	assert.Zero(t, phaseY)
+
+	phaseX, phaseY = imageSamplingPhase(
+		"experimental_indexed_origin_downscale_bilinear",
+		"experimental_indexed_origin_downscale_phase",
+		true,
+		[6]float64{468, 0, 0, -624, 72, 696},
 	)
 	assert.Zero(t, phaseX)
 	assert.Zero(t, phaseY)
@@ -2032,8 +2099,10 @@ func TestEvaluator_FilterShadingAndScaleHelpers(t *testing.T) {
 	assert.Equal(t, "rejected_strict_downscale", classifyExperimentalSplashScaleOnlyCandidate(false, "DeviceGray", 4, 4, 3, 3))
 	assert.Equal(t, "candidate_large_indexed_cmyk_downscale", classifyExperimentalIndexedCMYKCandidate("Indexed", "DeviceCMYK", 756, 1008, 468, 624))
 	assert.Equal(t, "candidate_large_indexed_gray_origin_downscale", classifyExperimentalIndexedGrayOriginCandidate("Indexed", "DeviceGray", 324, 450, 243, 338, [6]float64{243, 0, 0, 338, 0, 0}))
+	assert.Equal(t, "candidate_large_indexed_gray_origin_downscale", classifyExperimentalIndexedGrayOriginCandidate("Indexed", "DeviceGray", 324, 450, 243, 337.5, [6]float64{243, 0, 0, -337.5, 0, 337.5}))
 	assert.Equal(t, "rejected_non_gray_indexed_base", classifyExperimentalIndexedGrayOriginCandidate("Indexed", "DeviceCMYK", 324, 450, 243, 338, [6]float64{243, 0, 0, 338, 0, 0}))
 	assert.Equal(t, "rejected_non_origin_placement", classifyExperimentalIndexedGrayOriginCandidate("Indexed", "DeviceGray", 324, 450, 243, 338, [6]float64{243, 0, 0, 338, 1, 0}))
+	assert.Equal(t, "rejected_non_origin_placement", classifyExperimentalIndexedGrayOriginCandidate("Indexed", "DeviceGray", 324, 450, 243, 337.5, [6]float64{243, 0, 0, -337.5, 0, 400}))
 	assert.Equal(t, "rejected_non_axis_aligned", classifyExperimentalIndexedGrayOriginCandidate("Indexed", "DeviceGray", 324, 450, 243, 338, [6]float64{243, 1, 0, 338, 0, 0}))
 	assert.Equal(t, "candidate_tiny_dct_iccbased_gray_downscale", classifyExperimentalDCTGrayIgnoreICCCandidate(domainimage.FilterDCT, "DeviceGray", true, 16, 16, 4, 4, [6]float64{4, 0, 0, 4, 0, 0}))
 	assert.Equal(t, "rejected_non_iccbased_source", classifyExperimentalDCTGrayIgnoreICCCandidate(domainimage.FilterDCT, "DeviceGray", false, 16, 16, 4, 4, [6]float64{4, 0, 0, 4, 0, 0}))
@@ -3358,24 +3427,6 @@ func TestPatternForCanvasShadingUsesFormBaseMatrix(t *testing.T) {
 	assert.Equal(t, multiplyMatrix(base, pattern.Matrix()), got.Matrix())
 }
 
-func TestPatternForCanvasShadingPopplerOrderProbe(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SHADING_PATTERN_MATRIX_POPPLER_ORDER", "1")
-	e := NewEvaluator(nil)
-	base := [6]float64{2, 0, 0, 3, 5, 7}
-	content := [6]float64{1, 0, 0, 1, 100, 200}
-	e.SetInitialTransform(base)
-	e.graphics.transform = multiplyMatrix(base, content)
-	e.graphics.baseTransform = base
-
-	shading := entity.NewShading(entity.ShadingAxial, "DeviceRGB")
-	pattern := entity.NewShadingPattern("axial", shading)
-	pattern.SetMatrix([6]float64{1, 0, 0, 1, 11, 13})
-
-	got, ok := e.patternForCanvas(pattern).(*entity.ShadingPattern)
-	require.True(t, ok)
-	assert.Equal(t, multiplyMatrix(pattern.Matrix(), base), got.Matrix())
-}
-
 func TestPatternForCanvasTilingUsesFormBaseMatrix(t *testing.T) {
 	xref := &testMapXRef{}
 	e := NewEvaluator(xref)
@@ -3454,12 +3505,12 @@ func TestResolveImageMaskPaintBit(t *testing.T) {
 		decode  []float64
 		paintOn bool
 	}{
-		{"nil decode defaults to inverted", nil, false},
-		{"empty decode defaults to inverted", []float64{}, false},
-		{"single element defaults to inverted", []float64{0}, false},
-		{"normal order [0 1]", []float64{0, 1}, true},
-		{"inverted order [1 0]", []float64{1, 0}, false},
-		{"negative first", []float64{-1, 0}, true},
+		{"nil decode defaults to [0 1]", nil, false},
+		{"empty decode defaults to [0 1]", []float64{}, false},
+		{"single element defaults to [0 1]", []float64{0}, false},
+		{"normal order [0 1] paints bit 0", []float64{0, 1}, false},
+		{"inverted order [1 0] paints bit 1", []float64{1, 0}, true},
+		{"negative decreasing [0 -1]", []float64{0, -1}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -4915,7 +4966,7 @@ func TestSplitColorAndPatternOperands(t *testing.T) {
 	assert.Nil(t, pattern)
 }
 
-// Test executeCachedOperators capacity growth
+// Test executeCachedOperators executes without recording into GetOperators.
 func TestExecuteCachedOperatorsCapacityGrowth(t *testing.T) {
 	e := NewEvaluator(nil)
 	e.operators = make([]Operator, 0, 2)
@@ -4927,7 +4978,8 @@ func TestExecuteCachedOperatorsCapacityGrowth(t *testing.T) {
 		{Opcode: "Q"},
 	}
 	e.executeCachedOperators(ops)
-	assert.Len(t, e.GetOperators(), 5)
+	assert.Empty(t, e.GetOperators())
+	assert.Equal(t, 2, cap(e.operators))
 }
 
 // Test executeCachedOperators empty
@@ -5798,31 +5850,6 @@ func TestCaptureTextWithoutRendering(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Coverage tests for functions below 60%
 // ---------------------------------------------------------------------------
-
-func TestApplyGlyphSourceOverrideFontForDebug(t *testing.T) {
-	t.Run("nil font returns nil", func(t *testing.T) {
-		result := applyGlyphSourceOverrideFontForDebug("AnyFont", nil)
-		assert.Nil(t, result)
-	})
-
-	t.Run("unknown font returns same font", func(t *testing.T) {
-		font := &testFont{widths: map[uint32]float64{}}
-		result := applyGlyphSourceOverrideFontForDebug("UnknownFont", font)
-		assert.Equal(t, font, result)
-	})
-
-	t.Run("standard font with overrides returns wrapped font", func(t *testing.T) {
-		font := &testFont{
-			widths:    map[uint32]float64{65: 500, 66: 600},
-			names:     map[uint32]string{65: "A", 66: "B"},
-			isCIDFont: false,
-		}
-		// Test with common standard fonts that may have overrides
-		result := applyGlyphSourceOverrideFontForDebug("Times-Roman", font)
-		// Result is either the same font or a wrapped font depending on overrides
-		assert.NotNil(t, result)
-	})
-}
 
 func TestTextRenderStrategyRender_AllBranches(t *testing.T) {
 	font := &testFont{

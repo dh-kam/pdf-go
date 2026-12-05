@@ -90,18 +90,32 @@ func (d *CCITTFaxDecoder) decodeWithSubFormat(data []byte, subFormat ccitt.SubFo
 		Invert: d.blackIs1,
 	}
 
+	const maxCCITTDimension = 65536
+	cols := d.effectiveColumns()
+	rows := d.effectiveRows()
+	if cols <= 0 || cols > maxCCITTDimension || (rows > 0 && rows > maxCCITTDimension) {
+		return nil, fmt.Errorf("ccitt dimensions %dx%d exceed safety limit", cols, rows)
+	}
+	if rows > 0 && int64((cols+7)/8)*int64(rows) > defaultMaxDecompressedBytes {
+		return nil, ErrDecompressedSizeExceeded
+	}
+
 	reader := ccitt.NewReader(
 		bytes.NewReader(data),
 		ccitt.MSB,
 		subFormat,
-		d.effectiveColumns(),
-		d.effectiveRows(),
+		cols,
+		rows,
 		opts,
 	)
 
-	decoded, err := io.ReadAll(reader)
+	limited := io.LimitReader(reader, defaultMaxDecompressedBytes+1)
+	decoded, err := io.ReadAll(limited)
 	if err != nil {
 		return nil, err
+	}
+	if len(decoded) > defaultMaxDecompressedBytes {
+		return nil, ErrDecompressedSizeExceeded
 	}
 
 	return decoded, nil

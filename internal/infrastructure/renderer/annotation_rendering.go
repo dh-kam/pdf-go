@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"image"
 	"image/color"
 	"math"
 	"strconv"
@@ -14,8 +13,6 @@ import (
 	domaincanvas "github.com/dh-kam/pdf-go/internal/domain/canvas"
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	domainrenderer "github.com/dh-kam/pdf-go/internal/domain/renderer"
-	"github.com/dh-kam/pdf-go/internal/infrastructure/canvas"
-	pdfstream "github.com/dh-kam/pdf-go/internal/infrastructure/pdf/stream"
 )
 
 const (
@@ -23,48 +20,8 @@ const (
 	annotationFlagNoView = 1 << 5
 
 	annotationTextFieldMultiline = 1 << 12
+	annotationChoiceFieldCombo   = 1 << 17
 )
-
-const annotationTextNoteAppearance = "3.602 24 m 20.398 24 l 22.387 24 24 22.387 24 20.398 c 24 3.602 l 24\n" +
-	"1.613 22.387 0 20.398 0 c 3.602 0 l 1.613 0 0 1.613 0 3.602 c 0 20.398\n" +
-	"l 0 22.387 1.613 24 3.602 24 c h\n" +
-	"3.602 24 m f\n" +
-	"0.533333 0.541176 0.521569 RG 2 w\n" +
-	"1 J\n" +
-	"1 j\n" +
-	"[] 0.0 d\n" +
-	"4 M 9 18 m 4 18 l 4 7 4 4 6 3 c 20 3 l 18 4 18 7 18 18 c 17 18 l S\n" +
-	"1.5 w\n" +
-	"0 j\n" +
-	"10 16 m 14 21 l S\n" +
-	"1.85625 w\n" +
-	"1 j\n" +
-	"15.07 20.523 m 15.07 19.672 14.379 18.977 13.523 18.977 c 12.672 18.977\n" +
-	"11.977 19.672 11.977 20.523 c 11.977 21.379 12.672 22.07 13.523 22.07 c\n" +
-	"14.379 22.07 15.07 21.379 15.07 20.523 c h\n" +
-	"15.07 20.523 m S\n" +
-	"1 w\n" +
-	"0 j\n" +
-	"6.5 13.5 m 15.5 13.5 l S\n" +
-	"6.5 10.5 m 13.5 10.5 l S\n" +
-	"6.801 7.5 m 15.5 7.5 l S\n" +
-	"0.729412 0.741176 0.713725 RG 2 w\n" +
-	"1 j\n" +
-	"9 19 m 4 19 l 4 8 4 5 6 4 c 20 4 l 18 5 18 8 18 19 c 17 19 l S\n" +
-	"1.5 w\n" +
-	"0 j\n" +
-	"10 17 m 14 22 l S\n" +
-	"1.85625 w\n" +
-	"1 j\n" +
-	"15.07 21.523 m 15.07 20.672 14.379 19.977 13.523 19.977 c 12.672 19.977\n" +
-	"11.977 20.672 11.977 21.523 c 11.977 22.379 12.672 23.07 13.523 23.07 c\n" +
-	"14.379 23.07 15.07 22.379 15.07 21.523 c h\n" +
-	"15.07 21.523 m S\n" +
-	"1 w\n" +
-	"0 j\n" +
-	"6.5 14.5 m 15.5 14.5 l S\n" +
-	"6.5 11.5 m 13.5 11.5 l S\n" +
-	"6.801 8.5 m 15.5 8.5 l S\n"
 
 type annotationQuad struct {
 	x1 float64
@@ -131,8 +88,16 @@ func (r *ConcurrentRenderer) renderPageAnnotations(ctx context.Context, page *en
 			if err := renderTextAnnotation(page, c, initial, annot); err != nil {
 				return err
 			}
-		case "Highlight":
-			if err := renderHighlightAnnotation(page, c, initial, pageYOriginPx, annot); err != nil {
+		case "FileAttachment":
+			if err := renderFileAttachmentAnnotation(page, c, initial, annot); err != nil {
+				return err
+			}
+		case "Highlight", "Underline", "StrikeOut", "Squiggly":
+			if err := renderTextMarkupAnnotation(page, c, initial, annotType, annot); err != nil {
+				return err
+			}
+		case "Polygon", "PolyLine":
+			if err := renderPolygonAnnotation(page, c, initial, annotType == "PolyLine", annot); err != nil {
 				return err
 			}
 		case "Ink":
@@ -149,33 +114,32 @@ func annotationIsVisible(annot *entity.Annotation) bool {
 	return flags&annotationFlagHidden == 0 && flags&annotationFlagNoView == 0
 }
 
+// renderTextAnnotation mirrors Poppler AnnotText::draw (Annot.cc:2718-2795).
 func renderTextAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, annot *entity.Annotation) error {
 	dict := annot.Dict()
 	icon := annotationName(dict.Get(entity.Name("Name")))
-	if icon != "" && icon != "Note" {
+	iconStream := annotationTextIconAppearance(icon)
+	if iconStream == "" {
 		return nil
 	}
 	rect, ok := annotationRect(dict)
 	if !ok {
 		return nil
 	}
-	fill := annotationColor(dict, color.RGBA{R: 255, G: 255, B: 255, A: 255})
-	if opacity, ok := annotationNumber(dict.Get(entity.Name("CA"))); ok && math.Abs(opacity-1) > 1e-9 {
-		return renderTextAnnotationDirect(page, c, initial, rect, fill)
-	}
-	appearance := annotationTextNoteAppearanceStream(fill)
-	appearanceRect := [4]float64{rect[0], rect[3] - 24, rect[0] + 24, rect[3]}
-	return renderAnnotationAppearanceStream(page, c, initial, appearanceRect, appearance)
-}
-
-func renderTextAnnotationDirect(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, rect [4]float64, fill color.RGBA) error {
 	var b strings.Builder
 	b.WriteString("q\n")
-	fmt.Fprintf(&b, "1 0 0 1 %.2f %.2f cm\n", rect[0], rect[3]-24)
-	annotationAppendFillColor(&b, fill)
-	b.WriteString(annotationTextNoteAppearance)
+	if cVals, hasColor := annotationNumberArray(dict.Get(entity.Name("C"))); hasColor {
+		annotationAppendDrawColor(&b, cVals, true)
+	} else {
+		b.WriteString("1 1 1 rg\n")
+	}
+	b.WriteString(iconStream)
 	b.WriteString("Q\n")
-	return evaluateAnnotationContent(page, c, initial, b.String())
+
+	fixedRect := [4]float64{rect[0], rect[3] - 24, rect[0] + 24, rect[3]}
+	bbox := [4]float64{0, 0, 24, 24}
+	appearance := annotationBuildWrappedForm(b.String(), bbox, annotationOpacity(dict), "")
+	return renderAnnotationAppearanceStream(page, c, initial, fixedRect, appearance)
 }
 
 func annotationTextNoteAppearanceStream(fill color.RGBA) *entity.Stream {
@@ -184,70 +148,256 @@ func annotationTextNoteAppearanceStream(fill color.RGBA) *entity.Stream {
 	annotationAppendFillColor(&b, fill)
 	b.WriteString(annotationTextNoteAppearance)
 	b.WriteString("Q\n")
-	data := []byte(b.String())
-
-	dict := entity.NewDict()
-	dict.Set(entity.Name("Type"), entity.Name("XObject"))
-	dict.Set(entity.Name("Subtype"), entity.Name("Form"))
-	dict.Set(entity.Name("FormType"), entity.NewInteger(1))
-	dict.Set(entity.Name("BBox"), entity.NewArray(
-		entity.NewReal(0),
-		entity.NewReal(0),
-		entity.NewReal(24),
-		entity.NewReal(24),
-	))
-	dict.Set(entity.Name("Resources"), entity.NewDict())
-	dict.Set(entity.Name("Length"), entity.NewInteger(int64(len(data))))
-	return entity.NewStream(dict, data)
+	return annotationCreateForm(b.String(), [4]float64{0, 0, 24, 24}, false, nil)
 }
 
-func renderHighlightAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, pageYOriginPx float64, annot *entity.Annotation) error {
-	quads := annotationQuadPoints(annot.Dict().Get(entity.Name("QuadPoints")))
+// renderFileAttachmentAnnotation mirrors Poppler AnnotFileAttachment::draw (Annot.cc:6930-6976).
+func renderFileAttachmentAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, annot *entity.Annotation) error {
+	dict := annot.Dict()
+	icon := annotationName(dict.Get(entity.Name("Name")))
+	iconStream := annotationFileAttachmentIconAppearance(icon)
+	if iconStream == "" {
+		return nil
+	}
+	rect, ok := annotationRect(dict)
+	if !ok {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("q\n")
+	if cVals, hasColor := annotationNumberArray(dict.Get(entity.Name("C"))); hasColor {
+		annotationAppendDrawColor(&b, cVals, true)
+	} else {
+		b.WriteString("1 1 1 rg\n")
+	}
+	b.WriteString(iconStream)
+	b.WriteString("Q\n")
+
+	bbox := [4]float64{0, 0, 24, 24}
+	appearance := annotationBuildWrappedForm(b.String(), bbox, annotationOpacity(dict), "")
+	return renderAnnotationAppearanceStream(page, c, initial, rect, appearance)
+}
+
+// renderTextMarkupAnnotation mirrors Poppler AnnotTextMarkup::draw (Annot.cc:4032-4190).
+func renderTextMarkupAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, subtype string, annot *entity.Annotation) error {
+	dict := annot.Dict()
+	rect, ok := annotationRect(dict)
+	if !ok {
+		return nil
+	}
+	quads := annotationQuadPoints(dict.Get(entity.Name("QuadPoints")))
 	if len(quads) == 0 {
 		return nil
 	}
-	maskCanvas := annotationMaskCanvas(c, pageYOriginPx)
-	var b strings.Builder
-	b.WriteString("q\n0 0 0 rg\n")
+
+	appearBBox := newAnnotationAppearanceBBox(rect)
 	for _, quad := range quads {
-		annotationAppendHighlightPath(&b, quad)
+		appearBBox.extendTo(quad.x1-rect[0], quad.y1-rect[1])
+		appearBBox.extendTo(quad.x2-rect[0], quad.y2-rect[1])
+		appearBBox.extendTo(quad.x3-rect[0], quad.y3-rect[1])
+		appearBBox.extendTo(quad.x4-rect[0], quad.y4-rect[1])
+	}
+
+	cVals, hasColor := annotationNumberArray(dict.Get(entity.Name("C")))
+	blendMode := "Multiply"
+	var b strings.Builder
+	b.WriteString("q\n")
+
+	switch subtype {
+	case "Underline":
+		if hasColor {
+			annotationAppendDrawColor(&b, cVals, false)
+		}
+		b.WriteString("[] 0 d 1 w\n")
+		appearBBox.setBorderWidth(1.0)
+		for _, quad := range quads {
+			fmt.Fprintf(&b, "%.2f %.2f m\n", quad.x3, quad.y3)
+			fmt.Fprintf(&b, "%.2f %.2f l\n", quad.x4, quad.y4)
+			b.WriteString("S\n")
+		}
+	case "StrikeOut":
+		if hasColor {
+			annotationAppendDrawColor(&b, cVals, false)
+		}
+		blendMode = ""
+		b.WriteString("[] 0 d 1 w\n")
+		for _, quad := range quads {
+			fmt.Fprintf(&b, "%.2f %.2f m\n", (quad.x1+quad.x3)/2.0, (quad.y1+quad.y3)/2.0)
+			fmt.Fprintf(&b, "%.2f %.2f l\n", (quad.x2+quad.x4)/2.0, (quad.y2+quad.y4)/2.0)
+			b.WriteString("S\n")
+		}
+	case "Squiggly":
+		if hasColor {
+			annotationAppendDrawColor(&b, cVals, false)
+		}
+		b.WriteString("[] 0 d 1 w\n")
+		for _, quad := range quads {
+			x1 := quad.x1
+			y3 := quad.y3
+			h6 := (quad.y1 - y3) / 6.0
+			fmt.Fprintf(&b, "%.2f %.2f m\n", x1, y3+h6)
+			down := false
+			for {
+				down = !down
+				x1 += 2
+				y := y3 + h6
+				if down {
+					y = y3
+				}
+				fmt.Fprintf(&b, "%.2f %.2f l\n", x1, y)
+				if x1 >= quad.x2 {
+					break
+				}
+			}
+			b.WriteString("S\n")
+		}
+	default: // Highlight
+		if hasColor {
+			annotationAppendDrawColor(&b, cVals, true)
+		}
+		biggestBorder := 0.0
+		for _, quad := range quads {
+			h4 := math.Abs(quad.y1-quad.y3) / 4.0
+			if h4 > biggestBorder {
+				biggestBorder = h4
+			}
+			annotationAppendHighlightPath(&b, quad)
+		}
+		appearBBox.setBorderWidth(biggestBorder)
 	}
 	b.WriteString("Q\n")
-	if err := evaluateAnnotationContent(page, maskCanvas, initial, b.String()); err != nil {
-		return err
-	}
-	fill := annotationColor(annot.Dict(), color.RGBA{R: 255, G: 255, B: 0, A: 255})
-	annotationApplyMultiplyMask(c, maskCanvas, fill)
-	return nil
+
+	pageBBox := appearBBox.pageRect()
+	appearance := annotationBuildWrappedForm(b.String(), pageBBox, annotationOpacity(dict), blendMode)
+	return renderAnnotationAppearanceStream(page, c, initial, pageBBox, appearance)
 }
 
-func annotationMaskCanvas(dst domaincanvas.Canvas, pageYOriginPx float64) domaincanvas.Canvas {
-	yDown := false
-	if q, ok := dst.(interface{ YDownBase() bool }); ok {
-		yDown = q.YDownBase()
+// renderPolygonAnnotation mirrors Poppler AnnotPolygon::draw & generatePolyLineAppearance (Annot.cc:6374-6521).
+func renderPolygonAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, isPolyLine bool, annot *entity.Annotation) error {
+	dict := annot.Dict()
+	rect, ok := annotationRect(dict)
+	if !ok {
+		return nil
 	}
-	if factory, ok := dst.(interface {
-		NewAnnotationMaskCanvas(bounds image.Rectangle, pageYOriginPx float64) domaincanvas.Canvas
-	}); ok {
-		if mask := factory.NewAnnotationMaskCanvas(dst.Bounds(), pageYOriginPx); mask != nil {
-			if setter, ok := mask.(interface{ SetYDownBase(bool) }); ok && yDown {
-				// The evaluator replaying the annotation appearance composes
-				// y-down CTMs; the mask canvas must not re-flip.
-				setter.SetYDownBase(true)
+	verts, ok := annotationNumberArray(dict.Get(entity.Name("Vertices")))
+	if !ok || len(verts) < 2 {
+		return nil
+	}
+	numVerts := len(verts) / 2
+	vx := func(i int) float64 { return verts[2*i] }
+	vy := func(i int) float64 { return verts[2*i+1] }
+
+	appearBBox := newAnnotationAppearanceBBox(rect)
+	border := annotationParseBorder(dict, 1.0)
+
+	var b strings.Builder
+	b.WriteString("q\n")
+	if cVals, hasColor := annotationNumberArray(dict.Get(entity.Name("C"))); hasColor {
+		annotationAppendDrawColor(&b, cVals, false)
+	}
+	annotationAppendLineStyleForBorder(&b, border)
+	appearBBox.setBorderWidth(math.Max(1.0, border.width))
+
+	icVals, hasIC := annotationNumberArray(dict.Get(entity.Name("IC")))
+	hasFill := hasIC && len(icVals) > 0
+	if hasFill {
+		annotationAppendDrawColor(&b, icVals, true)
+	}
+
+	if isPolyLine {
+		startStyle, endStyle := annotationLineEndingStyles(dict)
+		if numVerts >= 2 {
+			x1, y1 := vx(0), vy(0)
+			x2, y2 := vx(1), vy(1)
+			x3, y3 := vx(numVerts-2), vy(numVerts-2)
+			x4, y4 := vx(numVerts-1), vy(numVerts-1)
+
+			len1 := math.Hypot(x2-x1, y2-y1)
+			len2 := math.Hypot(x4-x3, y4-y3)
+			angle1 := math.Atan2(y2-y1, x2-x1)
+			angle2 := math.Atan2(y4-y3, x4-x3)
+
+			s1, c1 := math.Sin(angle1), math.Cos(angle1)
+			matr1 := [6]float64{c1, s1, -s1, c1, x1 - rect[0], y1 - rect[1]}
+			s2, c2 := math.Sin(angle2), math.Cos(angle2)
+			matr2 := [6]float64{c2, s2, -s2, c2, x3 - rect[0], y3 - rect[1]}
+
+			endSize1 := math.Min(6.0*border.width, len1/2.0)
+			endSize2 := math.Min(6.0*border.width, len2/2.0)
+
+			tx, ty := transformAnnotationPoint(matr1, annotationLineEndingXShorten(startStyle, endSize1), 0)
+			fmt.Fprintf(&b, "%.2f %.2f m\n", tx, ty)
+			appearBBox.extendTo(tx, ty)
+
+			for i := 1; i < numVerts-1; i++ {
+				px, py := vx(i)-rect[0], vy(i)-rect[1]
+				fmt.Fprintf(&b, "%.2f %.2f l\n", px, py)
+				appearBBox.extendTo(px, py)
 			}
-			return mask
+
+			tx, ty = transformAnnotationPoint(matr2, len2-annotationLineEndingXShorten(endStyle, endSize2), 0)
+			fmt.Fprintf(&b, "%.2f %.2f l S\n", tx, ty)
+			appearBBox.extendTo(tx, ty)
+
+			if startStyle != "" && startStyle != "None" {
+				extendX := -annotationLineEndingXExtendBBox(startStyle, endSize1)
+				annotationDrawLineEnding(&b, startStyle, 0, 0, -endSize1, hasFill, matr1)
+				tx, ty = transformAnnotationPoint(matr1, extendX, endSize1/2.0)
+				appearBBox.extendTo(tx, ty)
+				tx, ty = transformAnnotationPoint(matr1, extendX, -endSize1/2.0)
+				appearBBox.extendTo(tx, ty)
+			}
+			if endStyle != "" && endStyle != "None" {
+				extendX := annotationLineEndingXExtendBBox(endStyle, endSize2)
+				annotationDrawLineEnding(&b, endStyle, len2, 0, endSize2, hasFill, matr2)
+				tx, ty = transformAnnotationPoint(matr2, len2+extendX, endSize2/2.0)
+				appearBBox.extendTo(tx, ty)
+				tx, ty = transformAnnotationPoint(matr2, len2+extendX, -endSize2/2.0)
+				appearBBox.extendTo(tx, ty)
+			}
+		}
+	} else {
+		px0, py0 := vx(0)-rect[0], vy(0)-rect[1]
+		fmt.Fprintf(&b, "%.2f %.2f m\n", px0, py0)
+		appearBBox.extendTo(px0, py0)
+		for i := 1; i < numVerts; i++ {
+			px, py := vx(i)-rect[0], vy(i)-rect[1]
+			fmt.Fprintf(&b, "%.2f %.2f l\n", px, py)
+			appearBBox.extendTo(px, py)
+		}
+		if hasFill {
+			if border.width > 0 {
+				b.WriteString("b\n")
+			} else {
+				b.WriteString("f\n")
+			}
+		} else if border.width > 0 {
+			b.WriteString("s\n")
 		}
 	}
-	maskCanvas := canvas.NewImageCanvas(dst.Bounds())
-	if setter, ok := maskCanvas.(interface{ SetPageYOriginPx(float64) }); ok && pageYOriginPx > 0 {
-		setter.SetPageYOriginPx(pageYOriginPx)
-	}
-	if setter, ok := maskCanvas.(interface{ SetYDownBase(bool) }); ok && yDown {
-		setter.SetYDownBase(true)
-	}
-	return maskCanvas
+	b.WriteString("Q\n")
+
+	appearance := annotationBuildWrappedForm(b.String(), appearBBox.bboxRect(), annotationOpacity(dict), "")
+	return renderAnnotationAppearanceStream(page, c, initial, appearBBox.pageRect(), appearance)
 }
 
+func annotationLineEndingStyles(dict *entity.Dict) (string, string) {
+	arr, ok := dict.Get(entity.Name("LE")).(*entity.Array)
+	if !ok || arr.Len() < 2 {
+		return "None", "None"
+	}
+	s := annotationName(arr.Get(0))
+	e := annotationName(arr.Get(1))
+	if s == "" {
+		s = "None"
+	}
+	if e == "" {
+		e = "None"
+	}
+	return s, e
+}
+
+// renderInkAnnotation mirrors Poppler AnnotInk::generateInkAppearance & draw (Annot.cc:6692-6777).
 func renderInkAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, annot *entity.Annotation) error {
 	dict := annot.Dict()
 	rect, ok := annotationRect(dict)
@@ -258,25 +408,36 @@ func renderInkAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]fl
 	if len(paths) == 0 {
 		return nil
 	}
-	stroke := annotationColor(dict, color.RGBA{A: 255})
-	width := annotationBorderWidth(dict)
+
+	appearBBox := newAnnotationAppearanceBBox(rect)
+	border := annotationParseBorder(dict, 1.0)
+
 	var b strings.Builder
 	b.WriteString("q\n")
-	fmt.Fprintf(&b, "1 0 0 1 %.2f %.2f cm\n", rect[0], rect[1])
-	annotationAppendStrokeColor(&b, stroke)
-	fmt.Fprintf(&b, "[] 0 d\n%.2f w\n", width)
+	if cVals, hasColor := annotationNumberArray(dict.Get(entity.Name("C"))); hasColor {
+		annotationAppendDrawColor(&b, cVals, false)
+	}
+	annotationAppendLineStyleForBorder(&b, border)
+	appearBBox.setBorderWidth(math.Max(1.0, border.width))
+
 	for _, path := range paths {
 		if len(path) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "%.2f %.2f m\n", path[0].x-rect[0], path[0].y-rect[1])
+		px0, py0 := path[0].x-rect[0], path[0].y-rect[1]
+		fmt.Fprintf(&b, "%.2f %.2f m\n", px0, py0)
+		appearBBox.extendTo(px0, py0)
 		for _, pt := range path[1:] {
-			fmt.Fprintf(&b, "%.2f %.2f l\n", pt.x-rect[0], pt.y-rect[1])
+			px, py := pt.x-rect[0], pt.y-rect[1]
+			fmt.Fprintf(&b, "%.2f %.2f l\n", px, py)
+			appearBBox.extendTo(px, py)
 		}
 		b.WriteString("S\n")
 	}
 	b.WriteString("Q\n")
-	return evaluateAnnotationContent(page, c, initial, b.String())
+
+	appearance := annotationBuildWrappedForm(b.String(), appearBBox.bboxRect(), annotationOpacity(dict), "")
+	return renderAnnotationAppearanceStream(page, c, initial, appearBBox.pageRect(), appearance)
 }
 
 // renderLinkAnnotation draws the visible border of a Link annotation when
@@ -298,91 +459,377 @@ func renderLinkAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]f
 	if col, ok := annotationColorFromArray(dict.Get(entity.Name("C"))); ok {
 		borderColor = col
 	}
-	x := rect[0]
-	y := rect[1]
-	w := rect[2] - rect[0]
-	h := rect[3] - rect[1]
-	if w <= 0 || h <= 0 {
+	if rect[2]-rect[0] <= 0 || rect[3]-rect[1] <= 0 {
 		return nil
 	}
-	// Poppler draws the link border with the stroke centered ON /Rect's edges
-	// (no width/2 inset) — matches AnnotLink::draw which calls drawBorder with
-	// the raw rect bounds. With strokeAdjust the resulting integer-aligned bars
-	// straddle the /Rect boundary by half-width on each side.
-	var b strings.Builder
-	b.WriteString("q\n")
-	annotationAppendStrokeColor(&b, borderColor)
-	fmt.Fprintf(&b, "%.4f w\n", width)
-	fmt.Fprintf(&b, "%.4f %.4f %.4f %.4f re s\n", x, y, w, h)
-	b.WriteString("Q\n")
-	return evaluateAnnotationContent(page, c, initial, b.String())
+	// Poppler draws the link border directly from /Rect's exact float64 endpoints
+	// (Gfx::drawAnnot: moveTo(xMin,yMin), lineTo(xMax,yMin), lineTo(xMax,yMax),
+	// lineTo(xMin,yMax), closePath, stroke) without width/2 inset and without
+	// formatting coordinates through a text content stream round-trip.
+	evaluator := domainrenderer.NewEvaluator(page.Document().XRef())
+	evaluator.SetCanvas(c)
+	evaluator.SetInitialTransform(initial)
+	evaluator.ExecuteOperators([]domainrenderer.Operator{
+		{Opcode: "q"},
+		{Opcode: "RG", Operands: []entity.Object{
+			entity.NewReal(float64(borderColor.R) / 255.0),
+			entity.NewReal(float64(borderColor.G) / 255.0),
+			entity.NewReal(float64(borderColor.B) / 255.0),
+		}},
+		{Opcode: "w", Operands: []entity.Object{entity.NewReal(width)}},
+		{Opcode: "m", Operands: []entity.Object{entity.NewReal(rect[0]), entity.NewReal(rect[1])}},
+		{Opcode: "l", Operands: []entity.Object{entity.NewReal(rect[2]), entity.NewReal(rect[1])}},
+		{Opcode: "l", Operands: []entity.Object{entity.NewReal(rect[2]), entity.NewReal(rect[3])}},
+		{Opcode: "l", Operands: []entity.Object{entity.NewReal(rect[0]), entity.NewReal(rect[3])}},
+		{Opcode: "h"},
+		{Opcode: "S"},
+		{Opcode: "Q"},
+	})
+	return nil
 }
 
-// renderWidgetAnnotation draws a generated Widget (form field) border when no
-// usable /AP/N Form XObject exists. Poppler generates the field appearance in
-// this case and emits the border as `0.5*w 0.5*w dx-w dy-w re s`.
+// renderWidgetAnnotation mirrors Poppler AnnotWidget::draw & generateFieldAppearance
+// (Annot.cc:5075-5630). It uses the existing /AP/N appearance unless missing or
+// AcroForm/NeedAppearances is true (excluding Signature fields).
 func renderWidgetAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, annot *entity.Annotation) error {
 	dict := annot.Dict()
 	rect, ok := annotationRect(dict)
 	if !ok {
 		return nil
 	}
+	fieldType := annotationName(annotationInheritedObject(page, dict, entity.Name("FT")))
 	appearance, hasAppearance := annotationNormalAppearanceStream(page, dict)
-	useGeneratedAppearance := annotationWidgetUsesGeneratedAppearance(page, hasAppearance)
-	if text, ok := annotationWidgetTextValue(page, dict); ok && useGeneratedAppearance {
-		return renderGeneratedTextWidgetAnnotation(page, c, initial, rect, dict, appearance, text)
-	}
-	// Poppler regenerates widget appearances only when /AP is missing or
-	// AcroForm/NeedAppearances is true. Otherwise the existing appearance
-	// stream is drawn as-is, even if it has no text-showing operators.
+	useGeneratedAppearance := !hasAppearance || (fieldType != "Sig" && annotationDocumentNeedAppearances(page))
 	if hasAppearance && !useGeneratedAppearance {
 		return renderAnnotationAppearanceStream(page, c, initial, rect, appearance)
 	}
-	mk, _ := dict.Get(entity.Name("MK")).(*entity.Dict)
-	if mk == nil {
-		return nil
-	}
-	backColor, hasBG := annotationColorFromArray(mk.Get(entity.Name("BG")))
-	borderColor, hasBC := annotationColorFromArray(mk.Get(entity.Name("BC")))
-	if !hasBC {
-		borderColor = backColor
-	}
-	width := annotationBorderWidth(dict)
-	if width <= 0 && !hasBG {
-		return nil
-	}
-	x := rect[0]
-	y := rect[1]
 	dx := rect[2] - rect[0]
 	dy := rect[3] - rect[1]
 	if dx <= 0 || dy <= 0 {
 		return nil
 	}
-	// Inset the rect by width/2 so the stroke center sits on the rect boundary
-	// (mirrors AnnotAppearanceBuilder::drawFieldBorder).
-	half := width / 2
-	w := dx - width
-	h := dy - width
-	if w <= 0 || h <= 0 {
+
+	var b strings.Builder
+	// 1. Background fill (/MK /BG) — Annot.cc:5453-5460.
+	mk, _ := resolveAnnotationObject(page, dict.GetRaw(entity.Name("MK"))).(*entity.Dict)
+	var bgVals, bcVals []float64
+	var hasBG, hasBC bool
+	if mk != nil {
+		if v, ok := annotationNumberArray(resolveAnnotationObject(page, mk.GetRaw(entity.Name("BG")))); ok && len(v) > 0 {
+			bgVals, hasBG = v, true
+		}
+		if v, ok := annotationNumberArray(resolveAnnotationObject(page, mk.GetRaw(entity.Name("BC")))); ok && len(v) > 0 {
+			bcVals, hasBC = v, true
+		}
+		if hasBG {
+			annotationAppendDrawColor(&b, bgVals, true)
+			fmt.Fprintf(&b, "0 0 %.2f %.2f re f\n", dx, dy)
+		}
+	}
+
+	// 2. Field border (/MK /BC or /BG + /BS or /Border) — Annot.cc:5075-5171, 5462-5465.
+	border := annotationParseBorder(dict, 0)
+	if mk != nil && border.width > 0 && (hasBC || hasBG) {
+		borderColor := bcVals
+		if !hasBC {
+			borderColor = bgVals
+		}
+		annotationAppendWidgetBorder(&b, border, borderColor, dx, dy)
+	}
+
+	// 3. Field content (Tx text or Ch list/combo box) — Annot.cc:5173-5414.
+	var resources *entity.Dict
+	da := annotationWidgetDA(page, dict)
+	switch fieldType {
+	case "Tx":
+		if text, ok := annotationWidgetTextValue(page, dict); ok {
+			if annotationAppendWidgetText(&b, page, dict, da, dx, dy, border.width, text) {
+				resources = annotationWidgetResources(page, dict, appearance)
+			}
+		}
+	case "Ch":
+		if annotationAppendWidgetChoice(&b, page, dict, da, dx, dy, border.width) {
+			resources = annotationWidgetResources(page, dict, appearance)
+		}
+	}
+
+	if b.Len() == 0 {
 		return nil
 	}
-	var b strings.Builder
+	form := annotationCreateForm(b.String(), [4]float64{0, 0, dx, dy}, false, resources)
+	return renderAnnotationAppearanceStream(page, c, initial, rect, form)
+}
+
+func annotationAppendWidgetBorder(b *strings.Builder, border annotationBorderSpec, borderColor []float64, dx, dy float64) {
+	w := border.width
+	switch border.style {
+	case annotBorderDashed:
+		b.WriteByte('[')
+		for _, d := range border.dash {
+			fmt.Fprintf(b, " %.2f", d)
+		}
+		b.WriteString("] 0 d\n")
+		fmt.Fprintf(b, "%.2f w\n", w)
+		annotationAppendDrawColor(b, borderColor, false)
+		fmt.Fprintf(b, "%.2f %.2f %.2f %.2f re s\n", 0.5*w, 0.5*w, dx-w, dy-w)
+	case annotBorderUnderlined:
+		fmt.Fprintf(b, "%.2f w\n", w)
+		annotationAppendDrawColor(b, borderColor, false)
+		fmt.Fprintf(b, "0 0 m %.2f 0 l s\n", dx)
+	default:
+		fmt.Fprintf(b, "%.2f w\n", w)
+		annotationAppendDrawColor(b, borderColor, false)
+		fmt.Fprintf(b, "%.2f %.2f %.2f %.2f re s\n", 0.5*w, 0.5*w, dx-w, dy-w)
+	}
+	// Clip to the inside of the border (Annot.cc:5169).
+	if dx-2*w > 0 && dy-2*w > 0 {
+		fmt.Fprintf(b, "%.2f %.2f %.2f %.2f re W n\n", w, w, dx-2*w, dy-2*w)
+	}
+}
+
+func annotationWidgetDA(page *entity.Page, dict *entity.Dict) string {
+	if daObj, ok := annotationInheritedObject(page, dict, entity.Name("DA")).(*entity.String); ok && daObj != nil {
+		if da := strings.TrimSpace(daObj.Value()); da != "" {
+			return da
+		}
+	}
+	if acroDict := annotationAcroFormDict(page); acroDict != nil {
+		if daObj, ok := resolveAnnotationObject(page, acroDict.GetRaw(entity.Name("DA"))).(*entity.String); ok && daObj != nil {
+			return strings.TrimSpace(daObj.Value())
+		}
+	}
+	return ""
+}
+
+func annotationWidgetResources(page *entity.Page, dict *entity.Dict, appearance *entity.Stream) *entity.Dict {
+	fieldDR := annotationResourceDict(page, annotationInheritedObject(page, dict, entity.Name("DR")))
+	var acroDR *entity.Dict
+	if acroDict := annotationAcroFormDict(page); acroDict != nil {
+		acroDR = annotationResourceDict(page, acroDict.GetRaw(entity.Name("DR")))
+	}
+	if fieldDR != nil && acroDR != nil {
+		return annotationMergeResourceDicts(page, fieldDR, acroDR)
+	}
+	if fieldDR != nil {
+		return fieldDR
+	}
+	if acroDR != nil {
+		return acroDR
+	}
+	if appearance != nil && appearance.Dict() != nil {
+		return annotationResourceDict(page, appearance.Dict().GetRaw(entity.Name("Resources")))
+	}
+	return nil
+}
+
+// annotationMergeResourceDicts mirrors Poppler's recursiveMergeDicts for field DR + AcroForm DR (Annot.cc:5417-5490).
+func annotationMergeResourceDicts(page *entity.Page, primary, secondary *entity.Dict) *entity.Dict {
+	merged := entity.NewDict()
+	for _, key := range primary.Keys() {
+		merged.Set(key, primary.GetRaw(key))
+	}
+	for _, key := range secondary.Keys() {
+		secVal := secondary.GetRaw(key)
+		if !merged.Has(key) {
+			merged.Set(key, secVal)
+			continue
+		}
+		primDict, ok1 := resolveAnnotationObject(page, merged.GetRaw(key)).(*entity.Dict)
+		secDict, ok2 := resolveAnnotationObject(page, secVal).(*entity.Dict)
+		if ok1 && ok2 && primDict != nil && secDict != nil {
+			sub := entity.NewDict()
+			for _, sk := range primDict.Keys() {
+				sub.Set(sk, primDict.GetRaw(sk))
+			}
+			for _, sk := range secDict.Keys() {
+				if !sub.Has(sk) {
+					sub.Set(sk, secDict.GetRaw(sk))
+				}
+			}
+			merged.Set(key, sub)
+		}
+	}
+	return merged
+}
+
+func annotationAcroFormDict(page *entity.Page) *entity.Dict {
+	if page == nil || page.Document() == nil || page.Document().Catalog() == nil {
+		return nil
+	}
+	acroForm := resolveAnnotationObject(page, page.Document().Catalog().GetRaw(entity.Name("AcroForm")))
+	acroDict, _ := acroForm.(*entity.Dict)
+	return acroDict
+}
+
+func annotationAppendWidgetText(
+	b *strings.Builder,
+	page *entity.Page,
+	dict *entity.Dict,
+	da string,
+	dx, dy, borderWidth float64,
+	text string,
+) bool {
+	if da == "" {
+		return false
+	}
+	fontSize := annotationDefaultAppearanceFontSize(da)
+	if fontSize <= 0 {
+		return false
+	}
+	x := annotationWidgetTextX(dict, dx, fontSize, borderWidth, text)
+	y := 0.5*dy - 0.4*fontSize
+	matrixX := x
+	matrixY := y
+	multiline := annotationInteger(annotationInheritedObject(page, dict, entity.Name("Ff")))&annotationTextFieldMultiline != 0
+	if multiline {
+		x = borderWidth + 2
+		matrixX = 0
+		matrixY = dy - 3
+	}
+
 	b.WriteString("q\n")
-	fmt.Fprintf(&b, "1 0 0 1 %.4f %.4f cm\n", x, y)
-	// Poppler renders generated widget appearances through Gfx::drawForm(),
-	// which clips the appearance stream to its local BBox before painting.
-	fmt.Fprintf(&b, "0 0 %.2f %.2f re W n\n", dx, dy)
-	if hasBG {
-		annotationAppendFillColor(&b, backColor)
-		fmt.Fprintf(&b, "0 0 %.2f %.2f re f\n", dx, dy)
+	b.WriteString("BT\n")
+	b.WriteString(annotationDAWithTextMatrix(da, matrixX, matrixY))
+	b.WriteByte('\n')
+	if multiline {
+		fmt.Fprintf(b, "%.2f %.2f Td\n", x, -fontSize)
 	}
-	if width > 0 && (hasBC || hasBG) {
-		annotationAppendStrokeColor(&b, borderColor)
-		fmt.Fprintf(&b, "%.2f w\n", width)
-		fmt.Fprintf(&b, "%.2f %.2f %.2f %.2f re s\n", half, half, w, h)
-	}
+	b.WriteString(annotationPDFLiteralString(text))
+	b.WriteString(" Tj\n")
+	b.WriteString("ET\n")
 	b.WriteString("Q\n")
-	return evaluateAnnotationContent(page, c, initial, b.String())
+	return true
+}
+
+type annotationChoiceItem struct {
+	export  string
+	display string
+}
+
+// annotationAppendWidgetChoice mirrors Poppler AnnotAppearanceBuilder::drawFormFieldChoice & drawListBox (Annot.cc:4975-5073, 5388-5414).
+func annotationAppendWidgetChoice(
+	b *strings.Builder,
+	page *entity.Page,
+	dict *entity.Dict,
+	da string,
+	dx, dy, borderWidth float64,
+) bool {
+	if da == "" {
+		return false
+	}
+	fontSize := annotationDefaultAppearanceFontSize(da)
+	if fontSize <= 0 {
+		return false
+	}
+	flags := annotationInteger(annotationInheritedObject(page, dict, entity.Name("Ff")))
+	isCombo := flags&annotationChoiceFieldCombo != 0
+	if isCombo {
+		if valObj, ok := annotationInheritedObject(page, dict, entity.Name("V")).(*entity.String); ok && valObj != nil {
+			if text, ok := annotationTextString(valObj); ok && text != "" {
+				return annotationAppendWidgetText(b, page, dict, da, dx, dy, borderWidth, text)
+			}
+		}
+		return false
+	}
+
+	// ListBox: draw all visible /Opt choices starting from /TI (Annot.cc:5002-5070).
+	optArr, ok := annotationInheritedObject(page, dict, entity.Name("Opt")).(*entity.Array)
+	if !ok || optArr == nil || optArr.Len() == 0 {
+		return false
+	}
+	items := make([]annotationChoiceItem, 0, optArr.Len())
+	for i := 0; i < optArr.Len(); i++ {
+		elem := resolveAnnotationObject(page, optArr.Get(i))
+		switch v := elem.(type) {
+		case *entity.String:
+			if text, ok := annotationTextString(v); ok {
+				items = append(items, annotationChoiceItem{export: text, display: text})
+			}
+		case *entity.Array:
+			if v.Len() >= 2 {
+				expStr, _ := resolveAnnotationObject(page, v.Get(0)).(*entity.String)
+				dispStr, _ := resolveAnnotationObject(page, v.Get(1)).(*entity.String)
+				exp, _ := annotationTextString(expStr)
+				disp, _ := annotationTextString(dispStr)
+				items = append(items, annotationChoiceItem{export: exp, display: disp})
+			} else if v.Len() == 1 {
+				s, _ := resolveAnnotationObject(page, v.Get(0)).(*entity.String)
+				text, _ := annotationTextString(s)
+				items = append(items, annotationChoiceItem{export: text, display: text})
+			}
+		}
+	}
+	if len(items) == 0 {
+		return false
+	}
+
+	selectedIdx := annotationChoiceSelectedIndices(page, dict, items)
+	topIndex := annotationInteger(annotationInheritedObject(page, dict, entity.Name("TI")))
+	if topIndex < 0 {
+		topIndex = 0
+	}
+
+	y := dy - 1.1*fontSize
+	for i := topIndex; i < len(items); i++ {
+		b.WriteString("q\n")
+		if selectedIdx[i] {
+			b.WriteString("0 g f\n")
+			fmt.Fprintf(b, "%.2f %.2f %.2f %.2f re f\n", borderWidth, y-0.2*fontSize, dx-2*borderWidth, 1.1*fontSize)
+		}
+		b.WriteString("BT\n")
+		x := annotationWidgetTextX(dict, dx, fontSize, borderWidth, items[i].display)
+		b.WriteString(annotationDAWithTextMatrix(da, x, y))
+		b.WriteByte('\n')
+		if selectedIdx[i] {
+			b.WriteString("1 g\n")
+		}
+		b.WriteString(annotationPDFLiteralString(items[i].display))
+		b.WriteString(" Tj\n")
+		b.WriteString("ET\n")
+		b.WriteString("Q\n")
+		y -= 1.1 * fontSize
+	}
+	return true
+}
+
+func annotationChoiceSelectedIndices(page *entity.Page, dict *entity.Dict, items []annotationChoiceItem) map[int]bool {
+	selected := make(map[int]bool)
+	if idxArr, ok := annotationInheritedObject(page, dict, entity.Name("I")).(*entity.Array); ok && idxArr != nil {
+		for i := 0; i < idxArr.Len(); i++ {
+			idx := annotationInteger(resolveAnnotationObject(page, idxArr.Get(i)))
+			if idx >= 0 && idx < len(items) {
+				selected[idx] = true
+			}
+		}
+	}
+	if len(selected) > 0 {
+		return selected
+	}
+	matchVal := func(val string) {
+		if val == "" {
+			return
+		}
+		for i, item := range items {
+			if item.export == val || item.display == val {
+				selected[i] = true
+			}
+		}
+	}
+	switch v := annotationInheritedObject(page, dict, entity.Name("V")).(type) {
+	case *entity.String:
+		if s, ok := annotationTextString(v); ok {
+			matchVal(s)
+		}
+	case *entity.Array:
+		for i := 0; i < v.Len(); i++ {
+			if elem, ok := resolveAnnotationObject(page, v.Get(i)).(*entity.String); ok {
+				if s, ok := annotationTextString(elem); ok {
+					matchVal(s)
+				}
+			}
+		}
+	}
+	return selected
 }
 
 func annotationWidgetTextValue(page *entity.Page, dict *entity.Dict) (string, bool) {
@@ -430,90 +877,12 @@ func annotationExistingAppearance(page *entity.Page, dict *entity.Dict) (*entity
 }
 
 func annotationDocumentNeedAppearances(page *entity.Page) bool {
-	if page == nil || page.Document() == nil || page.Document().Catalog() == nil {
-		return false
-	}
-	acroForm := resolveAnnotationObject(page, page.Document().Catalog().GetRaw(entity.Name("AcroForm")))
-	acroDict, _ := acroForm.(*entity.Dict)
+	acroDict := annotationAcroFormDict(page)
 	if acroDict == nil {
 		return false
 	}
 	need, _ := resolveAnnotationObject(page, acroDict.GetRaw(entity.Name("NeedAppearances"))).(*entity.Boolean)
 	return need != nil && need.Value()
-}
-
-func renderGeneratedTextWidgetAnnotation(
-	page *entity.Page,
-	c domaincanvas.Canvas,
-	initial [6]float64,
-	rect [4]float64,
-	dict *entity.Dict,
-	appearance *entity.Stream,
-	text string,
-) error {
-	content, resources, ok := annotationGeneratedTextWidgetContent(page, rect, dict, appearance, text)
-	if !ok {
-		return nil
-	}
-	return evaluateAnnotationContentWithResources(page, c, initial, content, resources)
-}
-
-func annotationGeneratedTextWidgetContent(
-	page *entity.Page,
-	rect [4]float64,
-	dict *entity.Dict,
-	appearance *entity.Stream,
-	text string,
-) (string, *entity.Dict, bool) {
-	daObj, ok := annotationInheritedObject(page, dict, entity.Name("DA")).(*entity.String)
-	if !ok || daObj == nil {
-		return "", nil, false
-	}
-	da := strings.TrimSpace(daObj.Value())
-	if da == "" {
-		return "", nil, false
-	}
-	fontSize := annotationDefaultAppearanceFontSize(da)
-	if fontSize <= 0 {
-		return "", nil, false
-	}
-	dx := rect[2] - rect[0]
-	dy := rect[3] - rect[1]
-	if dx <= 0 || dy <= 0 {
-		return "", nil, false
-	}
-	borderWidth := annotationExplicitBorderWidth(dict)
-	x := annotationWidgetTextX(dict, dx, fontSize, borderWidth, text)
-	y := 0.5*dy - 0.4*fontSize
-	matrixX := x
-	matrixY := y
-	multiline := annotationInteger(annotationInheritedObject(page, dict, entity.Name("Ff")))&annotationTextFieldMultiline != 0
-	if multiline {
-		x = borderWidth + 2
-		matrixX = 0
-		matrixY = dy - 3
-	}
-
-	var b strings.Builder
-	b.WriteString("q\n")
-	fmt.Fprintf(&b, "1 0 0 1 %.4f %.4f cm\n", rect[0], rect[1])
-	fmt.Fprintf(&b, "0 0 %.4f %.4f re W n\n", dx, dy)
-	b.WriteString("BT\n")
-	b.WriteString(annotationDAWithTextMatrix(da, matrixX, matrixY))
-	b.WriteByte('\n')
-	if multiline {
-		fmt.Fprintf(&b, "%.2f %.2f Td\n", x, -fontSize)
-	}
-	b.WriteString(annotationPDFLiteralString(text))
-	b.WriteString(" Tj\n")
-	b.WriteString("ET\n")
-	b.WriteString("Q\n")
-
-	resources := annotationResourceDict(page, annotationInheritedObject(page, dict, entity.Name("DR")))
-	if resources == nil && appearance != nil && appearance.Dict() != nil {
-		resources = annotationResourceDict(page, appearance.Dict().GetRaw(entity.Name("Resources")))
-	}
-	return b.String(), resources, true
 }
 
 func annotationWidgetTextX(dict *entity.Dict, dx, fontSize, borderWidth float64, text string) float64 {
@@ -556,19 +925,6 @@ func annotationDefaultAppearanceFontSize(da string) float64 {
 	return 0
 }
 
-func annotationExplicitBorderWidth(dict *entity.Dict) float64 {
-	if bs, ok := dict.Get(entity.Name("BS")).(*entity.Dict); ok {
-		if width, ok := annotationNumber(bs.Get(entity.Name("W"))); ok && width >= 0 {
-			return width
-		}
-	}
-	values, ok := annotationNumberArray(dict.Get(entity.Name("Border")))
-	if ok && len(values) >= 3 && values[2] >= 0 {
-		return values[2]
-	}
-	return 0
-}
-
 func annotationResourceDict(page *entity.Page, obj entity.Object) *entity.Dict {
 	resolved := resolveAnnotationObject(page, obj)
 	if streamObj, ok := resolved.(*entity.Stream); ok {
@@ -576,22 +932,6 @@ func annotationResourceDict(page *entity.Page, obj entity.Object) *entity.Dict {
 	}
 	resources, _ := resolved.(*entity.Dict)
 	return resources
-}
-
-func annotationAppearanceHasText(appearance *entity.Stream) bool {
-	if appearance == nil {
-		return false
-	}
-	infra := pdfstream.NewFromEntity(appearance)
-	data, err := infra.Decode()
-	if err != nil {
-		data = appearance.RawBytes()
-	}
-	content := string(data)
-	return strings.Contains(content, " Tj") ||
-		strings.Contains(content, " TJ") ||
-		strings.Contains(content, " '") ||
-		strings.Contains(content, " \"")
 }
 
 func annotationTextString(value *entity.String) (string, bool) {
@@ -868,23 +1208,6 @@ func annotationColorFromArray(obj entity.Object) (color.RGBA, bool) {
 	return color.RGBA{}, false
 }
 
-func evaluateAnnotationContent(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, content string) error {
-	return evaluateAnnotationContentWithResources(page, c, initial, content, nil)
-}
-
-func evaluateAnnotationContentWithResources(page *entity.Page, c domaincanvas.Canvas, initial [6]float64, content string, resources *entity.Dict) error {
-	evaluator := domainrenderer.NewEvaluator(page.Document().XRef())
-	evaluator.SetCanvas(c)
-	evaluator.SetInitialTransform(initial)
-	if resources != nil {
-		evaluator.SetResources(resources)
-	}
-	if err := evaluator.EvaluateContent([]byte(content)); err != nil {
-		return fmt.Errorf("render annotation appearance: %w", err)
-	}
-	return nil
-}
-
 func annotationAppendHighlightPath(b *strings.Builder, quad annotationQuad) {
 	h4 := math.Abs(quad.y1-quad.y3) / 4
 	fmt.Fprintf(b, "%.2f %.2f m\n", quad.x3, quad.y3)
@@ -894,69 +1217,8 @@ func annotationAppendHighlightPath(b *strings.Builder, quad annotationQuad) {
 	b.WriteString("f\n")
 }
 
-func annotationApplyMultiplyMask(dstCanvas, maskCanvas domaincanvas.Canvas, fill color.RGBA) {
-	if applier, ok := dstCanvas.(interface {
-		ApplyAnnotationMultiplyMaskCanvas(mask domaincanvas.Canvas, fill color.RGBA)
-	}); ok {
-		applier.ApplyAnnotationMultiplyMaskCanvas(maskCanvas, fill)
-		return
-	}
-	if applier, ok := dstCanvas.(interface {
-		ApplyAnnotationMultiplyMask(mask image.Image, fill color.RGBA)
-	}); ok {
-		applier.ApplyAnnotationMultiplyMask(maskCanvas.Image(), fill)
-		return
-	}
-
-	dst, ok := dstCanvas.Image().(*image.RGBA)
-	if !ok {
-		return
-	}
-	mask, ok := maskCanvas.Image().(*image.RGBA)
-	if !ok {
-		return
-	}
-	bounds := dst.Bounds().Intersect(mask.Bounds())
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			maskAlpha := mask.RGBAAt(x, y).A
-			if maskAlpha == 0 {
-				continue
-			}
-			dstColor := dst.RGBAAt(x, y)
-			multiplied := color.RGBA{
-				R: annotationDiv255(uint32(dstColor.R) * uint32(fill.R)),
-				G: annotationDiv255(uint32(dstColor.G) * uint32(fill.G)),
-				B: annotationDiv255(uint32(dstColor.B) * uint32(fill.B)),
-				A: dstColor.A,
-			}
-			dst.SetRGBA(x, y, color.RGBA{
-				R: annotationBlendByMask(dstColor.R, multiplied.R, maskAlpha),
-				G: annotationBlendByMask(dstColor.G, multiplied.G, maskAlpha),
-				B: annotationBlendByMask(dstColor.B, multiplied.B, maskAlpha),
-				A: dstColor.A,
-			})
-		}
-	}
-}
-
-func annotationBlendByMask(dst, src, alpha uint8) uint8 {
-	if alpha == 255 {
-		return src
-	}
-	return annotationDiv255(uint32(dst)*uint32(255-alpha) + uint32(src)*uint32(alpha))
-}
-
-func annotationDiv255(x uint32) uint8 {
-	return uint8((x + (x >> 8) + 0x80) >> 8)
-}
-
 func annotationAppendFillColor(b *strings.Builder, c color.RGBA) {
 	fmt.Fprintf(b, "%.5f %.5f %.5f rg\n", float64(c.R)/255, float64(c.G)/255, float64(c.B)/255)
-}
-
-func annotationAppendStrokeColor(b *strings.Builder, c color.RGBA) {
-	fmt.Fprintf(b, "%.5f %.5f %.5f RG\n", float64(c.R)/255, float64(c.G)/255, float64(c.B)/255)
 }
 
 func annotationRect(dict *entity.Dict) ([4]float64, bool) {
@@ -1029,27 +1291,6 @@ func annotationBorderWidth(dict *entity.Dict) float64 {
 	return 1
 }
 
-func annotationColor(dict *entity.Dict, fallback color.RGBA) color.RGBA {
-	values, ok := annotationNumberArray(dict.Get(entity.Name("C")))
-	if !ok {
-		return fallback
-	}
-	switch len(values) {
-	case 1:
-		v := annotationUnitToByte(values[0])
-		return color.RGBA{R: v, G: v, B: v, A: 255}
-	case 3:
-		return color.RGBA{
-			R: annotationUnitToByte(values[0]),
-			G: annotationUnitToByte(values[1]),
-			B: annotationUnitToByte(values[2]),
-			A: 255,
-		}
-	default:
-		return fallback
-	}
-}
-
 func annotationNumberArray(obj entity.Object) ([]float64, bool) {
 	arr, ok := obj.(*entity.Array)
 	if !ok {
@@ -1093,14 +1334,4 @@ func annotationName(obj entity.Object) string {
 		return name.Value()
 	}
 	return ""
-}
-
-func annotationUnitToByte(value float64) uint8 {
-	if value <= 0 {
-		return 0
-	}
-	if value >= 1 {
-		return 255
-	}
-	return uint8(math.Floor(value*255 + 0.5))
 }

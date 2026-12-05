@@ -358,19 +358,7 @@ func (s *Splash) blitMask(scaled *Bitmap, xDest, yDest int, clipRes xpath.ClipRe
 			shape := scaled.data[off]
 			if shape != 0 && (clipRes == xpath.ClipAllInside || clip == nil || clip.Test(dx, dy)) {
 				p.shape = shape
-				if shouldTraceImagePixel(dx, dy) {
-					var c Color
-					if p.pattern != nil {
-						_ = p.pattern.GetColor(dx, dy, &c)
-					} else {
-						c = p.cSrc
-					}
-					traceImagePixelBefore(&p, "blitMask", dx, dy, x, y, c, shape)
-				}
 				p.run(&p)
-				if shouldTraceImagePixel(dx, dy) {
-					traceImagePixelAfter(&p, "blitMask", dx, dy)
-				}
 			} else {
 				s.pipeIncX(&p)
 			}
@@ -424,19 +412,7 @@ func (s *Splash) blitMaskClippedAA(scaled *Bitmap, xDest, yDest int) error {
 					if shape != 0 {
 						p.shape = shape
 						s.pipeSetXY(&p, dx, dy)
-						if shouldTraceImagePixel(dx, dy) {
-							var c Color
-							if p.pattern != nil {
-								_ = p.pattern.GetColor(dx, dy, &c)
-							} else {
-								c = p.cSrc
-							}
-							traceImagePixelBefore(&p, "blitMaskClippedAA", dx, dy, x, y, c, shape)
-						}
 						p.run(&p)
-						if shouldTraceImagePixel(dx, dy) {
-							traceImagePixelAfter(&p, "blitMaskClippedAA", dx, dy)
-						}
 					}
 				}
 			}
@@ -718,19 +694,7 @@ func (s *Splash) arbitraryTransformMask(src ImageMaskSource, srcW, srcH int, mat
 				}
 				p.shape = shape
 				s.pipeSetXY(&p, x, y)
-				if shouldTraceImagePixel(x, y) {
-					var c Color
-					if p.pattern != nil {
-						_ = p.pattern.GetColor(x, y, &c)
-					} else {
-						c = p.cSrc
-					}
-					traceImagePixelBefore(&p, "arbitraryTransformMask", x, y, xx, yy, c, shape)
-				}
 				p.run(&p)
-				if shouldTraceImagePixel(x, y) {
-					traceImagePixelAfter(&p, "arbitraryTransformMask", x, y)
-				}
 			}
 		}
 	}

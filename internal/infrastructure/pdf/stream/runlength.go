@@ -35,6 +35,9 @@ func (d *RunLengthDecoder) Decode(data []byte) ([]byte, error) {
 			if pos+runLen > len(data) {
 				runLen = len(data) - pos
 			}
+			if int64(result.Len()+runLen) > defaultMaxDecompressedBytes {
+				return nil, ErrDecompressedSizeExceeded
+			}
 			result.Write(data[pos : pos+runLen])
 			pos += runLen
 		case b > 128:
@@ -42,6 +45,9 @@ func (d *RunLengthDecoder) Decode(data []byte) ([]byte, error) {
 			runLen := 257 - int(b)
 			if pos >= len(data) {
 				break
+			}
+			if int64(result.Len()+runLen) > defaultMaxDecompressedBytes {
+				return nil, ErrDecompressedSizeExceeded
 			}
 			repeatByte := data[pos]
 			pos++

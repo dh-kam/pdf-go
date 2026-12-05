@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 //nolint:revive,errcheck // Java legacy parity aliases intentionally preserve API shape and best-effort mutation behavior.
 package pdf
 

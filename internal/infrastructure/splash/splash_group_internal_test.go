@@ -361,35 +361,6 @@ func TestGroupCompositeAlpha0GateUsesAncestorBackdrop(t *testing.T) {
 	}
 }
 
-func TestGroupCompositeAlpha0CanBeDisabledForIsolation(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SPLASH_GROUP_ALPHA0_COMPOSITE", "0")
-	s := newGroupSplashRGB(t, 2, 2)
-	parent := s.bitmap
-	for i := range parent.alpha {
-		parent.alpha[i] = 128
-	}
-	if err := s.BeginTransparencyGroup([4]float64{0, 0, 2, 2}, false, false, nil); err != nil {
-		t.Fatalf("Begin outer: %v", err)
-	}
-	outer := s.bitmap
-	if err := s.BeginTransparencyGroup([4]float64{0, 0, 2, 2}, true, false, nil); err != nil {
-		t.Fatalf("Begin inner: %v", err)
-	}
-	inner := s.bitmap
-	inner.data[0], inner.data[1], inner.data[2] = 0, 0, 0
-	inner.alpha[0] = 128
-
-	if err := s.PaintTransparencyGroup(); err != nil {
-		t.Fatalf("Paint inner: %v", err)
-	}
-	if got := outer.data[0]; got != 0 {
-		t.Fatalf("outer R with alpha0 composite disabled = %d, want legacy black", got)
-	}
-	if err := s.EndTransparencyGroup(); err != nil {
-		t.Fatalf("End outer: %v", err)
-	}
-}
-
 func TestSoftMaskNestedIsolatedGroupFreshStateDefault(t *testing.T) {
 	s := newGroupSplashRGB(t, 2, 2)
 	parent := s.bitmap
@@ -436,28 +407,6 @@ func TestSoftMaskNestedIsolatedGroupFreshStateGateCanBeDisabled(t *testing.T) {
 	}
 	if err := s.EndTransparencyGroup(); err != nil {
 		t.Fatalf("End soft-mask parent: %v", err)
-	}
-}
-
-func TestNonIsolatedGroupAlpha0CanBeDisabledForIsolation(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SPLASH_NON_ISOLATED_ALPHA0", "0")
-	s := newGroupSplashRGB(t, 2, 2)
-	parent := s.bitmap
-	for i := range parent.alpha {
-		parent.alpha[i] = 128
-	}
-	if err := s.BeginTransparencyGroup([4]float64{0, 0, 2, 2}, false, false, nil); err != nil {
-		t.Fatalf("Begin: %v", err)
-	}
-	group := s.bitmap
-	if got := group.alpha[0]; got != 128 {
-		t.Fatalf("group alpha should preserve copied backdrop when alpha0 is disabled, got %d", got)
-	}
-	if s.state.inNonIsolatedGroup || s.nonIsoAlpha0 != nil {
-		t.Fatalf("alpha0 backdrop should not be installed when disabled")
-	}
-	if err := s.EndTransparencyGroup(); err != nil {
-		t.Fatalf("End: %v", err)
 	}
 }
 
@@ -737,7 +686,7 @@ func TestGroupBlendMode(t *testing.T) {
 
 // TestGroupPaintUsesRestoredParentBlendMode verifies the Poppler Form group
 // sequence: render group contents with Normal, restore the parent state, then
-// composite with the parent's active blend mode.
+// composite with the parent's active blend mode (set before Begin).
 func TestGroupPaintUsesRestoredParentBlendMode(t *testing.T) {
 	s := newGroupSplashRGB(t, 8, 8)
 	parent := s.bitmap
@@ -749,6 +698,9 @@ func TestGroupPaintUsesRestoredParentBlendMode(t *testing.T) {
 			parent.data[off+2] = 128
 		}
 	}
+	// Parent blend must be active before Begin; post-Begin SetBlendFunc only
+	// mutates the child Splash and is discarded on restore (Poppler-aligned).
+	s.SetBlendFunc(BlendMultiply)
 	if err := s.BeginTransparencyGroup([4]float64{}, true, false, nil); err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
@@ -762,7 +714,6 @@ func TestGroupPaintUsesRestoredParentBlendMode(t *testing.T) {
 			g.alpha[y*g.width+x] = 0xFF
 		}
 	}
-	s.SetBlendFunc(BlendMultiply)
 	if err := s.PaintTransparencyGroup(); err != nil {
 		t.Fatalf("Paint: %v", err)
 	}
@@ -948,5 +899,49 @@ func TestSoftMaskOutOfBounds(t *testing.T) {
 		if parent.data[off] != 0xFF {
 			t.Fatalf("(%d,0): expected untouched white, got R=%d", x, parent.data[off])
 		}
+	}
+}
+
+func TestNonIsolatedKnockoutGroupReplacesPriorChild(t *testing.T) {
+	s := newGroupSplashRGB(t, 2, 2)
+	// Begin non-isolated knockout group (I=false, K=true).
+	if err := s.BeginTransparencyGroup([4]float64{0, 0, 2, 2}, false, true, nil); err != nil {
+		t.Fatalf("Begin knockout group: %v", err)
+	}
+	if len(s.groupStack) != 1 || s.groupStack[0].shape == nil {
+		t.Fatalf("expected non-isolated knockout group to snapshot backdrop shape")
+	}
+	// First child: solid red at alpha 0.5.
+	s.SetFillAlpha(0.5)
+	if err := s.BeginTransparencyGroup([4]float64{0, 0, 2, 2}, false, false, nil); err != nil {
+		t.Fatalf("Begin child 1: %v", err)
+	}
+	child1 := s.bitmap
+	child1.data[0], child1.data[1], child1.data[2] = 255, 0, 0
+	child1.alpha[0] = 255
+	if err := s.PaintTransparencyGroup(); err != nil {
+		t.Fatalf("Paint child 1: %v", err)
+	}
+	if !s.groupStack[0].knockoutActive {
+		t.Fatalf("expected parent knockoutActive after first child painted")
+	}
+
+	// Second child: solid blue at alpha 1.0 knocks out first child.
+	s.SetFillAlpha(1.0)
+	if err := s.BeginTransparencyGroup([4]float64{0, 0, 2, 2}, false, false, nil); err != nil {
+		t.Fatalf("Begin child 2: %v", err)
+	}
+	child2 := s.bitmap
+	child2.data[0], child2.data[1], child2.data[2] = 0, 0, 255
+	child2.alpha[0] = 255
+	if err := s.PaintTransparencyGroup(); err != nil {
+		t.Fatalf("Paint child 2: %v", err)
+	}
+	if err := s.PaintTransparencyGroup(); err != nil {
+		t.Fatalf("Paint knockout group: %v", err)
+	}
+	// Pixel (0,0) should be pure blue (child 2 replaced child 1), not purple.
+	if r, g, b := s.bitmap.data[0], s.bitmap.data[1], s.bitmap.data[2]; r != 0 || g != 0 || b != 255 {
+		t.Fatalf("knockout group pixel=(%d,%d,%d), want (0,0,255)", r, g, b)
 	}
 }

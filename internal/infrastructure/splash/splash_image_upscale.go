@@ -1,0 +1,891 @@
+package splash
+
+import (
+	"math"
+
+	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
+)
+
+func (s *Splash) canDrawYupXupDirect(
+	srcW, srcH, dstW, dstH int,
+	sourceAlpha bool,
+	postTransform postScaleRGBTransform,
+	clipRes xpath.ClipResult,
+	options imageDrawOptions,
+) bool {
+	return s != nil &&
+		s.bitmap != nil &&
+		s.bitmap.mode == ModeRGB8 &&
+		!sourceAlpha &&
+		postTransform == nil &&
+		clipRes == xpath.ClipAllInside &&
+		srcW > 0 &&
+		srcH > 0 &&
+		dstW > 0 &&
+		dstH > 0 &&
+		dstW >= srcW &&
+		dstH >= srcH &&
+		!shouldUseCenterMappedNearestUpscaleForImage(options, srcW, srcH)
+}
+
+func (s *Splash) drawYupXupDirect(
+	src ImageSource,
+	srcW, srcH, dstW, dstH, xDest, yDest int,
+	clipRes xpath.ClipResult,
+) error {
+	xMap := make([]int, dstW)
+	fillNearestUpscaleMap(xMap, srcW, dstW, false, 0)
+	yMap := make([]int, dstH)
+	fillNearestUpscaleMap(yMap, srcH, dstH, false, 0)
+
+	lineBuf := make([]byte, srcW*3)
+	lastSrcY := -1
+	readLine := func(scaledY int) (int, error) {
+		srcY := yMap[scaledY]
+		if srcY == lastSrcY {
+			return srcY, nil
+		}
+		if err := s.readImageRow(src, srcW, lineBuf, nil, srcY); err != nil {
+			return srcY, err
+		}
+		lastSrcY = srcY
+		return srcY, nil
+	}
+	sample := func(x int) Color {
+		off := xMap[x] * 3
+		return Color{lineBuf[off], lineBuf[off+1], lineBuf[off+2]}
+	}
+	return s.blitMappedRGBDirect(dstW, dstH, xDest, yDest, clipRes, readLine, sample, xMap)
+}
+
+func (s *Splash) canDrawYupXupBilinearDirect(
+	srcW, srcH, dstW, dstH int,
+	sourceAlpha bool,
+	postTransform postScaleRGBTransform,
+	clipRes xpath.ClipResult,
+) bool {
+	return s != nil &&
+		s.bitmap != nil &&
+		s.bitmap.mode == ModeRGB8 &&
+		!sourceAlpha &&
+		postTransform == nil &&
+		// The direct blit performs no clip tests at all, so it is only valid
+		// when the destination rect is entirely inside the clip. Partial
+		// clips (e.g. a sub-pixel sliver path clip) must fall through to
+		// scaleImage+blitImage, whose clipped blitters honor path scanners.
+		clipRes == xpath.ClipAllInside &&
+		srcW > 0 &&
+		srcH > 0 &&
+		dstW > 0 &&
+		dstH > 0 &&
+		dstW >= srcW &&
+		dstH >= srcH
+}
+
+func (s *Splash) drawYupXupBilinearDirect(
+	src ImageSource,
+	srcW, srcH, dstW, dstH, xDest, yDest int,
+	options imageDrawOptions,
+) error {
+	const nComps = 3
+	srcBuf := make([]byte, (srcW+1)*nComps)
+	lineBuf1 := make([]byte, dstW*nComps)
+	lineBuf2 := make([]byte, dstW*nComps)
+	// Poppler origin phase (see scaleImageYupXupBilinearWithOptions).
+	expandPlan := newPopplerOriginExpandRowPlan(srcW, dstW)
+
+	yStep := float64(srcH) / float64(dstH)
+	ySrc := 0.0
+	currentSrcRow := -1
+	rowIdx := 0
+
+	if err := s.readImageRow(src, srcW, srcBuf[:srcW*nComps], nil, rowIdx); err != nil {
+		return err
+	}
+	rowIdx++
+	expandRowWithPlan(srcBuf, lineBuf2, nComps, expandPlan)
+
+	alphaIn := byte(Round(s.state.fillAlpha * 255))
+	p := imagePipePool.Get().(*pipe)
+	s.pipeInit(p, xDest, yDest, nil, &Color{}, alphaIn, false, false)
+	defer func() {
+		*p = pipe{}
+		imagePipePool.Put(p)
+	}()
+
+	for y := 0; y < dstH; y++ {
+		ySrcClamped := ySrc
+		if ySrcClamped < 0 {
+			ySrcClamped = 0
+		}
+		yInt, yFrac := math.Modf(ySrcClamped)
+		for int(yInt) > currentSrcRow {
+			currentSrcRow++
+			copy(lineBuf1, lineBuf2)
+			if currentSrcRow < srcH-1 {
+				if err := s.readImageRow(src, srcW, srcBuf[:srcW*nComps], nil, rowIdx); err != nil {
+					return err
+				}
+				rowIdx++
+				expandRowWithPlan(srcBuf, lineBuf2, nComps, expandPlan)
+			}
+		}
+
+		yWeight0 := 1.0 - yFrac
+		s.pipeSetXY(p, xDest, yDest+y)
+		srcOff := 0
+		for x := 0; x < dstW; x++ {
+			c := Color{
+				byte(float64(lineBuf1[srcOff])*yWeight0 + float64(lineBuf2[srcOff])*yFrac),
+				byte(float64(lineBuf1[srcOff+1])*yWeight0 + float64(lineBuf2[srcOff+1])*yFrac),
+				byte(float64(lineBuf1[srcOff+2])*yWeight0 + float64(lineBuf2[srcOff+2])*yFrac),
+			}
+			p.cSrc = c
+			p.run(p)
+			srcOff += nComps
+		}
+		ySrc += yStep
+	}
+	return nil
+}
+
+func (s *Splash) blitMappedRGBDirect(
+	dstW, dstH, xDest, yDest int,
+	clipRes xpath.ClipResult,
+	readLine func(int) (int, error),
+	sample func(int) Color,
+	xMap []int,
+) error {
+	x0, y0 := 0, 0
+	x1, y1 := dstW, dstH
+	clip, _ := s.state.clip.(*xpath.Clip)
+	if clipRes != xpath.ClipAllInside {
+		if clip != nil && clip.HasPathClip() {
+			x0, x1 = dstW, dstW
+			y0, y1 = dstH, dstH
+		} else if clip != nil {
+			clipXMin, clipYMin, clipXMax, clipYMax := clip.Bounds()
+			if t := Ceil(clipXMin) - xDest; t > x0 {
+				x0 = t
+			}
+			if t := Ceil(clipYMin) - yDest; t > y0 {
+				y0 = t
+			}
+			if t := Floor(clipXMax) - xDest; t < x1 {
+				x1 = t
+			}
+			if t := Floor(clipYMax) - yDest; t < y1 {
+				y1 = t
+			}
+		} else {
+			if t := -xDest; t > x0 {
+				x0 = t
+			}
+			if t := -yDest; t > y0 {
+				y0 = t
+			}
+			if t := s.bitmap.width - xDest; t < x1 {
+				x1 = t
+			}
+			if t := s.bitmap.height - yDest; t < y1 {
+				y1 = t
+			}
+		}
+	}
+	if x0 > x1 {
+		x1 = x0
+	}
+	if y0 > y1 {
+		y1 = y0
+	}
+
+	if x0 < x1 && y0 < y1 {
+		if err := s.blitCenterMappedNearestDirectRect(x0, y0, x1, y1, xDest, yDest, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+
+	if clipRes == xpath.ClipAllInside {
+		return nil
+	}
+	if y0 > 0 {
+		if err := s.blitCenterMappedNearestDirectClipped(0, 0, xDest, yDest, dstW, y0, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	if y1 < dstH {
+		if err := s.blitCenterMappedNearestDirectClipped(0, y1, xDest, yDest+y1, dstW, dstH-y1, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	if x0 > 0 && y0 < y1 {
+		if err := s.blitCenterMappedNearestDirectClipped(0, y0, xDest, yDest+y0, x0, y1-y0, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	if x1 < dstW && y0 < y1 {
+		if err := s.blitCenterMappedNearestDirectClipped(x1, y0, xDest+x1, yDest+y0, dstW-x1, y1-y0, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scaleImageYupXup — both grow nearest/box (Splash.cc:4542).
+func (s *Splash) scaleImageYupXup(src ImageSource, srcW, srcH, dstW, dstH int, dest *Bitmap) error {
+	nComps := nCompsForMode(s.bitmap.mode)
+	hasAlpha := dest.alpha != nil
+	bpp := bytesPerPixel(dest.mode)
+
+	yp := dstH / srcH
+	yq := dstH % srcH
+	xp := dstW / srcW
+	xq := dstW % srcW
+
+	buffers := acquireImageScaleBuffers(srcW*nComps, 0, 0)
+	defer releaseImageScaleBuffers(buffers)
+	lineBuf := buffers.line
+	var alphaLine []byte
+	if hasAlpha {
+		alphaLine = make([]byte, srcW)
+	}
+
+	yt := 0
+	destRowBase := 0
+	destAlphaRowBase := 0
+	for y := 0; y < srcH; y++ {
+		var yStep int
+		yt += yq
+		if yt >= srcH {
+			yt -= srcH
+			yStep = yp + 1
+		} else {
+			yStep = yp
+		}
+		if err := s.readImageRow(src, srcW, lineBuf, alphaLine, y); err != nil {
+			return err
+		}
+
+		xt := 0
+		xx := 0
+		for x := 0; x < srcW; x++ {
+			var xStep int
+			xt += xq
+			if xt >= srcW {
+				xt -= srcW
+				xStep = xp + 1
+			} else {
+				xStep = xp
+			}
+			var pix [splashMaxColorComps]uint32
+			for c := 0; c < nComps; c++ {
+				pix[c] = uint32(lineBuf[x*nComps+c])
+			}
+			for i := 0; i < yStep; i++ {
+				for j := 0; j < xStep; j++ {
+					off := destRowBase + (i*dstW+xx+j)*bpp
+					writePixel(dest.data, off, dest.mode, pix[:])
+				}
+			}
+			if hasAlpha {
+				a := alphaLine[x]
+				for i := 0; i < yStep; i++ {
+					for j := 0; j < xStep; j++ {
+						dest.alpha[destAlphaRowBase+i*dstW+xx+j] = a
+					}
+				}
+			}
+			xx += xStep
+		}
+		destRowBase += yStep * dstW * bpp
+		if hasAlpha {
+			destAlphaRowBase += yStep * dstW
+		}
+	}
+	return nil
+}
+
+func (s *Splash) scaleImageYupXupWithOptions(src ImageSource, srcW, srcH, dstW, dstH int, dest *Bitmap, options imageDrawOptions) error {
+	if shouldUseCenterMappedNearestUpscaleForImage(options, srcW, srcH) {
+		return s.scaleImageYupXupCenterMapped(src, srcW, srcH, dstW, dstH, dest)
+	}
+	return s.scaleImageYupXup(src, srcW, srcH, dstW, dstH, dest)
+}
+
+func shouldUseCenterMappedNearestUpscaleForImage(options imageDrawOptions, srcW, srcH int) bool {
+	if !options.centerMappedNearestUpscale {
+		return false
+	}
+	return srcW >= 300 && srcH >= 200
+}
+
+func (s *Splash) canDrawCenterMappedNearestDirect(srcW, srcH, dstW, dstH int, sourceAlpha bool, options imageDrawOptions, clipRes xpath.ClipResult) bool {
+	return s != nil &&
+		s.bitmap != nil &&
+		s.bitmap.mode == ModeRGB8 &&
+		!sourceAlpha &&
+		clipRes != xpath.ClipAllOutside &&
+		dstW >= srcW &&
+		dstH >= srcH &&
+		shouldUseCenterMappedNearestUpscaleForImage(options, srcW, srcH) &&
+		!isImageInterpolationRequiredWithOptions(srcW, srcH, dstW, dstH, false, shouldDisableRequiredInterpolationForImage(options, srcW, srcH))
+}
+
+func (s *Splash) drawCenterMappedNearestDirect(
+	src ImageSource,
+	srcW, srcH, dstW, dstH, xDest, yDest int,
+	clipRes xpath.ClipResult,
+	postTransform postScaleRGBTransform,
+) error {
+	if dstW <= 0 || dstH <= 0 || srcW <= 0 || srcH <= 0 {
+		return ErrZeroImage
+	}
+	lineBuf := make([]byte, srcW*3)
+	xMap := make([]int, dstW)
+	fillNearestUpscaleMap(xMap, srcW, dstW, true, 0)
+
+	lastSrcY := -1
+	readLine := func(y int) (int, error) {
+		srcY := centerMappedNearestSourceIndex(y, srcH, dstH)
+		if srcY != lastSrcY {
+			if err := s.readImageRow(src, srcW, lineBuf, nil, srcY); err != nil {
+				return srcY, err
+			}
+			lastSrcY = srcY
+		}
+		return srcY, nil
+	}
+	sample := func(x int) Color {
+		srcOff := xMap[x] * 3
+		c := Color{lineBuf[srcOff], lineBuf[srcOff+1], lineBuf[srcOff+2]}
+		if postTransform != nil {
+			c[0], c[1], c[2] = postTransform(c[0], c[1], c[2])
+		}
+		return c
+	}
+
+	x0, y0 := 0, 0
+	x1, y1 := dstW, dstH
+	clip, _ := s.state.clip.(*xpath.Clip)
+	if clipRes != xpath.ClipAllInside {
+		if clip != nil && clip.HasPathClip() {
+			x0, x1 = dstW, dstW
+			y0, y1 = dstH, dstH
+		} else if clip != nil {
+			clipXMin, clipYMin, clipXMax, clipYMax := clip.Bounds()
+			if t := Ceil(clipXMin) - xDest; t > x0 {
+				x0 = t
+			}
+			if t := Ceil(clipYMin) - yDest; t > y0 {
+				y0 = t
+			}
+			if t := Floor(clipXMax) - xDest; t < x1 {
+				x1 = t
+			}
+			if t := Floor(clipYMax) - yDest; t < y1 {
+				y1 = t
+			}
+		} else {
+			if t := -xDest; t > x0 {
+				x0 = t
+			}
+			if t := -yDest; t > y0 {
+				y0 = t
+			}
+			if t := s.bitmap.width - xDest; t < x1 {
+				x1 = t
+			}
+			if t := s.bitmap.height - yDest; t < y1 {
+				y1 = t
+			}
+		}
+	}
+	if x0 > x1 {
+		x1 = x0
+	}
+	if y0 > y1 {
+		y1 = y0
+	}
+
+	if x0 < x1 && y0 < y1 {
+		if err := s.blitCenterMappedNearestDirectRect(x0, y0, x1, y1, xDest, yDest, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+
+	if clipRes == xpath.ClipAllInside {
+		return nil
+	}
+	if y0 > 0 {
+		if err := s.blitCenterMappedNearestDirectClipped(0, 0, xDest, yDest, dstW, y0, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	if y1 < dstH {
+		if err := s.blitCenterMappedNearestDirectClipped(0, y1, xDest, yDest+y1, dstW, dstH-y1, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	if x0 > 0 && y0 < y1 {
+		if err := s.blitCenterMappedNearestDirectClipped(0, y0, xDest, yDest+y0, x0, y1-y0, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	if x1 < dstW && y0 < y1 {
+		if err := s.blitCenterMappedNearestDirectClipped(x1, y0, xDest+x1, yDest+y0, dstW-x1, y1-y0, readLine, sample, xMap); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Splash) blitCenterMappedNearestDirectRect(
+	x0, y0, x1, y1, xDest, yDest int,
+	readLine func(int) (int, error),
+	sample func(int) Color,
+	xMap []int,
+) error {
+	alphaIn := byte(Round(s.state.fillAlpha * 255))
+	p := imagePipePool.Get().(*pipe)
+	s.pipeInit(p, xDest+x0, yDest+y0, nil, &Color{}, alphaIn, false, false)
+	for y := y0; y < y1; y++ {
+		if _, err := readLine(y); err != nil {
+			*p = pipe{}
+			imagePipePool.Put(p)
+			return err
+		}
+		s.pipeSetXY(p, xDest+x0, yDest+y)
+		for x := x0; x < x1; x++ {
+			c := sample(x)
+			p.cSrc = c
+			p.run(p)
+		}
+	}
+	*p = pipe{}
+	imagePipePool.Put(p)
+	return nil
+}
+
+func (s *Splash) blitCenterMappedNearestDirectClipped(
+	xSrc, ySrc, xDest, yDest, w, h int,
+	readLine func(int) (int, error),
+	sample func(int) Color,
+	xMap []int,
+) error {
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	if s.vectorAA {
+		return s.blitCenterMappedNearestDirectClippedAA(xSrc, ySrc, xDest, yDest, w, h, readLine, sample, xMap)
+	}
+	return s.blitCenterMappedNearestDirectClippedNoAA(xSrc, ySrc, xDest, yDest, w, h, readLine, sample, xMap)
+}
+
+func (s *Splash) blitCenterMappedNearestDirectClippedAA(
+	xSrc, ySrc, xDest, yDest, w, h int,
+	readLine func(int) (int, error),
+	sample func(int) Color,
+	xMap []int,
+) error {
+	clip, _ := s.state.clip.(*xpath.Clip)
+	if clip == nil {
+		return nil
+	}
+	_, clipYMin, _, clipYMax := clip.IntBounds()
+	alphaIn := byte(Round(s.state.fillAlpha * 255))
+	var p pipe
+	s.pipeInit(&p, xDest, yDest, nil, &Color{}, alphaIn, true, false)
+
+	rowSize := (s.bitmap.width*splashAASize + 7) >> 3
+	aaLen := rowSize * splashAASize
+	if len(s.aaBuf) < aaLen {
+		s.aaBuf = make([]byte, aaLen)
+	}
+
+	for y := 0; y < h; y++ {
+		scaledY := ySrc + y
+		dy := yDest + y
+		if dy < clipYMin || dy > clipYMax || dy < 0 || dy >= s.bitmap.height {
+			continue
+		}
+		if _, err := readLine(scaledY); err != nil {
+			return err
+		}
+		fillBitmapBytes(s.aaBuf[:aaLen], 0xff)
+		_, _ = clip.ClipAALineFullWidth(dy, s.aaBuf, 0, s.bitmap.width-1, s.bitmap.width)
+
+		for x := 0; x < w; x++ {
+			scaledX := xSrc + x
+			dx := xDest + x
+			if dx < 0 || dx >= s.bitmap.width {
+				continue
+			}
+			t := s.aaCoverageAt(dx, rowSize)
+			if t == 0 {
+				continue
+			}
+			shape := byte(s.aaGamma[t])
+			if shape == 0 {
+				continue
+			}
+			c := sample(scaledX)
+			p.cSrc = c
+			p.shape = shape
+			s.pipeSetXY(&p, dx, dy)
+			p.run(&p)
+		}
+	}
+	return nil
+}
+
+func (s *Splash) blitCenterMappedNearestDirectClippedNoAA(
+	xSrc, ySrc, xDest, yDest, w, h int,
+	readLine func(int) (int, error),
+	sample func(int) Color,
+	xMap []int,
+) error {
+	clip, _ := s.state.clip.(*xpath.Clip)
+	if clip == nil {
+		return nil
+	}
+	alphaIn := byte(Round(s.state.fillAlpha * 255))
+	var p pipe
+	s.pipeInit(&p, xDest, yDest, nil, &Color{}, alphaIn, false, false)
+	for y := 0; y < h; y++ {
+		scaledY := ySrc + y
+		dy := yDest + y
+		if dy < 0 || dy >= s.bitmap.height {
+			continue
+		}
+		if _, err := readLine(scaledY); err != nil {
+			return err
+		}
+		for x := 0; x < w; x++ {
+			scaledX := xSrc + x
+			dx := xDest + x
+			if dx < 0 || dx >= s.bitmap.width || !clip.Test(dx, dy) {
+				continue
+			}
+			c := sample(scaledX)
+			p.cSrc = c
+			s.pipeSetXY(&p, dx, dy)
+			p.run(&p)
+		}
+	}
+	return nil
+}
+
+func (s *Splash) scaleImageYupXupCenterMapped(src ImageSource, srcW, srcH, dstW, dstH int, dest *Bitmap) error {
+	return s.scaleImageYupXupMapped(src, srcW, srcH, dstW, dstH, dest, true, true, 0)
+}
+
+func (s *Splash) scaleImageYupXupMapped(src ImageSource, srcW, srcH, dstW, dstH int, dest *Bitmap, centerX, centerY bool, yDelta int) error {
+	nComps := nCompsForMode(s.bitmap.mode)
+	hasAlpha := dest.alpha != nil
+	bpp := bytesPerPixel(dest.mode)
+	buffers := acquireImageScaleBuffers(srcW*nComps, 0, 0)
+	defer releaseImageScaleBuffers(buffers)
+	lineBuf := buffers.line
+	var alphaLine []byte
+	if hasAlpha {
+		alphaLine = make([]byte, srcW)
+	}
+	xMap := make([]int, dstW)
+	fillNearestUpscaleMap(xMap, srcW, dstW, centerX, 0)
+	yMap := make([]int, dstH)
+	fillNearestUpscaleMap(yMap, srcH, dstH, centerY, yDelta)
+	lastSrcY := -1
+	for y := 0; y < dstH; y++ {
+		srcY := yMap[y]
+		if srcY != lastSrcY {
+			if err := s.readImageRow(src, srcW, lineBuf, alphaLine, srcY); err != nil {
+				return err
+			}
+			lastSrcY = srcY
+		}
+		destOff := y * dstW * bpp
+		destAlphaOff := y * dstW
+		for x := 0; x < dstW; x++ {
+			srcX := xMap[x]
+			var pix [splashMaxColorComps]uint32
+			for c := 0; c < nComps; c++ {
+				pix[c] = uint32(lineBuf[srcX*nComps+c])
+			}
+			writePixel(dest.data, destOff, dest.mode, pix[:])
+			destOff += bpp
+			if hasAlpha {
+				dest.alpha[destAlphaOff] = alphaLine[srcX]
+				destAlphaOff++
+			}
+		}
+	}
+	return nil
+}
+
+func fillNearestUpscaleMap(dstToSrc []int, srcSize, dstSize int, center bool, delta int) {
+	if len(dstToSrc) == 0 {
+		return
+	}
+	if center {
+		for dst := range dstToSrc {
+			src := centerMappedNearestSourceIndex(dst, srcSize, dstSize) + delta
+			if src < 0 {
+				src = 0
+			} else if src >= srcSize {
+				src = srcSize - 1
+			}
+			dstToSrc[dst] = src
+		}
+		return
+	}
+	if srcSize <= 0 {
+		for dst := range dstToSrc {
+			dstToSrc[dst] = 0
+		}
+		return
+	}
+	xp := dstSize / srcSize
+	xq := dstSize % srcSize
+	xt := 0
+	dst := 0
+	for src := 0; src < srcSize && dst < len(dstToSrc); src++ {
+		step := xp
+		xt += xq
+		if xt >= srcSize {
+			xt -= srcSize
+			step++
+		}
+		for i := 0; i < step && dst < len(dstToSrc); i++ {
+			v := src + delta
+			if v < 0 {
+				v = 0
+			} else if v >= srcSize {
+				v = srcSize - 1
+			}
+			dstToSrc[dst] = v
+			dst++
+		}
+	}
+	for dst < len(dstToSrc) {
+		dstToSrc[dst] = srcSize - 1
+		dst++
+	}
+}
+
+func centerMappedNearestSourceIndex(dst, srcSize, dstSize int) int {
+	if srcSize <= 1 || dstSize <= 1 {
+		return 0
+	}
+	src := ((2*dst + 1) * srcSize) / (2 * dstSize)
+	if src < 0 {
+		return 0
+	}
+	if src >= srcSize {
+		return srcSize - 1
+	}
+	return src
+}
+
+// expandRow expands one srcWidth row to scaledWidth via linear interpolation
+// (Splash.cc:4697). srcBuf must have one extra pixel of slack at index srcWidth.
+func expandRow(srcBuf, dstBuf []byte, srcWidth, scaledWidth, nComps int) {
+	expandRowWithPlan(srcBuf, dstBuf, nComps, newExpandRowPlan(srcWidth, scaledWidth))
+}
+
+type expandRowPlan struct {
+	srcWidth    int
+	scaledWidth int
+	srcIndex    []int
+	frac        []float64
+}
+
+func newExpandRowPlan(srcWidth, scaledWidth int) expandRowPlan {
+	if srcWidth == 0 || scaledWidth == 0 {
+		return expandRowPlan{}
+	}
+	xStep := float64(srcWidth) / float64(scaledWidth)
+	return newExpandRowPlanWithStart(srcWidth, scaledWidth, 0.5*xStep-0.5)
+}
+
+func newPopplerOriginExpandRowPlan(srcWidth, scaledWidth int) expandRowPlan {
+	return newExpandRowPlanWithStart(srcWidth, scaledWidth, 0)
+}
+
+func newExpandRowPlanWithStart(srcWidth, scaledWidth int, xSrc float64) expandRowPlan {
+	if srcWidth == 0 || scaledWidth == 0 {
+		return expandRowPlan{}
+	}
+	xStep := float64(srcWidth) / float64(scaledWidth)
+	plan := expandRowPlan{
+		srcWidth:    srcWidth,
+		scaledWidth: scaledWidth,
+		srcIndex:    make([]int, scaledWidth),
+		frac:        make([]float64, scaledWidth),
+	}
+	for x := 0; x < scaledWidth; x++ {
+		xSrcClamped := xSrc
+		if xSrcClamped < 0 {
+			xSrcClamped = 0
+		}
+		xInt, xFrac := math.Modf(xSrcClamped)
+		plan.srcIndex[x] = int(xInt)
+		plan.frac[x] = xFrac
+		xSrc += xStep
+	}
+	return plan
+}
+
+func expandRowWithPlan(srcBuf, dstBuf []byte, nComps int, plan expandRowPlan) {
+	srcWidth := plan.srcWidth
+	scaledWidth := plan.scaledWidth
+	if srcWidth == 0 || scaledWidth == 0 {
+		return
+	}
+	// pad slot equal to last pixel (Splash.cc:4707).
+	for i := 0; i < nComps; i++ {
+		srcBuf[srcWidth*nComps+i] = srcBuf[(srcWidth-1)*nComps+i]
+	}
+	for x := 0; x < scaledWidth; x++ {
+		xFrac := plan.frac[x]
+		xWeight0 := 1.0 - xFrac
+		p := plan.srcIndex[x]
+		srcOff := nComps * p
+		dstOff := nComps * x
+		switch nComps {
+		case 1:
+			a := float64(srcBuf[srcOff])
+			b := float64(srcBuf[srcOff+1])
+			dstBuf[dstOff] = byte(a*xWeight0 + b*xFrac)
+		case 3:
+			nextOff := srcOff + 3
+			a := float64(srcBuf[srcOff])
+			b := float64(srcBuf[nextOff])
+			dstBuf[dstOff] = byte(a*xWeight0 + b*xFrac)
+			a = float64(srcBuf[srcOff+1])
+			b = float64(srcBuf[nextOff+1])
+			dstBuf[dstOff+1] = byte(a*xWeight0 + b*xFrac)
+			a = float64(srcBuf[srcOff+2])
+			b = float64(srcBuf[nextOff+2])
+			dstBuf[dstOff+2] = byte(a*xWeight0 + b*xFrac)
+		default:
+			nextOff := srcOff + nComps
+			for c := 0; c < nComps; c++ {
+				a := float64(srcBuf[srcOff+c])
+				b := float64(srcBuf[nextOff+c])
+				dstBuf[dstOff+c] = byte(a*xWeight0 + b*xFrac)
+			}
+		}
+	}
+}
+
+// scaleImageYupXupBilinear — both grow with bilinear interpolation (Splash.cc:4722).
+//
+// CRITICAL last-row clamp: when currentSrcRow reaches srcH-1 the kernel must
+// NOT read another row past the source. lineBuf2 retains the previous (last
+// valid) data, providing the row of "padding" the interpolation needs. This
+// matches Splash.cc:4771 and is required by memory bilinear_lastrow_clamp_2026_04_26.
+func (s *Splash) scaleImageYupXupBilinear(src ImageSource, srcW, srcH, dstW, dstH int, dest *Bitmap) error {
+	return s.scaleImageYupXupBilinearWithOptions(src, srcW, srcH, dstW, dstH, dest, imageDrawOptions{})
+}
+
+func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH, dstW, dstH int, dest *Bitmap, options imageDrawOptions) error {
+	if srcW < 1 || srcH < 1 {
+		return ErrZeroImage
+	}
+	nComps := nCompsForMode(s.bitmap.mode)
+	hasAlpha := dest.alpha != nil
+	bpp := bytesPerPixel(dest.mode)
+
+	srcBuf := make([]byte, (srcW+1)*nComps)
+	lineBuf1 := make([]byte, dstW*nComps)
+	lineBuf2 := make([]byte, dstW*nComps)
+	var alphaSrcBuf, alphaLineBuf1, alphaLineBuf2 []byte
+	if hasAlpha {
+		alphaSrcBuf = make([]byte, srcW+1)
+		alphaLineBuf1 = make([]byte, dstW)
+		alphaLineBuf2 = make([]byte, dstW)
+	}
+	// Poppler's scaleImageYupXupBilinear uses origin phase (Splash.cc:4700/4747:
+	// xSrc=0, ySrc=0). Center phase (0.5*step-0.5) diverges for non-trivial
+	// scales, so origin phase is the unconditional default.
+	expandPlan := newPopplerOriginExpandRowPlan(srcW, dstW)
+
+	yStep := float64(srcH) / float64(dstH)
+	ySrc := 0.0
+	currentSrcRow := -1
+	rowIdx := 0
+
+	if err := s.readImageRow(src, srcW, srcBuf[:srcW*nComps], alphaSrcBuf, rowIdx); err != nil {
+		return err
+	}
+	rowIdx++
+	expandRowWithPlan(srcBuf, lineBuf2, nComps, expandPlan)
+	if hasAlpha {
+		expandRowWithPlan(alphaSrcBuf, alphaLineBuf2, 1, expandPlan)
+	}
+
+	for y := 0; y < dstH; y++ {
+		ySrcClamped := ySrc
+		if ySrcClamped < 0 {
+			ySrcClamped = 0
+		}
+		yInt, yFrac := math.Modf(ySrcClamped)
+		for int(yInt) > currentSrcRow {
+			currentSrcRow++
+			// promote line2 → line1
+			copy(lineBuf1, lineBuf2)
+			if hasAlpha {
+				copy(alphaLineBuf1, alphaLineBuf2)
+			}
+			// last-row clamp: only fetch the next row if we are not yet at the
+			// final source row. Otherwise lineBuf2 keeps its current values
+			// (= lineBuf1 after the copy above), giving a clamp-to-last-row
+			// pad. Splash.cc:4771; memory bilinear_lastrow_clamp_2026_04_26.
+			if currentSrcRow < srcH-1 {
+				if err := s.readImageRow(src, srcW, srcBuf[:srcW*nComps], alphaSrcBuf, rowIdx); err != nil {
+					return err
+				}
+				rowIdx++
+				expandRowWithPlan(srcBuf, lineBuf2, nComps, expandPlan)
+				if hasAlpha {
+					expandRowWithPlan(alphaSrcBuf, alphaLineBuf2, 1, expandPlan)
+				}
+			}
+		}
+
+		yWeight0 := 1.0 - yFrac
+		if dest.mode == ModeRGB8 {
+			dstOff := y * dstW * 3
+			for x := 0; x < dstW; x++ {
+				srcOff := x * 3
+				dest.data[dstOff] = byte(float64(lineBuf1[srcOff])*yWeight0 + float64(lineBuf2[srcOff])*yFrac)
+				dest.data[dstOff+1] = byte(float64(lineBuf1[srcOff+1])*yWeight0 + float64(lineBuf2[srcOff+1])*yFrac)
+				dest.data[dstOff+2] = byte(float64(lineBuf1[srcOff+2])*yWeight0 + float64(lineBuf2[srcOff+2])*yFrac)
+				if hasAlpha {
+					a := float64(alphaLineBuf1[x])
+					b := float64(alphaLineBuf2[x])
+					dest.alpha[y*dstW+x] = byte(a*yWeight0 + b*yFrac)
+				}
+				dstOff += 3
+			}
+		} else {
+			for x := 0; x < dstW; x++ {
+				var pix [splashMaxColorComps]uint32
+				for i := 0; i < nComps; i++ {
+					a := float64(lineBuf1[x*nComps+i])
+					b := float64(lineBuf2[x*nComps+i])
+					pix[i] = uint32(byte(a*yWeight0 + b*yFrac))
+				}
+				off := (y*dstW + x) * bpp
+				writePixel(dest.data, off, dest.mode, pix[:])
+				if hasAlpha {
+					a := float64(alphaLineBuf1[x])
+					b := float64(alphaLineBuf2[x])
+					dest.alpha[y*dstW+x] = byte(a*yWeight0 + b*yFrac)
+				}
+			}
+		}
+		ySrc += yStep
+	}
+	return nil
+}

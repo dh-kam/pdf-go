@@ -381,6 +381,21 @@ func TestDict(t *testing.T) {
 
 		assert.Equal(t, "999", result.String())
 	})
+
+	t.Run("Set overwrites opposite leading-slash key convention", func(t *testing.T) {
+		dict := NewDict()
+		dict.Set(Name("/Matrix"), NewInteger(1))
+		dict.Set(Name("Matrix"), NewInteger(2))
+
+		assert.Equal(t, 1, dict.Len())
+		assert.Equal(t, "2", dict.Get(Name("/Matrix")).String())
+		assert.Equal(t, "2", dict.Get(Name("Matrix")).String())
+
+		dict.Set(Name("/Matrix"), NewInteger(3))
+		assert.Equal(t, 1, dict.Len())
+		assert.Equal(t, "3", dict.Get(Name("Matrix")).String())
+		assert.Equal(t, "3", dict.Get(Name("/Matrix")).String())
+	})
 }
 
 // TestStream tests the Stream type.

@@ -205,7 +205,6 @@ func TestApplyAnnotationMultiplyMaskCanvasUsesAnnotationAlphaMask(t *testing.T) 
 }
 
 func TestApplyAnnotationMultiplyMaskCanvasUpdatesTransparentPageAlpha(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SPLASH_TRANSPARENT_PAGE_ALPHA", "1")
 	c := newTestBackend(t, 2, 1)
 	mask, ok := c.NewAnnotationMaskCanvas(c.Bounds(), 1).(*splashCanvas)
 	if !ok {
@@ -859,20 +858,6 @@ func TestQuantizeType3GlyphOriginFloorsCacheablePlacementByDefault(t *testing.T)
 	}
 }
 
-func TestQuantizeType3GlyphOriginRawDebugMode(t *testing.T) {
-	t.Setenv("PDF_DEBUG_TYPE3_GLYPH_ORIGIN_MODE", "raw")
-	c := newTestBackend(t, 10, 17)
-	c.SetPageYOriginPx(1753.9375)
-
-	x, y := c.QuantizeType3GlyphOrigin(330.747, 1169.4335)
-	if x != 330.747 {
-		t.Fatalf("raw Type3 x = %v, want 330.747", x)
-	}
-	if y != 1169.4335 {
-		t.Fatalf("raw Type3 y = %v, want 1169.4335", y)
-	}
-}
-
 func TestType3GlyphCacheRectangleAddsPopplerMaskFringe(t *testing.T) {
 	c := newTestBackend(t, 12, 14)
 	c.SetFillColor(color.Black)
@@ -896,6 +881,59 @@ func TestType3GlyphCacheRectangleAddsPopplerMaskFringe(t *testing.T) {
 	assertRGB(6, 5, 251)
 	assertRGB(6, 10, 251)
 	assertRGB(1, 6, 255)
+}
+
+func TestType3NonCachedGlyphKeepsPageStrokeAdjust(t *testing.T) {
+	c := newTestBackend(t, 12, 14)
+	c.SetFillColor(color.Black)
+	c.s.SetStrokeAdjust(true)
+	c.BeginType3Glyph()
+	c.Rectangle(2, 4, 4, 4)
+	c.Fill()
+	c.EndType3Glyph()
+
+	img := c.Image().(*image.RGBA)
+	// With strokeAdjust preserved (Poppler SplashOutputDev::type3D0 renders
+	// directly onto the page Splash), an integer-aligned rectangle has no
+	// unhinted AA fringe outside its [2..5] x [6..9] bounds.
+	if got := img.RGBAAt(6, 6); got.R != 255 || got.G != 255 || got.B != 255 {
+		t.Fatalf("pixel(6,6) = %v, want white (255,255,255)", got)
+	}
+	if got := img.RGBAAt(2, 10); got.R != 255 || got.G != 255 || got.B != 255 {
+		t.Fatalf("pixel(2,10) = %v, want white (255,255,255)", got)
+	}
+	if got := img.RGBAAt(2, 6); got.R != 0 || got.G != 0 || got.B != 0 {
+		t.Fatalf("pixel(2,6) = %v, want black (0,0,0)", got)
+	}
+}
+
+func TestCurrentClipBBoxYUpFractionalPageYOriginMatchesPopplerDeviceFloorCeil(t *testing.T) {
+	// Mirrors 11_axial_grad_h.pdf at 200 DPI: MediaBox height=60pt ->
+	// pageYOriginPx = 60 * 200/72 = 166.66666666666666, clip y in [55.5556, 111.1111].
+	c := newTestBackend(t, 278, 167)
+	yOrigin := 60.0 * 200.0 / 72.0
+	c.SetPageYOriginPx(yOrigin)
+	clipPath := xpath.NewPath()
+	_ = clipPath.MoveTo(27.77777777777778, 55.55555555555556)
+	_ = clipPath.LineTo(250.0, 55.55555555555556)
+	_ = clipPath.LineTo(250.0, 111.11111111111111)
+	_ = clipPath.LineTo(27.77777777777778, 111.11111111111111)
+	_ = clipPath.Close(false)
+	if err := c.s.ClipToPath(clipPath, false); err != nil {
+		t.Fatalf("ClipToPath: %v", err)
+	}
+
+	bbox, ok := c.CurrentClipBBox()
+	if !ok {
+		t.Fatal("CurrentClipBBox returned !ok")
+	}
+	// Flipping the returned y-up bbox back by yOrigin must recover exact
+	// device-space [floor(yMin)=55, ceil(yMax)=112], not 111.6667.
+	gotDevYMin := yOrigin - bbox[3]
+	gotDevYMax := yOrigin - bbox[1]
+	if math.Abs(gotDevYMin-55.0) > 1e-9 || math.Abs(gotDevYMax-112.0) > 1e-9 {
+		t.Fatalf("flipped CurrentClipBBox Y = [%v, %v], want [55, 112] (bbox=%v)", gotDevYMin, gotDevYMax, bbox)
+	}
 }
 
 // linearShadingFunction implements entity.Function as a linear ramp

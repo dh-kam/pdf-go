@@ -80,6 +80,30 @@ func (f *Font) GlyphName(glyph uint32) string {
 	return fmt.Sprintf("glyph%d", glyph)
 }
 
+// GlyphIDByName resolves an Adobe glyph name to a TrueType glyph ID following
+// upstream Poppler Gfx8BitFont::getCodeToGIDMap (GfxFont.cc:1569-1652):
+// uses Unicode cmap (platform 3/1 or 0) via the Adobe Glyph List when present,
+// otherwise maps through MacRomanEncoding onto a MacRoman (1,0) cmap.
+func (f *Font) GlyphIDByName(name string) (uint32, bool) {
+	if f == nil || f.file == nil || name == "" {
+		return 0, false
+	}
+	if f.file.HasUnicodeCmap() {
+		if u, ok := glyphNameToUnicode(name); ok {
+			if gid, found := f.file.UnicodeToGlyph(u); found {
+				return uint32(gid), true
+			}
+		}
+		return 0, false
+	}
+	if macCode, ok := macRomanGlyphNameToCode[name]; ok {
+		if gid, found := f.file.MacRomanToGlyph(macCode); found {
+			return uint32(gid), true
+		}
+	}
+	return 0, false
+}
+
 // GetGlyphWidth returns the width of a glyph in font units.
 func (f *Font) GetGlyphWidth(glyph uint32) (float64, error) {
 	width, err := f.file.GetGlyphWidth(uint16(glyph))

@@ -784,6 +784,8 @@ func parseType1LenIV(data []byte) int {
 	}
 }
 
+const maxType1Subrs = 65536
+
 func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 	start := findToken(data, "/Subrs")
 	if start < 0 {
@@ -797,8 +799,11 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 	}
 
 	count, err := strconv.Atoi(countToken)
-	if err != nil {
+	if err != nil || count < 0 {
 		count = 0
+	}
+	if count > maxType1Subrs {
+		count = maxType1Subrs
 	}
 
 	subrs := make([][]byte, count)
@@ -808,10 +813,7 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 		if !ok {
 			return subrs, nil
 		}
-		if tok == "end" {
-			return subrs, nil
-		}
-		if tok == "eexec" {
+		if tok == "end" || tok == "eexec" || tok == "/CharStrings" {
 			return subrs, nil
 		}
 		if tok != "dup" {
@@ -860,14 +862,25 @@ func parseType1Subrs(data []byte, lenIV int) ([][]byte, error) {
 
 		raw := decodeType1CharStringBestEffort(data[binaryStart:binaryStart+payloadLen], lenIV)
 
-		if index < 0 {
+		if index < 0 || index >= maxType1Subrs {
 			next = binaryStart + payloadLen
 			continue
 		}
 		if index >= len(subrs) {
-			grown := make([][]byte, index+1)
-			copy(grown, subrs)
-			subrs = grown
+			if index < cap(subrs) {
+				subrs = subrs[:index+1]
+			} else {
+				newCap := cap(subrs) * 2
+				if newCap < index+1 {
+					newCap = index + 1
+				}
+				if newCap > maxType1Subrs {
+					newCap = maxType1Subrs
+				}
+				grown := make([][]byte, index+1, newCap)
+				copy(grown, subrs)
+				subrs = grown
+			}
 		}
 		subrs[index] = raw
 		next = binaryStart + payloadLen
@@ -955,23 +968,23 @@ func parseType1CharStrings(data []byte, lenIV int) (map[string][]byte, error) {
 }
 
 func decodeType1CharStringBestEffort(raw []byte, preferredLenIV int) []byte {
-	candidates := []int{preferredLenIV}
-	appendCandidate := func(lenIV int) {
-		for _, existing := range candidates {
-			if existing == lenIV {
-				return
-			}
-		}
-		candidates = append(candidates, lenIV)
+	var candidates [3]int
+	nCand := 1
+	candidates[0] = preferredLenIV
+	if preferredLenIV != 0 {
+		candidates[nCand] = 0
+		nCand++
 	}
-	appendCandidate(0)
-	appendCandidate(-1)
+	if preferredLenIV != -1 {
+		candidates[nCand] = -1
+		nCand++
+	}
 
-	best := append([]byte(nil), raw...)
+	var best []byte
 	bestCommands := -1
 
-	for _, lenIV := range candidates {
-		decoded, err := DecryptCharStringWithLenIV(raw, lenIV)
+	for i := 0; i < nCand; i++ {
+		decoded, err := DecryptCharStringWithLenIV(raw, candidates[i])
 		if err != nil {
 			continue
 		}
@@ -981,22 +994,27 @@ func decodeType1CharStringBestEffort(raw []byte, preferredLenIV int) []byte {
 			bestCommands = commandCount
 		}
 		if commandCount > 0 {
-			break
+			return best
 		}
 	}
 
-	return best
+	if best != nil {
+		return best
+	}
+	return append([]byte(nil), raw...)
 }
 
 func type1CharStringCommandCount(raw []byte) int {
 	if len(raw) == 0 {
 		return 0
 	}
-	commands, err := NewCharStringDecoderWithSubrs(raw, nil).Decode()
-	if err != nil {
-		return 0
+	var stackBuf [16]float64
+	d := CharStringDecoder{
+		data:      raw,
+		stack:     stackBuf[:0],
+		countOnly: true,
 	}
-	return len(commands)
+	return d.countCommands()
 }
 
 func findToken(data []byte, token string) int {
@@ -1007,6 +1025,9 @@ func findToken(data []byte, token string) int {
 			return -1
 		}
 		if tok == token {
+			if tokStart := next - len(tok); tokStart >= pos {
+				return tokStart
+			}
 			return pos
 		}
 		if tok == "RD" || tok == "-|" {
@@ -1055,7 +1076,7 @@ func nextToken(data []byte, pos int) (string, int, bool) {
 		for pos < len(data) && !isType1Whitespace(data[pos]) && !isType1Delimiter(data[pos]) {
 			pos++
 		}
-		return "/" + string(data[start+1:pos]), pos, true
+		return string(data[start:pos]), pos, true
 	}
 
 	if b == '<' {

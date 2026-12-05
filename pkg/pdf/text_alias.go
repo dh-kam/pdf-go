@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 package pdf
 
 // GetPageTextSL is a Java-parity alias of Text.

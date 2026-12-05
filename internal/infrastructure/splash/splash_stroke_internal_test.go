@@ -397,25 +397,6 @@ func TestMakeStrokePathPopplerWalkerSkipsDuplicateJoinPoints(t *testing.T) {
 	}
 }
 
-func TestMakeStrokePathPopplerWalkerCanBeDisabled(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SPLASH_DISABLE_POPPLER_STROKE_WALKER", "1")
-	s := newTestSplashRGB(t, 64, 64)
-	s.state.lineCap = int(LineCapButt)
-	s.state.lineJoin = int(LineJoinMiter)
-	s.state.miterLimit = 10
-
-	p := xpath.NewPath()
-	_ = p.MoveTo(0, 0)
-	_ = p.LineTo(10, 0)
-	_ = p.LineTo(10, 0)
-	_ = p.LineTo(10, 10)
-
-	out := s.makeStrokePath(p, 4, false, false)
-	if pathHasPoint(out, 12, -2) {
-		t.Fatalf("disabled Poppler walker still emitted duplicate-run miter join")
-	}
-}
-
 func TestMakeStrokePathClosedRectAddsPopplerWrapHints(t *testing.T) {
 	s := newTestSplashRGB(t, 64, 64)
 	s.state.lineCap = int(LineCapButt)

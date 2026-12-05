@@ -9,6 +9,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
@@ -119,8 +121,7 @@ func (f *Font) parse() error {
 
 	// Parse top dict from index data
 	f.topDict = &TopDict{}
-	if topDictIndex.count > 0 {
-		topDictData := topDictIndex.data
+	if topDictData, ok := topDictIndex.entry(0); ok {
 		if err := f.parseTopDict(topDictData); err != nil {
 			return err
 		}
@@ -136,24 +137,21 @@ func (f *Font) parse() error {
 		return err
 	}
 
-	// Parse CharStrings index
-	if f.topDict.CharStringsOffset > 0 {
-		if err := f.parseCharStrings(r); err != nil {
-			return err
-		}
+	// Parse CharStrings index (optional fallback metadata; FreeType handles full CFF rendering)
+	if f.topDict.CharStringsOffset > 0 && int(f.topDict.CharStringsOffset) < len(f.data) {
+		_ = f.parseCharStrings(r)
 	}
 
 	// Parse Private dict
 	if f.topDict.PrivateOffset > 0 && f.topDict.PrivateSize > 0 {
-		if err := f.parsePrivateDict(); err != nil {
-			return err
-		}
+		_ = f.parsePrivateDict()
 	}
 
 	return nil
 }
 
-// parseHeader parses the CFF header.
+// parseHeader parses the CFF header per Adobe Technical Note #5176 §6 and
+// Poppler FoFiType1C::parse (FoFiType1C.cc).
 func (f *Font) parseHeader(r *bytes.Reader) error {
 	f.header = &Header{}
 
@@ -188,11 +186,19 @@ func (f *Font) parseHeader(r *bytes.Reader) error {
 	if offSize < 1 || offSize > 4 {
 		return errors.Invalid("cff_header", fmt.Errorf("invalid offsize: %d", offSize))
 	}
+	if hdrSize < 4 || int(hdrSize) > len(f.data) {
+		return errors.Invalid("cff_header", fmt.Errorf("invalid header size: %d", hdrSize))
+	}
+	if hdrSize > 4 {
+		if _, err := r.Seek(int64(hdrSize), io.SeekStart); err != nil {
+			return err
+		}
+	}
 
 	return nil
 }
 
-// parseNameIndex parses the CFF NAME index.
+// parseNameIndex parses the CFF NAME index per Adobe TN #5176 §7.
 func (f *Font) parseNameIndex(r *bytes.Reader) error {
 	index, err := f.parseIndex(r)
 	if err != nil {
@@ -200,239 +206,145 @@ func (f *Font) parseNameIndex(r *bytes.Reader) error {
 	}
 
 	f.nameIndex = &NameIndex{}
-
-	// Parse names (SID or string)
-	count := index.count
-	data := index.data
-	offset := 0
-
-	if count == 0 {
+	if index.count == 0 {
 		f.nameIndex.Names = []string{"CFF Font"}
 		return nil
 	}
 
-	f.nameIndex.Names = make([]string, count)
-
-	for i := 0; i < int(count); i++ {
-		if offset >= len(data) {
-			break
-		}
-
-		// Check if it's an offset (SID)
-		if index.offSize > 0 {
-			// Read offset
-			var sid int32
-			switch index.offSize {
-			case 1:
-				b, err := r.ReadByte()
-				if err != nil {
-					return err
-				}
-				sid = int32(b)
-				offset++
-			case 2:
-				var val uint16
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				sid = int32(val)
-				offset += 2
-			case 3:
-				var val uint32
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				sid = int32(val >> 8)
-				offset += 3
-			case 4:
-				var val uint32
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				sid = int32(val)
-				offset += 4
-			}
-
-			// For now, just use the SID as name
-			f.nameIndex.Names[i] = fmt.Sprintf("sid%d", sid)
-		} else {
-			// Direct string
-			strEnd := bytes.IndexByte(data[offset:], 0)
-			if strEnd == -1 {
-				strEnd = len(data) - offset
-			}
-			f.nameIndex.Names[i] = string(data[offset : offset+strEnd])
-			offset += strEnd + 1
+	f.nameIndex.Names = make([]string, index.count)
+	for i := 0; i < int(index.count); i++ {
+		if entry, ok := index.entry(i); ok {
+			f.nameIndex.Names[i] = string(entry)
 		}
 	}
 
 	return nil
 }
 
-// parseTopDict parses the top dictionary data.
+// parseTopDict parses a CFF 1.0 Top DICT in postfix RPN format per Adobe TN #5176 §4
+// and Poppler FoFiType1C::readTopDict (FoFiType1C.cc:2140).
 func (f *Font) parseTopDict(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
 
-	r := bytes.NewReader(data)
+	var stack [48]float64
+	nArgs := 0
+	pos := 0
+	for pos < len(data) {
+		b0 := data[pos]
+		if b0 <= 21 {
+			// Operator
+			pos++
+			op := int(b0)
+			if op == 12 {
+				if pos >= len(data) {
+					break
+				}
+				op = 0x100 | int(data[pos])
+				pos++
+			}
+			switch op {
+			case 5: // FontBBox
+				if nArgs >= 4 {
+					f.topDict.FontBBox = []float64{stack[0], stack[1], stack[2], stack[3]}
+				}
+			case 17: // CharStrings
+				if nArgs >= 1 {
+					f.topDict.CharStringsOffset = int32(stack[0])
+				}
+			case 18: // Private (size offset)
+				if nArgs >= 2 {
+					f.topDict.PrivateSize = int32(stack[0])
+					f.topDict.PrivateOffset = int32(stack[1])
+				}
+			case 0x100 | 30: // ROS (Registry Ordering Supplement) -> CID-keyed CFF
+				if nArgs >= 3 {
+					f.topDict.ROS = []byte{byte(int(stack[0])), byte(int(stack[1])), byte(int(stack[2]))}
+				}
+			}
+			nArgs = 0
+			continue
+		}
 
-	for r.Len() > 0 {
-		op, err := r.ReadByte()
-		if err != nil {
+		val, nextPos, ok := readCFFDictOperand(data, pos)
+		if !ok || nextPos <= pos {
 			break
 		}
-
-		switch op {
-		case 0: // END
-			return nil
-
-		case 1: // version
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 2: // Notice
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 3: // FullName
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 4: // FamilyName
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 5: // Weight
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 6: // FontBBox
-			bbox, err := f.parseFixedArray(r, 4)
-			if err != nil {
-				return err
-			}
-			f.topDict.FontBBox = bbox
-
-		case 7: // BlueValues
-			blues, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			// Store in top dict if needed
-			_ = blues
-
-		case 8: // OtherBlues
-			blues, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			_ = blues
-
-		case 9: // StemSnapH
-			snaps, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			_ = snaps
-
-		case 10: // StemSnapV
-			snaps, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			_ = snaps
-
-		case 11: // StdHW
-			std, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			_ = std
-
-		case 12: // StdVW
-			std, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			_ = std
-
-		case 17: // CharStrings
-			deltadata, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-			if len(deltadata) > 0 {
-				f.topDict.CharStringsOffset = deltadata[0]
-			}
-
-		case 18: // Private
-			deltadata, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-			if len(deltadata) >= 2 {
-				f.topDict.PrivateSize = deltadata[0]
-				if len(deltadata) >= 2 {
-					f.topDict.PrivateOffset = deltadata[1]
-				}
-			}
-
-		case 19: // ROS
-			// CID font ROS
-			if r.Len() >= 3 {
-				f.topDict.ROS = make([]byte, 3)
-				if _, err := r.Read(f.topDict.ROS); err != nil {
-					return err
-				}
-			}
-
-		case 20: // FontVersion
-			_, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-
-		case 21: // FontRevision
-			_, err := f.parseDeltaArray(r)
-			if err != nil {
-				return err
-			}
-
-		case 22: // Copyright
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 23: // Encoding
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		case 24: // Charset
-			_, err := f.parseDelta(r)
-			if err != nil {
-				return err
-			}
-
-		default:
-			// Skip unknown operator
+		if nArgs < len(stack) {
+			stack[nArgs] = val
+			nArgs++
 		}
+		pos = nextPos
 	}
 
 	return nil
+}
+
+// readCFFDictOperand decodes one CFF DICT operand per Adobe TN #5176 Table 3.
+func readCFFDictOperand(data []byte, pos int) (float64, int, bool) {
+	if pos >= len(data) {
+		return 0, pos, false
+	}
+	b0 := data[pos]
+	switch {
+	case b0 == 28:
+		if pos+3 > len(data) {
+			return 0, pos, false
+		}
+		v := int16(binary.BigEndian.Uint16(data[pos+1 : pos+3]))
+		return float64(v), pos + 3, true
+	case b0 == 29:
+		if pos+5 > len(data) {
+			return 0, pos, false
+		}
+		v := int32(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
+		return float64(v), pos + 5, true
+	case b0 == 30:
+		// BCD real number terminated by nibble 0xF
+		var sb strings.Builder
+		p := pos + 1
+		for p < len(data) {
+			b := data[p]
+			p++
+			for shift := 4; shift >= 0; shift -= 4 {
+				nib := (b >> uint(shift)) & 0x0F
+				switch {
+				case nib <= 9:
+					sb.WriteByte('0' + nib)
+				case nib == 0xA:
+					sb.WriteByte('.')
+				case nib == 0xB:
+					sb.WriteByte('E')
+				case nib == 0xC:
+					sb.WriteString("E-")
+				case nib == 0xE:
+					sb.WriteByte('-')
+				case nib == 0xF:
+					v, err := strconv.ParseFloat(sb.String(), 64)
+					if err != nil {
+						return 0, p, true
+					}
+					return v, p, true
+				}
+			}
+		}
+		return 0, p, false
+	case b0 >= 32 && b0 <= 246:
+		return float64(int(b0) - 139), pos + 1, true
+	case b0 >= 247 && b0 <= 250:
+		if pos+2 > len(data) {
+			return 0, pos, false
+		}
+		return float64((int(b0)-247)*256 + int(data[pos+1]) + 108), pos + 2, true
+	case b0 >= 251 && b0 <= 254:
+		if pos+2 > len(data) {
+			return 0, pos, false
+		}
+		return float64(-(int(b0)-251)*256 - int(data[pos+1]) - 108), pos + 2, true
+	default:
+		return 0, pos + 1, false
+	}
 }
 
 // parseDelta parses a CFF delta value.
@@ -538,87 +450,90 @@ func (f *Font) parseFixedArray(r io.Reader, count int) ([]float64, error) {
 	return result, nil
 }
 
-// Index represents a CFF INDEX structure.
+// Index represents a CFF INDEX structure (Adobe TN #5176 §5).
 type Index struct {
 	data    []byte
+	offsets []uint32 // 1-based offsets, len == count+1 when count > 0
 	count   int32
 	offSize uint8
 }
 
-// parseIndex parses a CFF INDEX structure.
-func (f *Font) parseIndex(r *bytes.Reader) (*Index, error) {
-	index := &Index{}
+// entry returns the i-th object bytes from the INDEX.
+func (idx *Index) entry(i int) ([]byte, bool) {
+	if idx == nil || i < 0 || int32(i) >= idx.count || len(idx.offsets) <= i+1 {
+		return nil, false
+	}
+	start := idx.offsets[i]
+	end := idx.offsets[i+1]
+	if start < 1 || end < start || int(end-1) > len(idx.data) {
+		return nil, false
+	}
+	return idx.data[start-1 : end-1], true
+}
 
-	// Read count (offSize bytes)
-	countBytes := make([]byte, f.header.OffSize)
-	if _, err := r.Read(countBytes); err != nil {
+func readCFFOffset(r *bytes.Reader, offSize uint8) (uint32, error) {
+	var buf [4]byte
+	if _, err := io.ReadFull(r, buf[:offSize]); err != nil {
+		return 0, err
+	}
+	var v uint32
+	for i := uint8(0); i < offSize; i++ {
+		v = (v << 8) | uint32(buf[i])
+	}
+	return v, nil
+}
+
+// parseIndex parses a CFF 1.0 INDEX structure per Adobe Technical Note #5176 §5
+// and Poppler FoFiType1C::getIndex (FoFiType1C.cc:2587-2609).
+func (f *Font) parseIndex(r *bytes.Reader) (*Index, error) {
+	var countU16 uint16
+	if err := binary.Read(r, binary.BigEndian, &countU16); err != nil {
 		return nil, err
 	}
+	index := &Index{count: int32(countU16)}
 
-	if f.header.OffSize == 1 {
-		index.count = int32(countBytes[0])
-	} else if f.header.OffSize == 2 {
-		index.count = int32(binary.BigEndian.Uint16(countBytes))
-	} else if f.header.OffSize == 3 {
-		index.count = int32(binary.BigEndian.Uint32([]byte{0, 0, 0, countBytes[0]})) >> 8
-	} else if f.header.OffSize == 4 {
-		index.count = int32(binary.BigEndian.Uint32(countBytes))
+	// Per Adobe TN #5176 §5 & FoFiType1C::getIndex, an empty INDEX contains ONLY
+	// the 2-byte count (0x0000) with no offSize, offset array, or data.
+	if countU16 == 0 {
+		return index, nil
 	}
 
-	// Read offsize
 	offSizeByte, err := r.ReadByte()
 	if err != nil {
 		return nil, err
 	}
-	index.offSize = uint8(offSizeByte)
+	if offSizeByte < 1 || offSizeByte > 4 {
+		return nil, errors.Invalid("cff_index", fmt.Errorf("invalid index offSize: %d", offSizeByte))
+	}
+	index.offSize = offSizeByte
 
-	// Check for empty index
-	if index.count == 0 {
-		return index, nil
+	offCount := int(countU16) + 1
+	if int64(offCount)*int64(offSizeByte) > int64(r.Len()) {
+		return nil, io.ErrUnexpectedEOF
 	}
 
-	// Read offsets
-	offCount := index.count + 1
-	offsets := make([]int32, offCount)
-
-	for i := 0; i < int(offCount); i++ {
-		var offset int32
-		switch index.offSize {
-		case 1:
-			b, err := r.ReadByte()
-			if err != nil {
-				return nil, err
-			}
-			offset = int32(b)
-		case 2:
-			var val uint16
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return nil, err
-			}
-			offset = int32(val)
-		case 3:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return nil, err
-			}
-			offset = int32(val >> 8)
-		case 4:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return nil, err
-			}
-			offset = int32(val)
+	offsets := make([]uint32, offCount)
+	for i := 0; i < offCount; i++ {
+		off, err := readCFFOffset(r, offSizeByte)
+		if err != nil {
+			return nil, err
 		}
-		offsets[i] = offset
+		if off < 1 || (i > 0 && off < offsets[i-1]) {
+			return nil, errors.Invalid("cff_index", fmt.Errorf("invalid index offset %d at %d", off, i))
+		}
+		offsets[i] = off
 	}
 
-	// Calculate data size
-	lastOffset := offsets[len(offsets)-1]
-	index.data = make([]byte, lastOffset)
-
-	// Read data
-	if _, err := r.Read(index.data); err != nil {
-		return nil, err
+	dataLen := offsets[offCount-1] - 1
+	if int64(dataLen) > int64(r.Len()) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	index.offsets = offsets
+	index.data = make([]byte, dataLen)
+	if dataLen > 0 {
+		if _, err := io.ReadFull(r, index.data); err != nil {
+			return nil, err
+		}
 	}
 
 	return index, nil
@@ -632,91 +547,15 @@ func (f *Font) parseStringIndex(r *bytes.Reader) error {
 	}
 
 	f.stringIndex = &StringIndex{}
-
 	if index.count == 0 {
 		f.stringIndex.Strings = []string{}
 		return nil
 	}
 
 	f.stringIndex.Strings = make([]string, index.count)
-
-	for i := int32(0); i < index.count; i++ {
-		// Get next offset
-		var nextOffset int32
-		if i < index.count-1 {
-			// Read the offset for next string
-			var offset int32
-			switch index.offSize {
-			case 1:
-				b, err := r.ReadByte()
-				if err != nil {
-					return err
-				}
-				offset = int32(b)
-			case 2:
-				var val uint16
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				offset = int32(val)
-			case 3:
-				var val uint32
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				offset = int32(val >> 8)
-			case 4:
-				var val uint32
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				offset = int32(val)
-			}
-			nextOffset = offset
-		} else {
-			nextOffset = int32(len(index.data))
-		}
-
-		// String is stored at offset
-		if i == 0 {
-			// First string starts at 0
-			if nextOffset > 0 {
-				f.stringIndex.Strings[i] = string(index.data[0:nextOffset])
-			}
-		} else {
-			// Get previous offset
-			var prevOffset int32
-			switch index.offSize {
-			case 1:
-				b, err := r.ReadByte()
-				if err != nil {
-					return err
-				}
-				prevOffset = int32(b)
-			case 2:
-				var val uint16
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				prevOffset = int32(val)
-			case 3:
-				var val uint32
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				prevOffset = int32(val >> 8)
-			case 4:
-				var val uint32
-				if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-					return err
-				}
-				prevOffset = int32(val)
-			}
-
-			// Extract string between previous and next offset
-			if prevOffset < int32(len(index.data)) && nextOffset <= int32(len(index.data)) {
-				f.stringIndex.Strings[i] = string(index.data[prevOffset:nextOffset])
-			}
+	for i := 0; i < int(index.count); i++ {
+		if entry, ok := index.entry(i); ok {
+			f.stringIndex.Strings[i] = string(entry)
 		}
 	}
 
@@ -734,64 +573,32 @@ func (f *Font) parseGlobalSubrs(r *bytes.Reader) error {
 		return nil
 	}
 
-	// Parse subroutine offsets
 	subrs := make([]int32, index.count)
-
-	for i := int32(0); i < index.count; i++ {
-		var offset int32
-		switch index.offSize {
-		case 1:
-			b, err := r.ReadByte()
-			if err != nil {
-				return err
-			}
-			offset = int32(b)
-		case 2:
-			var val uint16
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return err
-			}
-			offset = int32(val)
-		case 3:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return err
-			}
-			offset = int32(val >> 8)
-		case 4:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return err
-			}
-			offset = int32(val)
-		}
-		subrs[i] = offset
+	for i := 0; i < int(index.count); i++ {
+		subrs[i] = int32(index.offsets[i])
 	}
 
-	// Calculate bias
-	bias := f.calculateBias(subrs)
-
 	f.globalSubrs = &SubroutineIndex{
-		Bias:  bias,
+		Bias:  f.calculateBias(subrs),
 		Subrs: subrs,
 	}
 
 	return nil
 }
 
-// calculateBias calculates the subroutine bias.
+// calculateBias calculates the Type 2 charstring subroutine bias per Adobe TN #5177 §2.3.
 func (f *Font) calculateBias(subrs []int32) int32 {
-	if len(subrs) == 0 {
+	n := len(subrs)
+	if n == 0 {
 		return 0
 	}
-
-	// Bias is based on the number of subroutines
-	// For 1240 or more, bias = 107
-	// For 124 or less, bias = 113
-	if subrs[0] >= 1240 {
+	if n < 1240 {
 		return 107
 	}
-	return 113
+	if n < 33900 {
+		return 1131
+	}
+	return 32768
 }
 
 // parseCharStrings parses the CharStrings index.
@@ -925,37 +732,10 @@ func (f *Font) parseLocalSubrs() error {
 		return nil
 	}
 
-	// Parse subroutine offsets
+	// Parse subroutine offsets from the parsed INDEX
 	subrs := make([]int32, index.count)
-	for i := int32(0); i < index.count; i++ {
-		var offset int32
-		switch index.offSize {
-		case 1:
-			b, err := r.ReadByte()
-			if err != nil {
-				return err
-			}
-			offset = int32(b)
-		case 2:
-			var val uint16
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return err
-			}
-			offset = int32(val)
-		case 3:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return err
-			}
-			offset = int32(val >> 8)
-		case 4:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return err
-			}
-			offset = int32(val)
-		}
-		subrs[i] = offset
+	for i := 0; i < int(index.count); i++ {
+		subrs[i] = int32(index.offsets[i])
 	}
 
 	bias := f.calculateBias(subrs)
@@ -1147,39 +927,27 @@ func (f *Font) getCharStringData(glyph uint32) ([]byte, error) {
 		return nil, errors.NotFoundf("charstring", "glyph %d", glyph)
 	}
 
-	// Get offsets from index
+	if len(f.charStringsIndex.offsets) > int(glyph)+1 {
+		entry, ok := f.charStringsIndex.entry(int(glyph))
+		if !ok {
+			return nil, errors.Invalid("charstring", fmt.Errorf("invalid offset for glyph %d", glyph))
+		}
+		return entry, nil
+	}
+
+	// Legacy synthetic-index fallback when offsets are embedded at the front of data.
+	if f.charStringsIndex.offSize < 1 || f.charStringsIndex.offSize > 4 {
+		return nil, errors.Invalid("charstring", fmt.Errorf("invalid offSize %d", f.charStringsIndex.offSize))
+	}
 	offsets := make([]int32, f.charStringsIndex.count+1)
 	r := bytes.NewReader(f.charStringsIndex.data)
 
 	for i := 0; i <= int(f.charStringsIndex.count); i++ {
-		var offset int32
-		switch f.charStringsIndex.offSize {
-		case 1:
-			b, err := r.ReadByte()
-			if err != nil {
-				return nil, err
-			}
-			offset = int32(b)
-		case 2:
-			var val uint16
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return nil, err
-			}
-			offset = int32(val)
-		case 3:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return nil, err
-			}
-			offset = int32(val >> 8)
-		case 4:
-			var val uint32
-			if err := binary.Read(r, binary.BigEndian, &val); err != nil {
-				return nil, err
-			}
-			offset = int32(val)
+		off, err := readCFFOffset(r, f.charStringsIndex.offSize)
+		if err != nil {
+			return nil, err
 		}
-		offsets[i] = offset
+		offsets[i] = int32(off)
 	}
 
 	// Extract CharString data (offsets are 1-based)

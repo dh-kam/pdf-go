@@ -1,7 +1,6 @@
 package renderer
 
 import (
-	"os"
 	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -11,12 +10,6 @@ import (
 // getDefaultFont returns a standard font as fallback.
 func (e *Evaluator) getDefaultFont(baseFont string) (entity.Font, error) {
 	fontName := normalizeBaseFontName(baseFont)
-	if forced := forcedFallbackFontNameForBaseFontDebug(baseFont); forced != "" {
-		fontName = forced
-	}
-	if forced := strings.TrimSpace(os.Getenv("PDF_DEBUG_FORCE_FONT")); forced != "" {
-		fontName = forced
-	}
 	if fontName == "" {
 		fontName = "Times-Roman"
 	}

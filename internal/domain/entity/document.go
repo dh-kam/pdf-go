@@ -30,6 +30,10 @@ type linearizedFallbackXRef interface {
 	LinearizedPageCount() (int, bool)
 }
 
+type syntheticCatalogXRef interface {
+	UsesSyntheticCatalog() bool
+}
+
 // NewDocument creates a new Document.
 func NewDocument(xref XRef) *Document {
 	return &Document{
@@ -160,6 +164,21 @@ func (d *Document) tryRecoverSuspiciousPositivePagesCount(pagesDict *Dict) (*Dic
 		return nil, false
 	}
 
+	// ISO 32000-1 §7.7.3 & Poppler Catalog.cc: a valid /Pages tree with resolvable
+	// leaf pages must be honored even when unreferenced orphan /Type /Page objects
+	// remain in the file (e.g. split/incrementally edited PDFs). Only scan raw
+	// objects to expand a positive count when the catalog was synthetically rebuilt
+	// or when the declared /Pages tree has zero resolvable leaf pages.
+	useSynthetic := false
+	if synth, ok := d.xref.(syntheticCatalogXRef); ok {
+		useSynthetic = synth.UsesSyntheticCatalog()
+	}
+	if !useSynthetic {
+		if leafCount, err := d.countLeafPages(pagesDict); err == nil && leafCount > 0 {
+			return nil, false
+		}
+	}
+
 	fallback, ok := d.xref.(linearizedFallbackXRef)
 	if ok {
 		if linearizedCount, hasLinearized := fallback.LinearizedPageCount(); hasLinearized && linearizedCount > declaredCount {
@@ -228,7 +247,15 @@ func (d *Document) newBlankPlaceholderPage(index int) *Page {
 	pageDict.Set(Name("/MediaBox"), box)
 	pageDict.Set(Name("/CropBox"), box.Clone())
 
-	return NewPage(d, pageDict, Ref{}, index)
+	page := NewPage(d, pageDict, Ref{}, index)
+	// Preserve explicit 0x0 placeholder dimensions (matching Poppler's null-page
+	// size reporting for unresolvable linearized pages) without falling back to
+	// default US Letter during MediaBox/CropBox parsing.
+	page.mediaBox = [4]float64{0, 0, 0, 0}
+	page.mediaBoxParsed = true
+	page.cropBox = [4]float64{0, 0, 0, 0}
+	page.cropBoxParsed = true
+	return page
 }
 
 func (d *Document) resolvePagesDict(allowRecover bool) (*Dict, error) {
@@ -319,8 +346,23 @@ func (d *Document) PageCount() (int, error) {
 	return resolvedCount, nil
 }
 
+const maxPageTreeDepth = 128
+
 // countLeafPages counts leaf pages by traversing the page tree.
 func (d *Document) countLeafPages(pagesDict *Dict) (int, error) {
+	return d.countLeafPagesBounded(pagesDict, make(map[*Dict]struct{}), 0)
+}
+
+func (d *Document) countLeafPagesBounded(pagesDict *Dict, visited map[*Dict]struct{}, depth int) (int, error) {
+	if pagesDict == nil || depth > maxPageTreeDepth {
+		return 0, ErrInvalidPagesType
+	}
+	if _, seen := visited[pagesDict]; seen {
+		return 0, ErrInvalidPagesType
+	}
+	visited[pagesDict] = struct{}{}
+	defer delete(visited, pagesDict)
+
 	kidsVal := pagesDict.Get(Name("/Kids"))
 	if kidsVal == nil {
 		return 0, ErrKidsNotFound
@@ -370,7 +412,7 @@ func (d *Document) countLeafPages(pagesDict *Dict) (int, error) {
 		if typeName == "Page" {
 			count++
 		} else if typeName == "Pages" {
-			subCount, err := d.countLeafPages(kidDict)
+			subCount, err := d.countLeafPagesBounded(kidDict, visited, depth+1)
 			if err != nil {
 				continue
 			}
@@ -501,6 +543,19 @@ func (d *Document) GetPage(index int) (*Page, error) {
 
 // findPageAtIndex finds the page reference at the given index by traversing the page tree.
 func (d *Document) findPageAtIndex(pagesDict *Dict, index int) (Object, error) {
+	return d.findPageAtIndexBounded(pagesDict, index, make(map[*Dict]struct{}), 0)
+}
+
+func (d *Document) findPageAtIndexBounded(pagesDict *Dict, index int, visited map[*Dict]struct{}, depth int) (Object, error) {
+	if pagesDict == nil || index < 0 || depth > maxPageTreeDepth {
+		return nil, ErrPageNotFound
+	}
+	if _, seen := visited[pagesDict]; seen {
+		return nil, ErrInvalidPagesType
+	}
+	visited[pagesDict] = struct{}{}
+	defer delete(visited, pagesDict)
+
 	// Get Kids array
 	kidsVal := pagesDict.Get(Name("/Kids"))
 	if kidsVal == nil {
@@ -556,11 +611,14 @@ func (d *Document) findPageAtIndex(pagesDict *Dict, index int) (Object, error) {
 				if countVal != nil {
 					if count, ok := countVal.(*Integer); ok {
 						pagesInSubtree := int(count.Value())
+						if pagesInSubtree < 0 {
+							continue
+						}
 						// Check if the desired page is in this subtree
 						if index < currentIndex+pagesInSubtree {
 							// Recurse into this subtree
 							subIndex := index - currentIndex
-							return d.findPageAtIndex(kidDict, subIndex)
+							return d.findPageAtIndexBounded(kidDict, subIndex, visited, depth+1)
 						}
 						// Skip this subtree
 						currentIndex += pagesInSubtree
@@ -568,7 +626,7 @@ func (d *Document) findPageAtIndex(pagesDict *Dict, index int) (Object, error) {
 					}
 				}
 				// No Count - recurse
-				subRef, err := d.findPageAtIndex(kidDict, index-currentIndex)
+				subRef, err := d.findPageAtIndexBounded(kidDict, index-currentIndex, visited, depth+1)
 				if err == nil {
 					return subRef, nil
 				}

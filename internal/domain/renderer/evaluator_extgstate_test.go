@@ -415,3 +415,29 @@ func TestFormTransparencyGroupUsesPopplerActivationGate(t *testing.T) {
 		assert.Equal(t, [4]float64{5, 7, 25, 67}, canvas.lastBBox)
 	})
 }
+
+func TestApplyExtGStateFontSetsFontAndSize(t *testing.T) {
+	e := NewEvaluator(nil)
+	fontDict := entity.NewDict()
+	fontDict.Set(entity.Name("Type"), entity.Name("Font"))
+	fontDict.Set(entity.Name("Subtype"), entity.Name("Type1"))
+	fontDict.Set(entity.Name("BaseFont"), entity.Name("Courier"))
+
+	gsDict := entity.NewDict()
+	gsDict.Set(entity.Name("Type"), entity.Name("ExtGState"))
+	gsDict.Set(entity.Name("Font"), entity.NewArray(fontDict, entity.NewInteger(36)))
+
+	extGStates := entity.NewDict()
+	extGStates.Set(entity.Name("GS1"), gsDict)
+	resources := entity.NewDict()
+	resources.Set(entity.Name("ExtGState"), extGStates)
+	e.SetResources(resources)
+
+	require.NoError(t, e.applyGraphicsStateParameters(Operator{
+		Opcode:   "gs",
+		Operands: []entity.Object{entity.Name("GS1")},
+	}))
+	require.NotNil(t, e.graphics.font)
+	assert.Equal(t, "Courier", e.graphics.fontDebugName)
+	assert.Equal(t, 36.0, e.graphics.fontSize)
+}

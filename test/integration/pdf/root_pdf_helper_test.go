@@ -3,11 +3,11 @@ package pdf_test
 import (
 	"flag"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
-
-const rootTestPDF = "/workspace/pdf-reader/go-pdf/test.pdf"
 
 func TestMain(m *testing.M) {
 	if os.Getenv("PDF_RUN_POPPLER_PROBES") != "1" && !hasTestSkipArg(os.Args[1:]) {
@@ -18,13 +18,20 @@ func TestMain(m *testing.M) {
 
 func rootTestPDFPath(t *testing.T) string {
 	t.Helper()
-	if _, err := os.Stat(rootTestPDF); err != nil {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed to resolve current test file via runtime.Caller")
+	}
+	// test/integration/pdf -> repo root
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", "..", ".."))
+	pdfPath := filepath.Join(repoRoot, "test.pdf")
+	if _, err := os.Stat(pdfPath); err != nil {
 		if os.IsNotExist(err) {
-			t.Skipf("root debug fixture is absent: %s", rootTestPDF)
+			t.Skipf("root debug fixture is absent: %s", pdfPath)
 		}
 		t.Fatalf("stat root debug fixture: %v", err)
 	}
-	return rootTestPDF
+	return pdfPath
 }
 
 func requirePopplerProbeOptIn(t *testing.T) {

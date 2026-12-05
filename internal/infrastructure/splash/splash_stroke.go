@@ -1,11 +1,7 @@
 package splash
 
 import (
-	"fmt"
 	"math"
-	"os"
-	"strconv"
-	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
@@ -38,7 +34,7 @@ func (s *Splash) strokeImpl(p *xpath.Path) error {
 	// Flatten cubic Beziers before dashing / stroke-outline generation
 	// (Splash.cc:1899). Poppler keeps emitted endpoints in user space but tests
 	// flatness in device space through the current matrix (Splash.cc:2110-2122).
-	path2 := p.FlattenWithMatrix(debugStrokeFlatness(s.state.flatness), s.state.matrix)
+	path2 := p.FlattenWithMatrix(s.state.flatness, s.state.matrix)
 	if path2 == nil || path2.IsEmpty() {
 		return ErrEmptyPath
 	}
@@ -82,18 +78,6 @@ func (s *Splash) strokeImpl(p *xpath.Path) error {
 		return s.strokeNarrow(path2)
 	}
 	return s.strokeWide(path2, s.state.lineWidth, dashedStroke)
-}
-
-func debugStrokeFlatness(defaultFlatness float64) float64 {
-	raw := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_STROKE_FLATNESS"))
-	if raw == "" {
-		return defaultFlatness
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || v <= 0 {
-		return defaultFlatness
-	}
-	return v
 }
 
 // strokeNarrow rasterises a 1-pixel-wide stroke directly to the bitmap
@@ -242,12 +226,10 @@ func (s *Splash) strokeClipBounds() (xMin, yMin, xMax, yMax float64) {
 // stashing+restoring the fill side around the call, then drive non-zero (eo=false)
 // fill semantics per Splash.cc:2042.
 func (s *Splash) strokeWide(p *xpath.Path, w float64, dashedStroke bool) error {
-	s.debugTraceStrokeInput(s.debugStrokeIndex, p, w, dashedStroke)
 	outline := s.makeStrokePath(p, w, false, dashedStroke)
 	if outline == nil || outline.IsEmpty() {
 		return nil
 	}
-	s.debugTraceStrokeOutline(s.debugStrokeIndex, outline)
 	savedPat := s.state.fillPattern
 	savedAlpha := s.state.fillAlpha
 	s.state.fillPattern = s.state.strokePattern
@@ -256,71 +238,6 @@ func (s *Splash) strokeWide(p *xpath.Path, w float64, dashedStroke bool) error {
 	s.state.fillPattern = savedPat
 	s.state.fillAlpha = savedAlpha
 	return err
-}
-
-func (s *Splash) debugTraceStrokeInput(index int, p *xpath.Path, w float64, dashedStroke bool) {
-	mode := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_STROKE_INPUT_TRACE"))
-	if mode == "" || p == nil {
-		return
-	}
-	if filter := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_STROKE_INPUT_CONTEXT")); filter != "" {
-		if s == nil || !strings.Contains(s.debugPaintContext, filter) {
-			return
-		}
-	}
-	if mode != "all" {
-		want, err := strconv.Atoi(mode)
-		if err != nil || want != index {
-			return
-		}
-	}
-	ctx := ""
-	lineCap, lineJoin := 0, 0
-	miterLimit := 0.0
-	if s != nil {
-		ctx = s.debugPaintContext
-		lineCap = s.state.lineCap
-		lineJoin = s.state.lineJoin
-		miterLimit = s.state.miterLimit
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_STROKE_INPUT index=%d pathLen=%d hints=%d w=%.12f dashed=%v cap=%d join=%d miter=%.12f ctx=%q\n", index, p.Length(), len(p.Hints()), w, dashedStroke, lineCap, lineJoin, miterLimit, ctx)
-	for i := 0; i < p.Length(); i++ {
-		pt, flag := p.Point(i)
-		fmt.Fprintf(os.Stderr, "  in[%03d]=(%.12f,%.12f) flag=0x%02x\n", i, pt.X, pt.Y, flag)
-	}
-	for i, h := range p.Hints() {
-		fmt.Fprintf(os.Stderr, "  hint[%03d]=ctrl(%d,%d) pts(%d,%d)\n", i, h.Ctrl0, h.Ctrl1, h.FirstPt, h.LastPt)
-	}
-}
-
-func (s *Splash) debugTraceStrokeOutline(index int, p *xpath.Path) {
-	mode := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_STROKE_OUTLINE_TRACE"))
-	if mode == "" || p == nil {
-		return
-	}
-	if filter := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_STROKE_OUTLINE_CONTEXT")); filter != "" {
-		if s == nil || !strings.Contains(s.debugPaintContext, filter) {
-			return
-		}
-	}
-	if mode != "all" {
-		want, err := strconv.Atoi(mode)
-		if err != nil || want != index {
-			return
-		}
-	}
-	ctx := ""
-	if s != nil && s.debugPaintContext != "" {
-		ctx = s.debugPaintContext
-	}
-	fmt.Fprintf(os.Stderr, "SPLASH_STROKE_OUTLINE index=%d pathLen=%d hints=%d ctx=%q\n", index, p.Length(), len(p.Hints()), ctx)
-	for i := 0; i < p.Length(); i++ {
-		pt, flag := p.Point(i)
-		fmt.Fprintf(os.Stderr, "  out[%03d]=(%.8f,%.8f) flag=0x%02x\n", i, pt.X, pt.Y, flag)
-	}
-	for i, h := range p.Hints() {
-		fmt.Fprintf(os.Stderr, "  hint[%03d]=ctrl(%d,%d) pts(%d,%d)\n", i, h.Ctrl0, h.Ctrl1, h.FirstPt, h.LastPt)
-	}
 }
 
 // makeStrokePath builds the polygonal outline of a stroked path
@@ -622,9 +539,6 @@ func (s *Splash) shouldMirrorStrokeNormalsForPath(p *xpath.Path, w float64, dash
 		return false
 	}
 	if dashedStroke {
-		if os.Getenv("PDF_DEBUG_SPLASH_DISABLE_DASHED_BUTT_STROKE_MIRROR") == "1" {
-			return false
-		}
 		return shouldMirrorDashedButtStrokeNormalsForPath(p, w)
 	}
 	if shouldMirrorSingleButtStrokeNormalsForPath(p, w) {
@@ -705,9 +619,6 @@ func shouldMirrorDashedButtStrokeNormalsForPath(p *xpath.Path, w float64) bool {
 }
 
 func usePopplerStrokeWalker() bool {
-	if os.Getenv("PDF_DEBUG_SPLASH_DISABLE_POPPLER_STROKE_WALKER") == "1" {
-		return false
-	}
 	return true
 }
 
@@ -774,14 +685,12 @@ func shouldMirrorAxisButtStrokeNormals(p0 xpath.PathPoint, f0 byte, p1 xpath.Pat
 		axisEpsilon           = 1e-9
 		maxMirroredTickLength = 32.0
 	)
-	forceLongAxisMirror := os.Getenv("PDF_DEBUG_SPLASH_FORCE_MIRROR_STROKE_NORMALS") == "1"
 	dx := math.Abs(p1.X - p0.X)
 	dy := math.Abs(p1.Y - p0.Y)
 	if dx <= axisEpsilon {
 		// Long grid lines already match Poppler with the existing path ordering;
 		// mirror only when the cap planes are not sitting on half-pixel rows.
 		if dy > maxMirroredTickLength &&
-			!forceLongAxisMirror &&
 			(strokeCapPlaneAlreadyHalfPixel(p0.Y) || strokeCapPlaneAlreadyHalfPixel(p1.Y)) {
 			return false
 		}
@@ -790,7 +699,6 @@ func shouldMirrorAxisButtStrokeNormals(p0 xpath.PathPoint, f0 byte, p1 xpath.Pat
 	}
 	if dy <= axisEpsilon {
 		if dx > maxMirroredTickLength &&
-			!forceLongAxisMirror &&
 			(strokeCapPlaneAlreadyHalfPixel(p0.X) || strokeCapPlaneAlreadyHalfPixel(p1.X)) {
 			return false
 		}
@@ -1005,17 +913,12 @@ func (s *Splash) drawSpan(x0, x1, y int, c Color, alpha byte) {
 		alphaOff := y*s.bitmap.width + x0
 		for x := x0; x <= x1; x++ {
 			if inside(x) {
-				before := lastWriterSample{}
-				if shouldTraceLastWriterPixel(x, y) {
-					before = captureLastWriterSample(s.bitmap, x, y)
-				}
 				s.bitmap.data[off+0] = c[0]
 				s.bitmap.data[off+1] = c[1]
 				s.bitmap.data[off+2] = c[2]
 				if s.bitmap.alpha != nil {
 					s.bitmap.alpha[alphaOff] = alpha
 				}
-				traceLastWriter("drawSpan", s, s.bitmap, x, y, before)
 			}
 			off += 3
 			alphaOff++
@@ -1026,15 +929,10 @@ func (s *Splash) drawSpan(x0, x1, y int, c Color, alpha byte) {
 		alphaOff := y*s.bitmap.width + x0
 		for x := x0; x <= x1; x++ {
 			if inside(x) {
-				before := lastWriterSample{}
-				if shouldTraceLastWriterPixel(x, y) {
-					before = captureLastWriterSample(s.bitmap, x, y)
-				}
 				s.bitmap.data[off] = c[0]
 				if s.bitmap.alpha != nil {
 					s.bitmap.alpha[alphaOff] = alpha
 				}
-				traceLastWriter("drawSpan", s, s.bitmap, x, y, before)
 			}
 			off++
 			alphaOff++

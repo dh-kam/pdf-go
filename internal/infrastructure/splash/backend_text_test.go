@@ -194,46 +194,6 @@ func TestSplashCanvasRenderMode2UsesSingleMatrixPathForFillStroke(t *testing.T) 
 	}
 }
 
-func TestSplashCanvasDeferredTextMatrixPathGate(t *testing.T) {
-	t.Setenv("PDF_DEBUG_SPLASH_TEXT_PATH_DEFER_MATRIX", "1")
-	c := newTestBackend(t, 50, 30)
-	c.SetFillColor(blackColorForTest())
-	c.SetStrokeColor(blackColorForTest())
-	c.SetLineWidth(1)
-	c.SetTextRenderMode(2)
-	c.SetGlyphTransform([4]float64{2, 0, 0, 3})
-	c.s.state.strokeAdjust = true
-	font := &textMatrixPathStubFont{
-		matrixPathStubFont: matrixPathStubFont{
-			stubFont: stubFont{name: "TextMatrixStub", unitsPerEm: 1000, advance: 500},
-		},
-	}
-
-	c.currentFont = font
-	c.fontSize = 12
-	c.BeginText(10, 20)
-	if err := c.ShowText("A"); err != nil {
-		t.Fatalf("ShowText: %v", err)
-	}
-	c.EndText()
-
-	if font.textMatrixRenderCalls != 1 {
-		t.Fatalf("RenderGlyphPathTextMatrix calls = %d, want 1", font.textMatrixRenderCalls)
-	}
-	if font.matrixRenderCalls != 0 {
-		t.Fatalf("RenderGlyphPathMatrix calls = %d, want 0", font.matrixRenderCalls)
-	}
-	if font.renderCalls != 0 {
-		t.Fatalf("RenderGlyph calls = %d, want 0", font.renderCalls)
-	}
-	if font.gotTextMatrix != [4]float64{2, 0, 0, 3} {
-		t.Fatalf("RenderGlyphPathTextMatrix matrix = %v", font.gotTextMatrix)
-	}
-	if font.gotTextSize != 12 {
-		t.Fatalf("RenderGlyphPathTextMatrix size = %v, want 12", font.gotTextSize)
-	}
-}
-
 func TestSplashCanvasTextRenderMode7AppliesClipAtPDFTextEnd(t *testing.T) {
 	c := newTestBackend(t, 40, 40)
 	c.SetFillColor(blackColorForTest())

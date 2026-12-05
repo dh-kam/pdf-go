@@ -27,6 +27,7 @@ import (
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
 	ftcgo "github.com/dh-kam/pdf-go/internal/infrastructure/font/freetype"
+	"github.com/dh-kam/pdf-go/internal/infrastructure/font/truetype"
 )
 
 // Standard14 contains the 14 standard PDF fonts.
@@ -302,6 +303,17 @@ func (f *StandardFont) GlyphName(glyph uint32) string {
 // GlyphIDByName resolves a small set of Adobe glyph names to glyph IDs.
 func (f *StandardFont) GlyphIDByName(name string) (uint32, bool) {
 	if glyph, ok := f.glyphByName[name]; ok {
+		// URW AFM files key glyphs by StandardEncoding code, but StandardFont
+		// glyph IDs are rendered as Unicode code points. Outside the ASCII range
+		// the two differ (e.g. quotesingle is code 169 = U+00A9 copyright), so
+		// resolve those names through the Adobe Glyph List instead.
+		if glyph > 0x7E && !f.IsSymbolic() {
+			if u, ok := truetype.GlyphNameToUnicode(name); ok && uint32(u) != glyph {
+				if _, err := f.glyphIndex(uint32(u)); err == nil {
+					return uint32(u), true
+				}
+			}
+		}
 		return glyph, true
 	}
 	switch name {

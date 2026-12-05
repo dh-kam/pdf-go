@@ -63,6 +63,10 @@ type TilingPattern struct {
 	name          string
 	content       []byte
 	matrix        [6]float64
+	rawMatrix     [6]float64
+	hasRawMatrix  bool
+	dpiScaleX     float64
+	dpiScaleY     float64
 	bbox          [4]float64
 	paintType     int
 	tilingType    TilingType
@@ -99,6 +103,33 @@ func (p *TilingPattern) Matrix() [6]float64 {
 // SetMatrix sets the pattern transformation matrix.
 func (p *TilingPattern) SetMatrix(matrix [6]float64) {
 	p.matrix = matrix
+}
+
+// RawMatrix returns the uncomposed pattern dictionary /Matrix before page/form baseTransform.
+func (p *TilingPattern) RawMatrix() [6]float64 {
+	return p.rawMatrix
+}
+
+// HasRawMatrix reports whether RawMatrix was explicitly recorded.
+func (p *TilingPattern) HasRawMatrix() bool {
+	return p.hasRawMatrix
+}
+
+// SetRawMatrix records the raw pattern dictionary /Matrix.
+func (p *TilingPattern) SetRawMatrix(matrix [6]float64) {
+	p.rawMatrix = matrix
+	p.hasRawMatrix = true
+}
+
+// DPIScale returns the page DPI scale factors (hDPI/72, vDPI/72) when recorded.
+func (p *TilingPattern) DPIScale() (float64, float64) {
+	return p.dpiScaleX, p.dpiScaleY
+}
+
+// SetDPIScale records the page DPI scale factors (hDPI/72, vDPI/72).
+func (p *TilingPattern) SetDPIScale(sx, sy float64) {
+	p.dpiScaleX = sx
+	p.dpiScaleY = sy
 }
 
 // GetPaintType returns the paint type (1=colored, 2=uncolored).

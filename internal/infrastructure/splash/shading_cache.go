@@ -1,12 +1,8 @@
 package splash
 
 import (
-	"fmt"
 	"math"
-	"os"
 	"sort"
-	"strconv"
-	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
@@ -62,20 +58,9 @@ func newSplashUnivariateShadingColorCache(shading *entity.Shading, ctm [6]float6
 		maxSize = 2
 	}
 	if float64(maxSize) > area {
-		if os.Getenv("PDF_DEBUG_SPLASH_SHADING_CACHE_TRACE") != "" {
-			fmt.Fprintf(os.Stderr, "SPLASH_SHADING_CACHE BAIL maxSize=%d area=%.6g\n", maxSize, area)
-		}
 		return nil
 	}
 
-	if os.Getenv("PDF_DEBUG_SPLASH_SHADING_CACHE_TRACE") != "" {
-		fmt.Fprintf(os.Stderr, "SPLASH_SHADING_CACHE maxSize=%d tMin=%.17g tMax=%.17g sMin=%.17g sMax=%.17g dist=%.17g area=%.17g\n",
-			maxSize, tMin, tMax, sMin, sMax, distance, area)
-	}
-	if os.Getenv("PDF_DEBUG_SPLASH_SHADING_CACHE_TRACE") != "" {
-		fmt.Fprintf(os.Stderr, "SPLASH_SHADING_CACHE maxSize=%d tMin=%.17g tMax=%.17g sMin=%.17g sMax=%.17g dist=%.17g area=%.17g\n",
-			maxSize, tMin, tMax, sMin, sMax, distance, area)
-	}
 	cache := &splashUnivariateShadingColorCache{
 		bounds: make([]float64, maxSize),
 		coeff:  float64(maxSize-1) / (tMax - tMin),
@@ -91,10 +76,6 @@ func newSplashUnivariateShadingColorCache(shading *entity.Shading, ctm [6]float6
 		}
 		cache.bounds[i] = t
 		cache.values[i] = values
-	}
-	if os.Getenv("PDF_DEBUG_SPLASH_CACHE_TRACE") != "" {
-		fmt.Fprintf(os.Stderr, "SPLASH_CACHE_TRACE type=%d bbox=%v s=(%.12f,%.12f) t=(%.12f,%.12f) distance=%.12f norm=%.12f area=%.12f size=%d\n",
-			shading.GetShadingType(), bbox, sMin, sMax, tMin, tMax, distance, splashMatrixNorm(ctm), area, maxSize)
 	}
 	return cache
 }
@@ -131,27 +112,7 @@ func (c *splashUnivariateShadingColorCache) Evaluate(t float64) ([]float64, bool
 	for i := range out {
 		out[i] = ix*lower[i] + x*upper[i]
 	}
-	if shouldTraceSplashCacheT(t) {
-		fmt.Fprintf(os.Stderr, "SPLASH_CACHE_EVAL_TRACE t=%.12f last=%d lowerBound=%.12f upperBound=%.12f x=%.12f lower=%v upper=%v out=%v\n",
-			t, last, c.bounds[last-1], c.bounds[last], x, lower, upper, out)
-	}
 	return out, true
-}
-
-func shouldTraceSplashCacheT(t float64) bool {
-	raw := strings.TrimSpace(os.Getenv("PDF_DEBUG_SPLASH_CACHE_T_TRACE"))
-	if raw == "" {
-		return false
-	}
-	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ';' || r == ',' || r == ' ' || r == '\t' || r == '\n'
-	}) {
-		target, err := strconv.ParseFloat(strings.TrimSpace(part), 64)
-		if err == nil && math.Abs(t-target) < 1e-9 {
-			return true
-		}
-	}
-	return false
 }
 
 func splashUnivariateDomain(shading *entity.Shading) (float64, float64) {

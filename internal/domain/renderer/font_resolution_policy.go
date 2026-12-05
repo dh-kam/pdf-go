@@ -2,8 +2,8 @@ package renderer
 
 import (
 	"crypto/sha256"
-	"os"
 	"strings"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/font/cff"
@@ -31,32 +31,7 @@ func (defaultFontCandidateResolver) ResolveCandidate(e *Evaluator, dict *entity.
 }
 
 func (e *Evaluator) resolveType1FontCandidate(baseFont string, embeddedFontData []byte, embeddedErr error) entity.Font {
-	type1Mode := strings.TrimSpace(os.Getenv("PDF_DEBUG_TYPE1_MODE"))
-
-	if shouldUseFallbackType1ForBaseFontDebug(baseFont) {
-		if preferred, ok := e.preferredFallbackFont(baseFont); ok {
-			return preferred
-		}
-		font, err := e.getDefaultFont(baseFont)
-		if err == nil {
-			return font
-		}
-	}
-
-	if shouldUseEmbeddedType1ForBaseFontDebug(baseFont) {
-		if font := e.newEmbeddedType1Font(embeddedFontData, embeddedErr); font != nil {
-			return font
-		}
-	}
-
-	if type1Mode == "fallback-first" {
-		if preferred, ok := e.preferredFallbackFont(baseFont); ok {
-			return preferred
-		}
-		return e.newEmbeddedType1Font(embeddedFontData, embeddedErr)
-	}
-
-	// Default: embedded-first — use the actual embedded Type1 font data
+	// Default: embedded-first — use the actual embedded Type1 font data.
 	if font := e.newEmbeddedType1Font(embeddedFontData, embeddedErr); font != nil {
 		return font
 	}
@@ -105,10 +80,12 @@ func (e *Evaluator) resolveType0FontCandidate(dict *entity.Dict, baseFont string
 					embeddedFontData,
 					embeddedErr,
 				)
+				useExternalUnicodeCMap := unwrapTrueTypeFont(font) != nil && (embeddedErr != nil || len(embeddedFontData) == 0)
 				font = &cidIdentityFont{
-					base:                font,
-					toUnicode:           toUnicode,
-					preferToUnicodeCMap: preferToUnicodeCMap,
+					base:                   font,
+					toUnicode:              toUnicode,
+					preferToUnicodeCMap:    preferToUnicodeCMap,
+					useExternalUnicodeCMap: useExternalUnicodeCMap,
 				}
 				// Poppler's GfxCIDFont keeps /W and /DW advances keyed by CID.
 				// Apply metrics after the wrapper so CharCodeToGlyph uses the
@@ -121,17 +98,21 @@ func (e *Evaluator) resolveType0FontCandidate(dict *entity.Dict, baseFont string
 	return font
 }
 
-func shouldUseToUnicodeCMapForCIDIdentity(baseFont string, toUnicode map[uint32]rune, embeddedFontData []byte, embeddedErr error) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("PDF_DEBUG_CID_IDENTITY_TOUNICODE_CMAP"))) {
-	case "1", "true", "yes", "on":
-		return true
-	case "0", "false", "no", "off":
-		return false
-	case "auto":
-		return shouldAutoUseToUnicodeCMapForCIDIdentity(baseFont, toUnicode, embeddedFontData, embeddedErr)
-	default:
-		return shouldAutoUseToUnicodeCMapForCIDIdentity(baseFont, toUnicode, embeddedFontData, embeddedErr)
+func unwrapTrueTypeFont(font entity.Font) *truetype.Font {
+	if font == nil {
+		return nil
 	}
+	if ttf, ok := font.(*truetype.Font); ok {
+		return ttf
+	}
+	if unwrapper, ok := font.(fontBaseUnwrapper); ok {
+		return unwrapTrueTypeFont(unwrapper.BaseFont())
+	}
+	return nil
+}
+
+func shouldUseToUnicodeCMapForCIDIdentity(baseFont string, toUnicode map[uint32]rune, embeddedFontData []byte, embeddedErr error) bool {
+	return shouldAutoUseToUnicodeCMapForCIDIdentity(baseFont, toUnicode, embeddedFontData, embeddedErr)
 }
 
 func shouldAutoUseToUnicodeCMapForCIDIdentity(baseFont string, toUnicode map[uint32]rune, embeddedFontData []byte, embeddedErr error) bool {
@@ -180,34 +161,9 @@ func (e *Evaluator) wrapCIDFontType0CWithCIDToGIDMap(font entity.Font) entity.Fo
 	if font.IsCIDFont() {
 		return font
 	}
-	if !shouldEnableCIDFontType0CCIDToGIDMapDebug() {
-		return &cidDirectFont{base: font}
-	}
-	mapper, ok := font.(cidToGIDMapFont)
-	if !ok {
-		return &cidDirectFont{base: font}
-	}
-	cidToGID, ok := mapper.CIDToGIDMap()
-	if !ok || len(cidToGID) == 0 {
-		return &cidDirectFont{base: font}
-	}
-	return &cidToGIDMappedFont{
-		base:     font,
-		cidToGID: cidToGID,
-	}
-}
-
-func shouldEnableCIDFontType0CCIDToGIDMapDebug() bool {
 	// Poppler SplashOutputDev loads raw CIDFontType0/CIDFontType0C descendants
-	// through loadCIDFont without passing a codeToGID map. Keep the reversed CFF
-	// charset mapping as a diagnostic opt-in because OpenType CFF and TrueType
-	// descendants use separate mapping paths.
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("PDF_DEBUG_CIDTYPE0C_CIDTOGID_MAP"))) {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	// through loadCIDFont without passing a codeToGID map.
+	return &cidDirectFont{base: font}
 }
 
 func (e *Evaluator) resolveFirstDescendantFontDict(dict *entity.Dict) (*entity.Dict, bool) {
@@ -429,19 +385,48 @@ func parseHexToken(s string) (uint32, bool) {
 	return v, true
 }
 
+const maxSharedEmbeddedFontCacheEntries = 512
+
+var (
+	sharedEmbeddedType1FontCacheMu sync.RWMutex
+	sharedEmbeddedType1FontCache   = make(map[embeddedFontCacheKey]entity.Font)
+
+	sharedEmbeddedCFFFontCacheMu sync.RWMutex
+	sharedEmbeddedCFFFontCache   = make(map[embeddedFontCacheKey]*cff.Font)
+
+	sharedEmbeddedTrueTypeFontCacheMu sync.RWMutex
+	sharedEmbeddedTrueTypeFontCache   = make(map[embeddedFontCacheKey]entity.Font)
+)
+
+func embeddedCFFFontFromBytes(fontData []byte) (*cff.Font, error) {
+	key, cacheable := embeddedFontDataCacheKey(fontData)
+	if cacheable {
+		sharedEmbeddedCFFFontCacheMu.RLock()
+		cached := sharedEmbeddedCFFFontCache[key]
+		sharedEmbeddedCFFFontCacheMu.RUnlock()
+		if cached != nil {
+			return cached, nil
+		}
+	}
+
+	cffFont, err := cff.NewFont(fontData)
+	if err != nil {
+		return nil, err
+	}
+	if cacheable {
+		sharedEmbeddedCFFFontCacheMu.Lock()
+		if len(sharedEmbeddedCFFFontCache) >= maxSharedEmbeddedFontCacheEntries {
+			clear(sharedEmbeddedCFFFontCache)
+		}
+		sharedEmbeddedCFFFontCache[key] = cffFont
+		sharedEmbeddedCFFFontCacheMu.Unlock()
+	}
+	return cffFont, nil
+}
+
 func (e *Evaluator) newEmbeddedType1Font(fontData []byte, fontErr error) entity.Font {
 	if fontErr != nil {
 		return nil
-	}
-
-	// Poppler routes FontFile3 /Subtype /Type1C through its Type1C loader.
-	// This gate is intentionally diagnostic for now: the current CFF wrapper
-	// lacks full Poppler/FoFi width and encoding parity, so defaulting to it
-	// causes broad text-layout regressions even though the route is structural.
-	if shouldPreferCFFForType1CDebug() && looksLikeCFFEmbeddedFont(fontData) {
-		if cffFont, cffErr := cff.NewFont(fontData); cffErr == nil {
-			return cffFont
-		}
 	}
 
 	if font := e.embeddedType1FontFromBytes(fontData); font != nil {
@@ -450,7 +435,7 @@ func (e *Evaluator) newEmbeddedType1Font(fontData []byte, fontErr error) entity.
 
 	// Type1 parser failed — try CFF (Type1C) format via FreeType.
 	// PDF embeds CFF fonts in FontFile3 streams; they use glyph names for encoding.
-	cffFont, cffErr := cff.NewFont(fontData)
+	cffFont, cffErr := embeddedCFFFontFromBytes(fontData)
 	if cffErr == nil {
 		return cffFont
 	}
@@ -459,8 +444,19 @@ func (e *Evaluator) newEmbeddedType1Font(fontData []byte, fontErr error) entity.
 
 func (e *Evaluator) embeddedType1FontFromBytes(fontData []byte) entity.Font {
 	key, cacheable := embeddedFontDataCacheKey(fontData)
-	if cacheable && e.type1FontCache != nil {
-		if cached := e.type1FontCache[key]; cached != nil {
+	if cacheable {
+		if e != nil && e.type1FontCache != nil {
+			if cached := e.type1FontCache[key]; cached != nil {
+				return cached
+			}
+		}
+		sharedEmbeddedType1FontCacheMu.RLock()
+		cached := sharedEmbeddedType1FontCache[key]
+		sharedEmbeddedType1FontCacheMu.RUnlock()
+		if cached != nil {
+			if e != nil {
+				e.ensureType1FontCache()[key] = cached
+			}
 			return cached
 		}
 	}
@@ -470,7 +466,15 @@ func (e *Evaluator) embeddedType1FontFromBytes(fontData []byte) entity.Font {
 		return nil
 	}
 	if cacheable {
-		e.ensureType1FontCache()[key] = font
+		if e != nil {
+			e.ensureType1FontCache()[key] = font
+		}
+		sharedEmbeddedType1FontCacheMu.Lock()
+		if len(sharedEmbeddedType1FontCache) >= maxSharedEmbeddedFontCacheEntries {
+			clear(sharedEmbeddedType1FontCache)
+		}
+		sharedEmbeddedType1FontCache[key] = font
+		sharedEmbeddedType1FontCacheMu.Unlock()
 	}
 	return font
 }
@@ -480,7 +484,7 @@ func (e *Evaluator) newEmbeddedCIDFontType0Candidate(fontData []byte, fontErr er
 		return nil
 	}
 	if looksLikeCFFEmbeddedFont(fontData) {
-		if cffFont, cffErr := cff.NewFont(fontData); cffErr == nil {
+		if cffFont, cffErr := embeddedCFFFontFromBytes(fontData); cffErr == nil {
 			return e.wrapCIDFontType0CWithCIDToGIDMap(cffFont)
 		}
 	}
@@ -505,26 +509,39 @@ func (e *Evaluator) shouldTrustEmbeddedType1CFont(dict *entity.Dict) bool {
 	return err == nil && looksLikeCFFEmbeddedFont(fontData)
 }
 
-func shouldPreferCFFForType1CDebug() bool {
-	return strings.TrimSpace(os.Getenv("PDF_DEBUG_TYPE1C_CFF_FIRST")) == "1"
-}
-
 func (e *Evaluator) newEmbeddedTrueTypeFont(fontData []byte, fontErr error) entity.Font {
 	if fontErr != nil {
 		return nil
 	}
 
 	if key, cacheable := embeddedFontDataCacheKey(fontData); cacheable {
-		if e.trueTypeFontCache != nil {
+		if e != nil && e.trueTypeFontCache != nil {
 			if cached := e.trueTypeFontCache[key]; cached != nil {
 				return cached
 			}
+		}
+		sharedEmbeddedTrueTypeFontCacheMu.RLock()
+		cached := sharedEmbeddedTrueTypeFontCache[key]
+		sharedEmbeddedTrueTypeFontCacheMu.RUnlock()
+		if cached != nil {
+			if e != nil {
+				e.ensureTrueTypeFontCache()[key] = cached
+			}
+			return cached
 		}
 		font, err := truetype.NewFontFromBytes(fontData)
 		if err != nil {
 			return nil
 		}
-		e.ensureTrueTypeFontCache()[key] = font
+		if e != nil {
+			e.ensureTrueTypeFontCache()[key] = font
+		}
+		sharedEmbeddedTrueTypeFontCacheMu.Lock()
+		if len(sharedEmbeddedTrueTypeFontCache) >= maxSharedEmbeddedFontCacheEntries {
+			clear(sharedEmbeddedTrueTypeFontCache)
+		}
+		sharedEmbeddedTrueTypeFontCache[key] = font
+		sharedEmbeddedTrueTypeFontCacheMu.Unlock()
 		return font
 	}
 

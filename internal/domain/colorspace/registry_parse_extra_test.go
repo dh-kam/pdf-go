@@ -79,8 +79,6 @@ func TestRegistry_ParseColorSpace_PatternAndICC(t *testing.T) {
 }
 
 func TestICCBasedColorSpace_RGBMatrixTRCProfile(t *testing.T) {
-	t.Setenv("PDF_ENABLE_ICC_MATRIX_TRC", "1")
-
 	r := NewRegistry()
 	dict := entity.NewDict()
 	dict.Set(entity.NewName("N"), entity.NewInteger(3))
@@ -100,14 +98,30 @@ func TestICCBasedColorSpace_RGBMatrixTRCProfile(t *testing.T) {
 	assert.InDelta(t, 128, int(mid.B), 1)
 }
 
+func TestICCBasedColorSpace_GrayKTRCProfile(t *testing.T) {
+	r := NewRegistry()
+	dict := entity.NewDict()
+	dict.Set(entity.NewName("N"), entity.NewInteger(1))
+	dict.Set(entity.NewName("Alternate"), entity.NewName("DeviceGray"))
+	stream := entity.NewStream(dict, buildTestGrayGammaICCProfile(1.80078125))
+
+	cs, err := r.ParseColorSpace(entity.NewArray(entity.NewName("ICCBased"), stream))
+	require.NoError(t, err)
+	require.Equal(t, ColorSpaceICCBased, cs.Type())
+
+	got := cs.ConvertToRGBA([]float64{134.0 / 255.0})
+	assert.Equal(t, color.RGBA{R: 152, G: 152, B: 152, A: 255}, got)
+}
+
 func buildTestRGBMatrixICCProfile() []byte {
+	// ICC.1:2010 D50 PCS colorant primaries for sRGB (sum = D50 [0.9642, 1.0, 0.8249]).
 	tags := []struct {
 		sig  string
 		data []byte
 	}{
-		{sig: "rXYZ", data: buildTestXYZTag(0.4124564, 0.2126729, 0.0193339)},
-		{sig: "gXYZ", data: buildTestXYZTag(0.3575761, 0.7151522, 0.1191920)},
-		{sig: "bXYZ", data: buildTestXYZTag(0.1804375, 0.0721750, 0.9503041)},
+		{sig: "rXYZ", data: buildTestXYZTag(0.4360413, 0.2224845, 0.0139202)},
+		{sig: "gXYZ", data: buildTestXYZTag(0.3851129, 0.7169051, 0.0970672)},
+		{sig: "bXYZ", data: buildTestXYZTag(0.1430458, 0.0606104, 0.7139126)},
 		{sig: "rTRC", data: buildTestCurveGammaTag(2.2)},
 		{sig: "gTRC", data: buildTestCurveGammaTag(2.2)},
 		{sig: "bTRC", data: buildTestCurveGammaTag(2.2)},
@@ -129,6 +143,39 @@ func buildTestRGBMatrixICCProfile() []byte {
 	copy(profile[36:40], "acsp")
 	binary.BigEndian.PutUint32(profile[tagTableOffset:tagRecordOffset], uint32(len(tags)))
 
+	offset := tagDataOffset
+	for i, tag := range tags {
+		record := tagRecordOffset + i*12
+		copy(profile[record:record+4], tag.sig)
+		binary.BigEndian.PutUint32(profile[record+4:record+8], uint32(offset))
+		binary.BigEndian.PutUint32(profile[record+8:record+12], uint32(len(tag.data)))
+		copy(profile[offset:offset+len(tag.data)], tag.data)
+		offset += len(tag.data)
+	}
+	return profile
+}
+
+func buildTestGrayGammaICCProfile(gamma float64) []byte {
+	tags := []struct {
+		sig  string
+		data []byte
+	}{
+		{sig: "kTRC", data: buildTestCurveGammaTag(gamma)},
+		{sig: "wtpt", data: buildTestXYZTag(0.95047, 1.0, 1.08883)},
+	}
+	tagTableOffset := 128
+	tagRecordOffset := tagTableOffset + 4
+	tagDataOffset := tagRecordOffset + len(tags)*12
+	total := tagDataOffset
+	for _, tag := range tags {
+		total += len(tag.data)
+	}
+	profile := make([]byte, total)
+	binary.BigEndian.PutUint32(profile[0:4], uint32(total))
+	copy(profile[16:20], "GRAY")
+	copy(profile[20:24], "XYZ ")
+	copy(profile[36:40], "acsp")
+	binary.BigEndian.PutUint32(profile[tagTableOffset:tagRecordOffset], uint32(len(tags)))
 	offset := tagDataOffset
 	for i, tag := range tags {
 		record := tagRecordOffset + i*12

@@ -142,7 +142,7 @@ func parseFlags() config {
 	flag.IntVar(&cfg.workers, "workers", 4, "pdfrender workers")
 	flag.IntVar(&cfg.tileSize, "tile-size", 48, "diff marker tile size in pixels")
 	flag.BoolVar(&cfg.skipCompressedCopies, "skip-compressed-duplicates", false, "skip GeoTopo-komprimiert duplicate fixtures")
-	flag.BoolVar(&cfg.pureGoJPEG, "pure-go-jpeg", false, "run ours with pure-Go JPEG DCTDecode path by enabling djpeg-go and disabling ImageMagick JPEG fallback")
+	flag.BoolVar(&cfg.pureGoJPEG, "pure-go-jpeg", false, "run ours with pure-Go JPEG DCTDecode only (djpeg-go codec backend, no stdlib fallback)")
 	flag.BoolVar(&cfg.keepImages, "keep-images", true, "keep rendered poppler/ours/diff PNGs in the output directory")
 	flag.IntVar(&cfg.pageChunkSize, "page-chunk-size", 0, "render each document in chunks of N pages to reduce peak memory; <=0 renders whole documents")
 	flag.StringVar(&cfg.badPixelsOut, "bad-pixels-out", "", "optional CSV path for sampled mismatching pixels; relative paths are under -out")
@@ -889,7 +889,7 @@ func runLogged(cfg config, logDir, name string, pageStart, pageEnd int, command 
 	if name == "ours" {
 		cmd.Env = append(os.Environ(), "PDF_FREETYPE_GO=1")
 		if cfg.pureGoJPEG {
-			cmd.Env = append(cmd.Env, "GO_PDF_ENABLE_DJPEG_GO=1", "GO_PDF_DISABLE_IMAGEMAGICK_JPEG=1")
+			cmd.Env = append(cmd.Env, "GO_PDF_JPEG_BACKENDS=djpeg", "GO_PDF_ENABLE_DJPEG_GO=1", "GO_PDF_DISABLE_IMAGEMAGICK_JPEG=1")
 		}
 	}
 	var stdout, stderr bytes.Buffer

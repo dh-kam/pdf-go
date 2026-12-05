@@ -19,13 +19,26 @@ func NewEvaluator(operators []Operator) *Evaluator {
 	return &Evaluator{operators: operators}
 }
 
+const maxPSExecutionSteps = 100_000
+
 // Execute executes the PostScript code with the given initial stack.
 func (e *Evaluator) Execute(initialStack []float64) ([]float64, error) {
+	if len(initialStack) > maxStackSize {
+		return nil, fmt.Errorf("initial stack size %d exceeds maximum %d", len(initialStack), maxStackSize)
+	}
 	stack := NewStack(initialStack)
 	counter := 0
 	length := len(e.operators)
+	steps := 0
 
 	for counter < length {
+		if counter < 0 {
+			return nil, fmt.Errorf("postscript jump target out of range: %d", counter)
+		}
+		steps++
+		if steps > maxPSExecutionSteps {
+			return nil, fmt.Errorf("postscript execution step limit (%d) exceeded", maxPSExecutionSteps)
+		}
 		op := e.operators[counter]
 		counter++
 
@@ -78,6 +91,9 @@ func (e *Evaluator) executeOperator(op string, stack *Stack, counter int) (int, 
 			return counter, err
 		}
 		if a == 0 {
+			if math.IsNaN(b) || math.IsInf(b, 0) || b < 0 || b > float64(len(e.operators)) {
+				return counter, fmt.Errorf("invalid jump target: %v", b)
+			}
 			return int(b), nil
 		}
 
@@ -85,6 +101,9 @@ func (e *Evaluator) executeOperator(op string, stack *Stack, counter int) (int, 
 		a, err = stack.Pop()
 		if err != nil {
 			return counter, err
+		}
+		if math.IsNaN(a) || math.IsInf(a, 0) || a < 0 || a > float64(len(e.operators)) {
+			return counter, fmt.Errorf("invalid jump target: %v", a)
 		}
 		return int(a), nil
 
@@ -451,13 +470,19 @@ func (e *Evaluator) executeOperator(op string, stack *Stack, counter int) (int, 
 		if err != nil {
 			return counter, err
 		}
-		shift := int(b)
-		val := int(a)
-		var result int
-		if shift > 0 {
-			result = val << uint(shift)
+		val := int32(a)
+		var result int32
+		if math.IsNaN(b) || math.IsInf(b, 0) || b >= 32 || b <= -32 {
+			result = 0
 		} else {
-			result = val >> uint(-shift)
+			shift := int(b)
+			if shift > 0 {
+				result = int32(uint32(val) << uint(shift))
+			} else if shift < 0 {
+				result = int32(uint32(val) >> uint(-shift))
+			} else {
+				result = val
+			}
 		}
 		if err := stack.Push(float64(result)); err != nil {
 			return counter, err

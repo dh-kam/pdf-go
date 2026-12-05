@@ -22,15 +22,7 @@ type state struct {
 	strokeAdjust         bool
 	clip                 any // TODO(phase2): retype to *xpath.Clip once xpath subpkg lands.
 	next                 *state
-	grayTransfer         [256]byte
-	rgbTransferR         [256]byte
-	rgbTransferG         [256]byte
-	rgbTransferB         [256]byte
-	cmykTransferC        [256]byte
-	cmykTransferM        [256]byte
-	cmykTransferY        [256]byte
-	cmykTransferK        [256]byte
-	deviceNTransfer      [splashMaxColorComps][256]byte
+	*transferTables
 	// blendFunc mirrors SplashState::blendFunc (SplashState.h:117). Per-pixel
 	// blend formula installed by SetBlendFunc; nil means default Normal blend.
 	blendFunc BlendFunc
@@ -65,6 +57,9 @@ func (s *state) copy() *state {
 		return nil
 	}
 	c := *s
+	if c.transferTables == nil {
+		c.transferTables = &identityTransferTables
+	}
 	c.next = nil
 	if clip, ok := s.clip.(*xpath.Clip); ok && clip != nil {
 		c.clip = clip.Clone()
@@ -75,46 +70,70 @@ func (s *state) copy() *state {
 	return &c
 }
 
+type transferTables struct {
+	grayTransfer    [256]byte
+	rgbTransferR    [256]byte
+	rgbTransferG    [256]byte
+	rgbTransferB    [256]byte
+	cmykTransferC   [256]byte
+	cmykTransferM   [256]byte
+	cmykTransferY   [256]byte
+	cmykTransferK   [256]byte
+	deviceNTransfer [splashMaxColorComps][256]byte
+}
+
+var identityTransferTables = func() transferTables {
+	var t transferTables
+	for i := 0; i < 256; i++ {
+		v := byte(i)
+		t.rgbTransferR[i] = v
+		t.rgbTransferG[i] = v
+		t.rgbTransferB[i] = v
+		t.grayTransfer[i] = v
+		t.cmykTransferC[i] = v
+		t.cmykTransferM[i] = v
+		t.cmykTransferY[i] = v
+		t.cmykTransferK[i] = v
+		for cp := range t.deviceNTransfer {
+			t.deviceNTransfer[cp][i] = v
+		}
+	}
+	return t
+}()
+
 func (s *state) resetTransfer() {
 	if s == nil {
 		return
 	}
-	for i := 0; i < 256; i++ {
-		v := byte(i)
-		s.rgbTransferR[i] = v
-		s.rgbTransferG[i] = v
-		s.rgbTransferB[i] = v
-		s.grayTransfer[i] = v
-		s.cmykTransferC[i] = v
-		s.cmykTransferM[i] = v
-		s.cmykTransferY[i] = v
-		s.cmykTransferK[i] = v
-		for cp := range s.deviceNTransfer {
-			s.deviceNTransfer[cp][i] = v
-		}
-	}
+	s.transferTables = &identityTransferTables
 }
 
 func (s *state) setTransfer(red, green, blue, gray [256]byte) {
 	if s == nil {
 		return
 	}
+	base := &identityTransferTables
+	if s.transferTables != nil {
+		base = s.transferTables
+	}
+	t := *base
 	// Mirrors SplashState::setTransfer, including the subtractive tables being
 	// derived from the currently installed RGB/gray tables before replacement.
 	for i := 0; i < 256; i++ {
-		s.cmykTransferC[i] = 255 - s.rgbTransferR[255-i]
-		s.cmykTransferM[i] = 255 - s.rgbTransferG[255-i]
-		s.cmykTransferY[i] = 255 - s.rgbTransferB[255-i]
-		s.cmykTransferK[i] = 255 - s.grayTransfer[255-i]
+		t.cmykTransferC[i] = 255 - base.rgbTransferR[255-i]
+		t.cmykTransferM[i] = 255 - base.rgbTransferG[255-i]
+		t.cmykTransferY[i] = 255 - base.rgbTransferB[255-i]
+		t.cmykTransferK[i] = 255 - base.grayTransfer[255-i]
 	}
 	for i := 0; i < 256; i++ {
-		s.deviceNTransfer[0][i] = 255 - s.rgbTransferR[255-i]
-		s.deviceNTransfer[1][i] = 255 - s.rgbTransferG[255-i]
-		s.deviceNTransfer[2][i] = 255 - s.rgbTransferB[255-i]
-		s.deviceNTransfer[3][i] = 255 - s.grayTransfer[255-i]
+		t.deviceNTransfer[0][i] = 255 - base.rgbTransferR[255-i]
+		t.deviceNTransfer[1][i] = 255 - base.rgbTransferG[255-i]
+		t.deviceNTransfer[2][i] = 255 - base.rgbTransferB[255-i]
+		t.deviceNTransfer[3][i] = 255 - base.grayTransfer[255-i]
 	}
-	s.rgbTransferR = red
-	s.rgbTransferG = green
-	s.rgbTransferB = blue
-	s.grayTransfer = gray
+	t.rgbTransferR = red
+	t.rgbTransferG = green
+	t.rgbTransferB = blue
+	t.grayTransfer = gray
+	s.transferTables = &t
 }

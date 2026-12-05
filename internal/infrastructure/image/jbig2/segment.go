@@ -458,16 +458,24 @@ func (doc *nativeDocument) applyPageInfo() {
 		if width <= uint32(maxInt()) {
 			doc.pageInfo.Width = int(width)
 		}
-		if height <= uint32(maxInt()) {
-			doc.pageInfo.Height = int(height)
-		}
 		if len(segment.data) >= 17 {
 			flags := segment.data[16]
 			doc.pageInfo.DefaultPixel = flags&0x04 != 0
-			doc.pageInfo.IsStriped = flags&0x02 != 0
 		}
 		if len(segment.data) >= 19 {
-			doc.pageInfo.MaxStripeSize = int(binary.BigEndian.Uint16(segment.data[17:19]))
+			striping := binary.BigEndian.Uint16(segment.data[17:19])
+			doc.pageInfo.IsStriped = striping&0x8000 != 0
+			doc.pageInfo.MaxStripeSize = int(striping & 0x7fff)
+		}
+		if height == unknownSegmentDataLength {
+			// ISO/IEC 14492 §7.4.8.2 & Poppler JBIG2Stream::readPageInfoSeg:
+			// pageH == 0xffffffff indicates initially unknown page height starting
+			// at striping & 0x7fff and expanding dynamically with immediate regions.
+			doc.pageInfo.UnknownHeight = true
+			doc.pageInfo.Height = doc.pageInfo.MaxStripeSize
+		} else if height <= uint32(maxInt()) {
+			doc.pageInfo.UnknownHeight = false
+			doc.pageInfo.Height = int(height)
 		}
 		doc.hasPageInfo = true
 		return

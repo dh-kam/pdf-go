@@ -2,11 +2,14 @@ package jbig2
 
 import (
 	"encoding/binary"
+	stderrors "errors"
 	"fmt"
 	stdimage "image"
 
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
 )
+
+var errInvalidHalftonePatternIndex = stderrors.New("invalid halftone pattern index")
 
 type patternDictionary struct {
 	patterns []*stdimage.Gray
@@ -117,14 +120,20 @@ func parseHalftoneRegionSegment(data []byte) (halftoneRegion, error) {
 		stepY:      binary.BigEndian.Uint16(data[offset+18 : offset+20]),
 	}
 	offset += 20
-	if region.gridW <= 0 || region.gridH <= 0 {
-		return halftoneRegion{}, fmt.Errorf("invalid halftone grid size: %dx%d", region.gridW, region.gridH)
+	if err := validateJBIG2Dimensions(region.gridW, region.gridH); err != nil {
+		return halftoneRegion{}, fmt.Errorf("invalid halftone grid size: %w", err)
 	}
 	region.payload = data[offset:]
 	return region, nil
 }
 
 func decodeHalftoneRegion(region halftoneRegion, dict patternDictionary) (*stdimage.Gray, error) {
+	if err := validateJBIG2Dimensions(region.info.width, region.info.height); err != nil {
+		return nil, errors.Invalid("jbig2_halftone_region", err)
+	}
+	if err := validateJBIG2Dimensions(region.gridW, region.gridH); err != nil {
+		return nil, errors.Invalid("jbig2_halftone_region", err)
+	}
 	bpp := halftoneBitsPerPixel(len(dict.patterns))
 	pattern := dict.patterns[0]
 	if pattern == nil {
@@ -159,7 +168,7 @@ func decodeHalftoneRegion(region halftoneRegion, dict patternDictionary) (*stdim
 			if skip == nil || genericRegionPixel(skip, n, m) == 0 {
 				patternIndex := int(gray[i])
 				if patternIndex >= len(dict.patterns) || dict.patterns[patternIndex] == nil {
-					return nil, errors.Invalid("jbig2_halftone_region", fmt.Errorf("invalid pattern index %d", patternIndex))
+					return nil, errors.Invalid("jbig2_halftone_region", fmt.Errorf("%w: %d", errInvalidHalftonePatternIndex, patternIndex))
 				}
 				composeBilevelBitmap(img, dict.patterns[patternIndex], xx>>8, yy>>8, region.combOp)
 			}
@@ -189,7 +198,7 @@ func decodeHalftoneGrayImage(region halftoneRegion, skip *stdimage.Gray, gray []
 		},
 	}
 	if region.mmr {
-		decoder := NewMMRDecoder(region.payload, region.gridW, region.gridH*bpp)
+		decoder := NewMMRDecoder(region.payload, region.gridW, region.gridH)
 		for bit := bpp - 1; bit >= 0; bit-- {
 			bitmap := stdimage.NewGray(stdimage.Rect(0, 0, region.gridW, region.gridH))
 			for i := range bitmap.Pix {
@@ -199,6 +208,9 @@ func decodeHalftoneGrayImage(region halftoneRegion, skip *stdimage.Gray, gray []
 				return errors.Invalid("jbig2_halftone_region", err)
 			}
 			accumulateHalftoneGrayPlane(gray, bitmap)
+			if bit > 0 {
+				decoder.ResetForNextPlane()
+			}
 		}
 		return nil
 	}

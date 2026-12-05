@@ -46,6 +46,9 @@ func (f *Font) CIDToGIDMap() (map[uint32]uint32, bool) {
 
 // CharCodeToGlyph maps char codes through the pure Go FreeType adapter when possible.
 func (f *Font) CharCodeToGlyph(code uint32) (uint32, error) {
+	if f.IsCIDFont() {
+		return code, nil
+	}
 	if freeTypeGoAdapterEnabled() && len(f.data) > 0 && freetype.IsAvailable() {
 		if idx, ok := freetype.GetGlyphIndexByCharCode(f.data, code); ok {
 			return idx, nil
