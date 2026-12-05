@@ -3,7 +3,7 @@ name: "[05] Build pages and deploy"
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: ['[01] CI Build']
+    workflows: ['\[01\] CI Build']
     types: [completed]
     branches: [ main ]
 
