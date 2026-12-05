@@ -17,7 +17,7 @@
 # harness measures the LEGACY (image-canvas) backend; the splash backend is
 # byte-exact vs system pdftoppm on this page (verified 150dpi, 0 diff px).
 # The -0.0019pp legacy drift is a known legacy-only delta accepted while the
-# splash backend is the poppler-parity product; see TODO.ko.md follow-up.
+# splash backend is the poppler-parity product.
 GeoTopo	23	98.8528	P1
 GeoTopo	35	98.4674	P1
 GeoTopo	44	99.8137	P1

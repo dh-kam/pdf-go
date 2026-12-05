@@ -191,8 +191,6 @@ The core gate is below target and currently fails at the threshold check after g
 - [Architecture](docs/architecture.md)
 - [API](docs/api.md)
 - [Features](docs/features.md)
-- [Implementation Status](docs/implementation.md)
-- [Release Notes](docs/release_0.9.0-poppler24-02-0-202605.1.md)
-- [Rendering Progress](docs/design/progress.md)
+- [Release Notes](https://github.com/dh-kam/pdf-go/releases)
 
 Default documentation files are written in English. Korean-localized documents use the `.ko.md` suffix.

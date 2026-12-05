@@ -19,6 +19,10 @@
 
 # Local progress notes referencing external-corpus document names. Never committed.
 /TODO.md
+/TODO.ko.md
+/docs/20??????.md
+/reports/
+/research_notes/
 
 # Generated comparison outputs (rendered PNGs, poppler references, reports)
 /test/testdata/compare/gopdf_png/

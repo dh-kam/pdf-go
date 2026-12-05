@@ -1,10 +1,14 @@
 # Go PDF CLI Tools
 
-This directory contains three command-line tools for working with PDF documents:
+This directory contains the command-line tools for working with PDF documents.
 
-**Version: 0.9.0-202602.1**
+Production tools: `pdfinfo`, `pdftext`, `pdfrender` (documented below) and `pdfwasm` (the WebAssembly entry point used by `examples/browser`).
 
-Use `-v` or `--version` on any tool to print the current version.
+Diagnostic tools used for Poppler parity work: `pdfcompare` (Poppler vs pdf-go page comparison with CSV/HTML reports),
+`pdfopstats` (content-stream operator statistics and traces), `pixeldiff`, `splash_pixel_diff` and `compare_pixels`
+(PNG pixel diffs). Run any of them with `-h` for its flags.
+
+Use `-v` or `--version` on `pdfinfo`, `pdftext` and `pdfrender` to print the current version.
 
 ## Tools
 
@@ -25,6 +29,7 @@ pdfinfo [options] <pdf-file> [pdf-file ...]
 - `-m, --metadata` - Show XMP metadata
 - `-o, --outlines` - Show document outlines/bookmarks
 - `-f, --form-fields` - Show flattened AcroForm fields
+- `-password PWD` - Password for encrypted PDFs
 
 **Examples:**
 ```bash
