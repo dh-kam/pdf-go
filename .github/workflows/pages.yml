@@ -2,12 +2,10 @@ name: "[05] Build pages and deploy"
 
 on:
   workflow_dispatch:
-  push:
+  workflow_run:
+    workflows: ['[01] CI Build']
+    types: [completed]
     branches: [ main ]
-    paths:
-      - 'cmd/pdfwasm/**'
-      - 'examples/browser/**'
-      - '.github/workflows/pages.yml'
 
 permissions:
   contents: read
@@ -20,6 +18,11 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_sha == github.sha)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

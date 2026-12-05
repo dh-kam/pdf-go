@@ -3,17 +3,22 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>pdf-go WASM Renderer</title>
+    <meta name="description" content="Render a local PDF in your browser with pdf-go and WebAssembly." />
+    <title>PDF Renderer · pdf-go</title>
     <style>
       :root {
         color-scheme: light;
-        --ink: #17201a;
-        --muted: #667064;
-        --paper: #f8f2e7;
-        --panel: #fffaf0;
-        --line: #d7cab8;
-        --accent: #cc4b24;
-        --accent-dark: #893018;
+        --ink: #172033;
+        --muted: #53617a;
+        --surface: #ffffff;
+        --background: #f3f5f9;
+        --line: #dce3ee;
+        --accent: #3447c9;
+        --accent-dark: #2939a9;
+        --accent-light: #edf0ff;
+        --radius: 16px;
+        --shadow: 0 1px 2px #17203309, 0 8px 24px #17203308;
+        font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       }
 
       * {
@@ -24,290 +29,698 @@
         margin: 0;
         min-height: 100vh;
         color: var(--ink);
-        font-family: Georgia, "Times New Roman", serif;
-        background:
-          radial-gradient(circle at 12% 18%, rgba(204, 75, 36, 0.13), transparent 34rem),
-          linear-gradient(135deg, #fbf7ee 0%, #ece0cd 100%);
+        background: var(--background);
+      }
+
+      .site-header {
+        color: white;
+        background: #141c32;
+        border-bottom: 1px solid #283450;
+      }
+
+      .container {
+        width: min(100% - 64px, 1440px);
+        margin-inline: auto;
+      }
+
+      .header-inner {
+        display: flex;
+        min-height: 64px;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      .brand,
+      .source-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .brand {
+        font-size: 1.15rem;
+        font-weight: 750;
+        letter-spacing: -0.045em;
+      }
+
+      .brand-mark {
+        display: grid;
+        width: 33px;
+        height: 33px;
+        place-items: center;
+        border: 1px solid #6576f1;
+        border-radius: 9px;
+        background: #4356da;
+      }
+
+      .file-icon {
+        display: block;
+        width: 15px;
+        height: 19px;
+        position: relative;
+        border: 1.5px solid currentColor;
+        border-radius: 2px;
+      }
+
+      .file-icon::before {
+        content: "";
+        position: absolute;
+        left: 3px;
+        right: 3px;
+        top: 6px;
+        height: 1px;
+        background: currentColor;
+        box-shadow: 0 4px currentColor;
+      }
+
+      .source-link {
+        min-height: 40px;
+        padding: 0 12px;
+        border: 1px solid #46526c;
+        border-radius: 8px;
+        color: #f5f7ff;
+        font-size: 0.85rem;
+        font-weight: 600;
+        text-decoration: none;
+      }
+
+      .source-link:hover {
+        background: #2a3655;
+      }
+
+      .source-link:focus-visible {
+        outline-color: #a4afff;
       }
 
       main {
-        width: calc(100% - 32px);
-        margin: 0 auto;
-        padding: 40px 0;
-      }
-
-      header {
-        display: grid;
-        grid-template-columns: 1.1fr 0.9fr;
-        gap: 28px;
-        align-items: end;
-        margin-bottom: 24px;
-      }
-
-      h1 {
-        margin: 0;
-        font-size: clamp(2.2rem, 5vw, 5rem);
-        line-height: 0.92;
-        letter-spacing: -0.06em;
+        padding-block: 36px 48px;
       }
 
       .intro {
+        margin-bottom: 26px;
+      }
+
+      h1,
+      h2,
+      p {
         margin: 0;
-        color: var(--muted);
-        font-size: 1rem;
-        line-height: 1.5;
       }
 
-      .toolbar,
-      .viewer {
+      h1 {
+        font-size: clamp(2rem, 4.3vw, 3.4rem);
+        letter-spacing: -0.065em;
+        line-height: 1.06;
+        font-weight: 780;
+      }
+
+      .intro p {
+        margin-top: 10px;
+        color: var(--muted);
+        line-height: 1.55;
+      }
+
+      .workspace {
+        display: grid;
+        grid-template-columns: 292px minmax(0, 1fr);
+        gap: 20px;
+        align-items: start;
+      }
+
+      .panel {
+        min-width: 0;
         border: 1px solid var(--line);
-        background: color-mix(in srgb, var(--panel) 88%, white);
-        box-shadow: 0 24px 60px rgba(56, 42, 26, 0.14);
+        border-radius: var(--radius);
+        background: var(--surface);
+        box-shadow: var(--shadow);
       }
 
-      .toolbar {
-        display: grid;
-        grid-template-columns: 1.8fr repeat(4, minmax(96px, 1fr)) auto;
-        gap: 14px;
-        align-items: end;
-        padding: 18px;
-        margin-bottom: 20px;
+      .sidebar-section {
+        padding: 20px;
       }
 
-      label {
+      .sidebar-section + .sidebar-section {
+        border-top: 1px solid var(--line);
+      }
+
+      h2 {
+        font-size: 0.98rem;
+        font-weight: 700;
+        line-height: 1.4;
+        letter-spacing: -0.02em;
+      }
+
+      .file-picker {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        min-height: 62px;
+        margin-top: 12px;
+        padding: 9px;
+        border: 1px dashed #9aa8ea;
+        border-radius: 10px;
+        background: #f5f6ff;
+        color: var(--accent-dark);
+      }
+
+      .file-picker:hover {
+        border-color: var(--accent);
+        background: #eef0ff;
+      }
+
+      .file-picker:focus-within {
+        outline: 3px solid var(--accent);
+        outline-offset: 3px;
+      }
+
+      .file-picker input {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        cursor: pointer;
+        opacity: 0;
+      }
+
+      .file-picker:has(input:disabled) {
+        opacity: 0.7;
+      }
+
+      .file-picker input:disabled {
+        cursor: wait;
+      }
+
+      .picker-icon {
+        flex: none;
         display: grid;
-        gap: 6px;
+        width: 34px;
+        height: 34px;
+        place-items: center;
+        border: 1px solid #dce1ff;
+        border-radius: 8px;
+        background: #e6ebff;
+      }
+
+      .picker-text {
+        display: grid;
+        min-width: 0;
+        gap: 2px;
+      }
+
+      .picker-text strong {
+        font-size: 0.85rem;
+      }
+
+      .file-name {
+        overflow: hidden;
         color: var(--muted);
-        font-size: 0.78rem;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
+        font-size: 0.75rem;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
+      .settings-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 13px 9px;
+        margin-top: 12px;
+      }
+
+      .settings-grid label {
+        display: grid;
+        min-width: 0;
+        gap: 5px;
+        font-size: 0.8rem;
+        font-weight: 650;
+      }
+
+      .backend-field {
+        grid-column: 1 / -1;
+      }
+
+      .backend-hint {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 0.73rem;
+        line-height: 1.4;
+      }
+
+      button,
       input,
-      select,
-      button {
+      select {
         min-height: 42px;
-        border: 1px solid var(--line);
-        border-radius: 0;
-        padding: 8px 10px;
+        border: 1px solid #bec9dc;
+        border-radius: 8px;
         color: var(--ink);
-        background: white;
+        background: var(--surface);
         font: inherit;
       }
 
+      input,
+      select {
+        width: 100%;
+        padding: 7px;
+        font-size: 0.9rem;
+        font-variant-numeric: tabular-nums;
+      }
+
       button {
-        border-color: var(--accent);
-        color: white;
-        background: var(--accent);
+        padding: 8px 12px;
         cursor: pointer;
-        font-weight: 700;
+        font-size: 0.83rem;
+        font-weight: 650;
+      }
+
+      :focus-visible {
+        outline: 3px solid var(--accent);
+        outline-offset: 3px;
       }
 
       button:disabled {
-        cursor: not-allowed;
-        opacity: 0.55;
-      }
-
-      .status {
-        min-height: 28px;
-        margin-bottom: 14px;
-        color: var(--accent-dark);
-        font-size: 0.95rem;
-      }
-
-      .log {
-        max-height: 180px;
-        overflow: auto;
-        margin: 0 0 18px;
-        padding: 14px;
-        border: 1px solid var(--line);
-        color: #3a3026;
-        background: rgba(255, 250, 240, 0.78);
-        font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
-        font-size: 0.78rem;
-        line-height: 1.45;
-        white-space: pre-wrap;
-      }
-
-      .view-controls {
-        display: flex;
-        justify-content: flex-end;
-        align-items: center;
-        gap: 10px;
-        margin: 0 0 14px;
-      }
-
-      .view-label {
-        color: var(--muted);
-        font-size: 0.78rem;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
-      }
-
-      .view-mode {
-        min-height: 36px;
-        padding: 6px 12px;
+        color: #6b768a;
         border-color: var(--line);
-        color: var(--accent-dark);
-        background: rgba(255, 250, 240, 0.86);
+        background: #f3f5f9;
+        cursor: not-allowed;
       }
 
-      .view-mode[aria-pressed="true"] {
-        border-color: var(--accent-dark);
+      .primary-button {
+        width: 100%;
+        margin-top: 16px;
+        border-color: var(--accent);
         color: white;
+        background: var(--accent);
+      }
+
+      .primary-button:not(:disabled):hover {
+        border-color: var(--accent-dark);
         background: var(--accent-dark);
       }
 
-      .viewer {
+      .primary-button:disabled {
+        color: #4a588a;
+        border-color: #d7def8;
+        background: #e8edfc;
+      }
+
+      .diagnostics {
+        border-top: 1px solid var(--line);
+      }
+
+      .diagnostics summary {
+        min-height: 48px;
+        padding: 14px 20px;
+        border-radius: 0 0 var(--radius) var(--radius);
+        color: var(--muted);
+        cursor: pointer;
+        font-size: 0.8rem;
+        font-weight: 600;
+      }
+
+      .diagnostics summary:hover {
+        color: var(--accent-dark);
+      }
+
+      .log {
+        max-height: 170px;
         overflow: auto;
-        min-height: 420px;
-        padding: 24px;
+        margin: 0 14px 14px;
+        padding: 11px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        color: var(--ink);
+        background: var(--background);
+        font: 0.69rem/1.5 ui-monospace, "SFMono-Regular", Consolas, monospace;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
       }
 
-      .page-stage {
+      .viewer-controls {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px 14px;
+        padding: 11px 16px;
+      }
+
+      .preview-controls,
+      .page-controls,
+      .view-controls {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+
+      .preview-controls {
+        gap: 12px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+
+      .page-count {
+        min-width: 43px;
+        color: var(--muted);
+        font-size: 0.79rem;
+        font-variant-numeric: tabular-nums;
+        text-align: center;
+        white-space: nowrap;
+      }
+
+      .page-nav {
         display: grid;
-        grid-template-columns: 56px minmax(0, 1fr) 56px;
-        gap: 16px;
-        align-items: start;
-        min-width: 0;
+        width: 40px;
+        min-height: 40px;
+        place-items: center;
+        padding: 0;
       }
 
-      .canvas-wrap {
+      .page-nav span {
+        width: 7px;
+        height: 7px;
+        border: solid currentColor;
+        border-width: 2px 2px 0 0;
+      }
+
+      #prev-page span {
+        transform: rotate(-135deg);
+      }
+
+      #next-page span {
+        transform: rotate(45deg);
+      }
+
+      .page-nav:not(:disabled):hover,
+      .view-mode:hover {
+        color: var(--accent-dark);
+        background: var(--accent-light);
+      }
+
+      .view-controls {
+        gap: 3px;
+        padding: 3px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #f4f6fa;
+      }
+
+      .view-mode {
+        min-height: 32px;
+        border-color: transparent;
+        border-radius: 7px;
+        padding: 4px 9px;
+        color: var(--muted);
+        background: transparent;
+        white-space: nowrap;
+      }
+
+      .view-mode[aria-pressed="true"] {
+        border-color: #dce3f8;
+        color: var(--accent-dark);
+        background: var(--surface);
+        box-shadow: 0 1px 2px #17203315;
+      }
+
+      .preview-surface {
         min-width: 0;
-        width: 100%;
+        max-height: max(345px, calc(100dvh - 350px));
+        overflow: auto;
+        padding: clamp(14px, 3.1vw, 40px);
+        border-block: 1px solid var(--line);
+        background-color: #e9edf4;
+        background-image: radial-gradient(#c7d1e2 1px, transparent 1px);
+        background-size: 16px 16px;
       }
 
       .canvas-wrap[data-rendered="false"] {
         display: grid;
-        min-height: 320px;
+        min-height: clamp(285px, 47vh, 530px);
         place-items: center;
       }
 
-      .canvas-wrap[data-rendered="false"] canvas {
-        width: 1px;
-        height: 1px;
-        box-shadow: none;
+      .empty-state {
+        display: grid;
+        justify-items: center;
+        gap: 7px;
+        text-align: center;
       }
 
-      .canvas-wrap[data-view-mode="fit-width"][data-rendered="true"] canvas {
-        width: 100%;
+      .empty-state strong {
+        font-size: 1.08rem;
+        letter-spacing: -0.025em;
       }
 
-      .canvas-wrap[data-view-mode="actual-size"][data-rendered="true"] canvas {
-        width: auto;
+      .empty-state p {
+        color: var(--muted);
+        font-size: 0.84rem;
       }
 
-      .page-nav {
-        position: sticky;
-        top: 24px;
-        width: 56px;
-        min-height: 72px;
-        margin-top: 24px;
-        padding: 0;
-        border-color: var(--accent);
-        color: var(--accent-dark);
-        background: rgba(255, 250, 240, 0.86);
-        box-shadow: 0 12px 28px rgba(56, 42, 26, 0.12);
-        font-size: 2.4rem;
-        line-height: 1;
+      .paper-stack {
+        display: grid;
+        position: relative;
+        width: 72px;
+        height: 86px;
+        margin: 0 0 20px;
+        place-items: center;
+        isolation: isolate;
+        transform: rotate(-7deg);
       }
 
-      .page-nav:not(:disabled):hover {
-        color: white;
-        background: var(--accent);
+      .paper-stack::before,
+      .paper-stack::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        border: 1px solid #bac7df;
+        border-radius: 10px;
+      }
+
+      .paper-stack::before {
+        z-index: -2;
+        transform: rotate(16deg) translate(5px, 4px);
+        background: #dce4ff;
+      }
+
+      .paper-stack::after {
+        z-index: -1;
+        background: #fbfcff;
+        box-shadow: 0 7px 16px #26355d1a;
+      }
+
+      .paper-stack .file-icon {
+        width: 27px;
+        height: 33px;
+        border-width: 2px;
+        color: var(--accent);
+      }
+
+      .paper-stack .file-icon::before {
+        left: 5px;
+        right: 5px;
+        top: 9px;
+        height: 2px;
+        box-shadow: 0 6px currentColor;
       }
 
       canvas {
         display: block;
         width: auto;
-        max-width: none;
         height: auto;
-        margin: 0 auto;
+        margin-inline: auto;
         background: white;
-        box-shadow: 0 18px 42px rgba(40, 30, 20, 0.2);
+        box-shadow: 0 1px 2px #17203312, 0 12px 30px #17203324;
       }
 
-      @media (max-width: 820px) {
-        header,
-        .toolbar {
-          grid-template-columns: 1fr;
+      .canvas-wrap[data-rendered="false"] canvas,
+      .canvas-wrap[data-rendered="true"] .empty-state {
+        display: none;
+      }
+
+      .canvas-wrap[data-view-mode="fit-width"] canvas {
+        width: 100%;
+      }
+
+      .status {
+        display: flex;
+        min-height: 43px;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 16px;
+        color: var(--muted);
+        font-size: 0.77rem;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+
+      .status::before {
+        content: "";
+        flex: none;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #687897;
+      }
+
+      .status[data-state="ready"]::before {
+        background: #09845b;
+      }
+
+      .status[data-state="busy"]::before {
+        background: var(--accent);
+      }
+
+      .status[data-state="error"] {
+        color: #a02832;
+      }
+
+      .status[data-state="error"]::before {
+        background: currentColor;
+      }
+
+      @media (max-width: 880px) {
+        .container {
+          width: calc(100% - 36px);
         }
 
-        .view-controls {
-          justify-content: stretch;
+        .workspace {
+          grid-template-columns: 250px minmax(0, 1fr);
+          gap: 14px;
         }
 
-        .view-mode {
-          flex: 1;
+        .sidebar-section {
+          padding: 16px;
+        }
+      }
+
+      @media (max-width: 720px) {
+        main {
+          padding-block: 26px 32px;
         }
 
-        .page-stage {
-          grid-template-columns: 44px minmax(0, 1fr) 44px;
-          gap: 10px;
+        .workspace {
+          grid-template-columns: minmax(0, 1fr);
         }
 
-        .page-nav {
-          width: 44px;
-          min-height: 58px;
-          font-size: 1.8rem;
+        .viewer-controls {
+          flex-wrap: wrap;
+        }
+
+        .preview-controls {
+          gap: 7px;
+        }
+
+        .preview-surface {
+          max-height: 68dvh;
+        }
+      }
+
+      @media (max-width: 400px) {
+        .container {
+          width: calc(100% - 24px);
+        }
+
+        .preview-controls {
+          width: 100%;
+          justify-content: space-between;
         }
       }
     </style>
   </head>
   <body>
-    <main>
-      <header>
-        <h1>pdf-go<br />WASM</h1>
-        <p class="intro">
-          Load a local PDF file, render it with the pure Go Splash-compatible backend in a Web Worker, and paint the returned RGBA pixels onto the canvas.
-        </p>
-      </header>
-
-      <section class="toolbar" aria-label="PDF renderer controls">
-        <label>
-          PDF file
-          <input id="file" type="file" accept="application/pdf,.pdf" />
-        </label>
-        <label>
-          Page
-          <input id="page" type="number" min="1" value="1" />
-        </label>
-        <label>
-          DPI
-          <input id="dpi" type="number" min="36" max="300" value="144" />
-        </label>
-        <label>
-          Scale
-          <input id="scale" type="number" min="0.1" max="4" step="0.1" value="1" />
-        </label>
-        <label>
-          Backend
-          <select id="backend">
-            <option value="splash" selected>Splash</option>
-            <option value="image-canvas">Image Canvas</option>
-          </select>
-        </label>
-        <button id="render" disabled>Render</button>
-      </section>
-
-      <div id="status" class="status">Build with <code>make build-wasm</code>, then choose a PDF.</div>
-      <pre id="log" class="log" aria-label="Renderer log"></pre>
-
-      <section class="view-controls" aria-label="PDF display size">
-        <span class="view-label">Display</span>
-        <button id="view-actual" class="view-mode" type="button" data-view-mode="actual-size" aria-pressed="false">100%</button>
-        <button id="view-fit" class="view-mode" type="button" data-view-mode="fit-width" aria-pressed="true">Fit width</button>
-      </section>
-
-      <section class="viewer" aria-label="Rendered PDF page">
-        <div class="page-stage">
-          <button id="prev-page" class="page-nav" type="button" aria-label="Render previous page">&lt;</button>
-          <div id="canvas-wrap" class="canvas-wrap" data-rendered="false" data-view-mode="fit-width">
-            <canvas id="canvas" width="1" height="1"></canvas>
-          </div>
-          <button id="next-page" class="page-nav" type="button" aria-label="Render next page">&gt;</button>
+    <header class="site-header">
+      <div class="container header-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><span class="file-icon"></span></span>
+          <span>pdf-go</span>
         </div>
-      </section>
+        <a class="source-link" href="https://github.com/dh-kam/pdf-go">View source <span aria-hidden="true">↗</span></a>
+      </div>
+    </header>
+
+    <main class="container">
+      <div class="intro">
+        <h1>PDF renderer</h1>
+        <p>Render a PDF with WebAssembly. Your file stays in this browser.</p>
+      </div>
+
+      <div class="workspace">
+        <aside class="panel" aria-label="Renderer controls">
+          <section class="sidebar-section" aria-labelledby="document-heading">
+            <h2 id="document-heading">Document</h2>
+            <label class="file-picker">
+              <span class="picker-icon" aria-hidden="true"><span class="file-icon"></span></span>
+              <span class="picker-text">
+                <strong id="file-label">Choose a PDF</strong>
+                <span id="file-name" class="file-name">No file selected</span>
+              </span>
+              <input id="file" type="file" accept="application/pdf,.pdf" aria-labelledby="file-label" aria-describedby="file-name" />
+            </label>
+          </section>
+
+          <section class="sidebar-section" aria-labelledby="settings-heading">
+            <h2 id="settings-heading">Render settings</h2>
+            <div class="settings-grid">
+              <label>
+                Page
+                <input id="page" type="number" min="1" value="1" />
+              </label>
+              <label>
+                DPI
+                <input id="dpi" type="number" min="36" max="300" value="144" />
+              </label>
+              <label>
+                Scale
+                <input id="scale" type="number" min="0.1" max="4" step="0.1" value="1" />
+              </label>
+              <label class="backend-field">
+                Backend
+                <select id="backend" aria-describedby="backend-hint">
+                  <option value="splash" selected>Splash</option>
+                  <option value="image-canvas">Image Canvas</option>
+                </select>
+              </label>
+            </div>
+            <p id="backend-hint" class="backend-hint">Applied when you open a PDF.</p>
+            <button id="render" class="primary-button" type="button" disabled>Render page</button>
+          </section>
+
+          <details class="diagnostics">
+            <summary>Renderer log</summary>
+            <pre id="log" class="log" aria-label="Renderer log" tabindex="0"></pre>
+          </details>
+        </aside>
+
+        <section class="panel" aria-labelledby="preview-heading">
+          <div class="viewer-controls">
+            <h2 id="preview-heading">Page preview</h2>
+            <div class="preview-controls">
+              <div class="page-controls" role="group" aria-label="Page navigation">
+                <button id="prev-page" class="page-nav" type="button" aria-label="Previous page" disabled><span aria-hidden="true"></span></button>
+                <span id="page-count" class="page-count" aria-hidden="true">— / —</span>
+                <button id="next-page" class="page-nav" type="button" aria-label="Next page" disabled><span aria-hidden="true"></span></button>
+              </div>
+              <div class="view-controls" role="group" aria-label="Display size">
+                <button id="view-actual" class="view-mode" type="button" data-view-mode="actual-size" aria-pressed="false" aria-label="Actual size">100%</button>
+                <button id="view-fit" class="view-mode" type="button" data-view-mode="fit-width" aria-pressed="true">Fit width</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="preview-surface" role="region" aria-label="Scrollable PDF preview" tabindex="0">
+            <div id="canvas-wrap" class="canvas-wrap" data-rendered="false" data-view-mode="fit-width">
+              <div class="empty-state">
+                <span class="paper-stack" aria-hidden="true"><span class="file-icon"></span></span>
+                <strong>No page to preview</strong>
+                <p>Choose a PDF to get started.</p>
+              </div>
+              <canvas id="canvas" width="1" height="1" role="img" aria-label="Rendered PDF page">Rendered PDF page</canvas>
+            </div>
+          </div>
+
+          <div id="status" class="status" role="status" data-state="busy">Starting the PDF renderer…</div>
+        </section>
+      </div>
     </main>
 
     <script type="module" src="./main.js"></script>

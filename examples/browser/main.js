@@ -8,6 +8,8 @@ const backendInput = document.querySelector("#backend");
 const renderButton = document.querySelector("#render");
 const prevPageButton = document.querySelector("#prev-page");
 const nextPageButton = document.querySelector("#next-page");
+const fileNameNode = document.querySelector("#file-name");
+const pageCountNode = document.querySelector("#page-count");
 const statusNode = document.querySelector("#status");
 const logNode = document.querySelector("#log");
 const canvasWrap = document.querySelector("#canvas-wrap");
@@ -27,7 +29,7 @@ worker.addEventListener("message", (event) => {
     return;
   }
   if (message.type === "ready") {
-    setStatus(`WASM ready. pdf-go ${message.version || "unknown"}.`);
+    setStatus(`Renderer ready · pdf-go ${message.version || "unknown"}`, "ready");
     updateRenderState();
     return;
   }
@@ -36,7 +38,7 @@ worker.addEventListener("message", (event) => {
     pageCount = message.pageCount;
     pageInput.max = String(pageCount);
     pageInput.value = "1";
-    setStatus(`Opened ${pageCount} page(s) with ${message.backend}.`);
+    setStatus(`Opened ${pageCount} page(s) with ${message.backend}.`, "busy");
     busy = false;
     updateRenderState();
     renderCurrentPage();
@@ -48,16 +50,23 @@ worker.addEventListener("message", (event) => {
     canvas.height = message.height;
     canvasWrap.dataset.rendered = "true";
     context.putImageData(new ImageData(pixels, message.width, message.height), 0, 0);
-    setStatus(`Rendered page ${message.pageIndex + 1}/${pageCount} at ${message.width}x${message.height}.`);
+    canvas.setAttribute("aria-label", `Rendered PDF page ${message.pageIndex + 1} of ${pageCount}`);
+    setStatus(`Page ${message.pageIndex + 1} of ${pageCount} · ${message.width} × ${message.height} px`, "ready");
     busy = false;
     updateRenderState();
     return;
   }
   if (message.type === "error") {
-    setStatus(message.error || "Unknown WASM renderer error.");
+    setStatus(message.error || "Unknown WASM renderer error.", "error");
     busy = false;
     updateRenderState();
   }
+});
+
+worker.addEventListener("error", (event) => {
+  setStatus(event.message || "The PDF renderer could not start.", "error");
+  busy = false;
+  updateRenderState();
 });
 
 fileInput.addEventListener("change", async () => {
@@ -73,8 +82,10 @@ fileInput.addEventListener("change", async () => {
   documentID = 0;
   pageCount = 0;
   canvasWrap.dataset.rendered = "false";
+  fileNameNode.textContent = file.name;
+  fileNameNode.title = file.name;
   updateRenderState();
-  setStatus(`Loading ${file.name}...`);
+  setStatus(`Opening ${file.name}…`, "busy");
   appendLog("main: file selected", { file: file.name, size: file.size, backend: backendInput.value });
   let buffer;
   try {
@@ -82,7 +93,7 @@ fileInput.addEventListener("change", async () => {
     buffer = await file.arrayBuffer();
     appendLog("main: file arrayBuffer done", { bytes: buffer.byteLength });
   } catch (error) {
-    setStatus(error && error.message ? error.message : String(error));
+    setStatus(error && error.message ? error.message : String(error), "error");
     busy = false;
     updateRenderState();
     return;
@@ -155,7 +166,7 @@ function renderCurrentPage() {
   pageInput.value = String(pageNumber);
   busy = true;
   updateRenderState();
-  setStatus(`Rendering page ${pageNumber}...`);
+  setStatus(`Rendering page ${pageNumber}…`, "busy");
   appendLog("main: render requested", {
     documentID,
     pageIndex: pageNumber - 1,
@@ -178,9 +189,12 @@ function renderCurrentPage() {
 
 function updateRenderState() {
   const currentPage = clampNumber(Number(pageInput.value || 1), 1, pageCount || 1);
+  fileInput.disabled = busy;
+  backendInput.disabled = busy;
   renderButton.disabled = busy || !documentID;
   prevPageButton.disabled = busy || !documentID || currentPage <= 1;
   nextPageButton.disabled = busy || !documentID || currentPage >= pageCount;
+  pageCountNode.textContent = pageCount ? `${currentPage} / ${pageCount}` : "— / —";
 }
 
 function setViewMode(nextMode) {
@@ -195,8 +209,9 @@ function setViewMode(nextMode) {
   appendLog("main: view mode changed", { viewMode });
 }
 
-function setStatus(text) {
+function setStatus(text, state) {
   statusNode.textContent = text;
+  statusNode.dataset.state = state;
   appendLog(`status: ${text}`);
 }
 
