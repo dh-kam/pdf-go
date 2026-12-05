@@ -672,30 +672,52 @@ func annotationAppendWidgetText(
 	if da == "" {
 		return false
 	}
-	fontSize := annotationDefaultAppearanceFontSize(da)
-	if fontSize <= 0 {
+	fontName, fontSize, tfPos := annotationDATextFont(da)
+	if tfPos < 0 {
 		return false
 	}
-	x := annotationWidgetTextX(dict, dx, fontSize, borderWidth, text)
-	y := 0.5*dy - 0.4*fontSize
-	matrixX := x
-	matrixY := y
-	multiline := annotationInteger(annotationInheritedObject(page, dict, entity.Name("Ff")))&annotationTextFieldMultiline != 0
+	flags := annotationInteger(annotationInheritedObject(page, dict, entity.Name("Ff")))
+	multiline := flags&annotationTextFieldMultiline != 0
+	if flags&annotationTextFieldPassword != 0 {
+		text = strings.Repeat("*", len([]rune(text)))
+	}
+
 	if multiline {
-		x = borderWidth + 2
-		matrixX = 0
-		matrixY = dy - 3
+		// Multi-line layout (Annot.cc:4706-4735). Auto font size is not
+		// supported for multi-line fields yet.
+		if fontSize <= 0 {
+			return false
+		}
+		b.WriteString("q\n")
+		b.WriteString("BT\n")
+		b.WriteString(annotationDAWithTextMatrix(da, 0, dy-3))
+		b.WriteByte('\n')
+		fmt.Fprintf(b, "%.2f %.2f Td\n", borderWidth+2, -fontSize)
+		b.WriteString(annotationPDFLiteralString(text))
+		b.WriteString(" Tj\n")
+		b.WriteString("ET\n")
+		b.WriteString("Q\n")
+		return true
+	}
+
+	nCombs := 0
+	if flags&annotationTextFieldComb != 0 {
+		if maxLen := annotationInteger(annotationInheritedObject(page, dict, entity.Name("MaxLen"))); maxLen > 0 {
+			nCombs = maxLen
+		}
+	}
+	widthOf := annotationGlyphWidthFunc(page, annotationWidgetResources(page, dict, nil), fontName)
+	layout, ok := annotationLayoutSingleLineText(
+		da, widthOf, []rune(text), fontSize, dx, dy, borderWidth,
+		annotationWidgetQuadding(page, dict), nCombs,
+	)
+	if !ok {
+		return false
 	}
 
 	b.WriteString("q\n")
 	b.WriteString("BT\n")
-	b.WriteString(annotationDAWithTextMatrix(da, matrixX, matrixY))
-	b.WriteByte('\n')
-	if multiline {
-		fmt.Fprintf(b, "%.2f %.2f Td\n", x, -fontSize)
-	}
-	b.WriteString(annotationPDFLiteralString(text))
-	b.WriteString(" Tj\n")
+	b.WriteString(layout.commands)
 	b.WriteString("ET\n")
 	b.WriteString("Q\n")
 	return true

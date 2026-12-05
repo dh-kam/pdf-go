@@ -8,8 +8,9 @@ import (
 )
 
 // URW AFM files key glyphs by StandardEncoding code, while StandardFont renders
-// glyph IDs as Unicode code points. Names outside ASCII must resolve to their
-// Unicode value, not to the AFM code (e.g. quotesingle is AFM code 169 = U+00A9).
+// glyph IDs as Unicode code points. Names must resolve to their Unicode value,
+// not to the AFM code (e.g. quotesingle is AFM code 169 = U+00A9, and
+// quoteright is AFM code 39 = U+0027 although it is U+2019).
 func TestStandardFontGlyphIDByNameUsesUnicodeOutsideASCII(t *testing.T) {
 	font, ok := GetFont("Helvetica")
 	require.True(t, ok)
@@ -17,6 +18,8 @@ func TestStandardFontGlyphIDByNameUsesUnicodeOutsideASCII(t *testing.T) {
 	cases := map[string]uint32{
 		"quotesingle": 0x27,
 		"grave":       0x60,
+		"quoteright":  0x2019,
+		"quoteleft":   0x2018,
 		"A":           'A',
 	}
 	for name, want := range cases {
