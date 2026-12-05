@@ -80,6 +80,11 @@ jobs:
             exit 1
           fi
 
+      - name: Install fonts for render baselines
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-urw-base35
+
       - name: Run release validation gate
         run: make release-ci
 
