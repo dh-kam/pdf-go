@@ -7,9 +7,6 @@ on:
         description: Published release tag to deploy.
         required: true
         type: string
-  workflow_run:
-    workflows: ['\[03\] Release']
-    types: [completed]
 
 permissions:
   contents: read
@@ -20,27 +17,20 @@ concurrency:
 
 jobs:
   build:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - name: Download and verify the released browser bundle
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || github.event.workflow_run.head_branch }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z-]*-[0-9]{6}\.[1-9][0-9]*$ ]]; then
             echo "Invalid release tag: $RELEASE_TAG" >&2
             exit 1
           fi
           test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
-          if [ -z "$RELEASE_SHA" ]; then
-            RELEASE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
-          fi
+          release_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)"
           archive="pdf-go_${RELEASE_TAG}_js-wasm.tar.gz"
           bundle_dir="$(mktemp -d)"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
@@ -52,7 +42,7 @@ jobs:
           mkdir site
           tar -xzf "$bundle_dir/$archive" -C site
           test "$(cat site/VERSION.txt)" = "$RELEASE_TAG"
-          test "$(cat site/COMMIT.txt)" = "$RELEASE_SHA"
+          test "$(cat site/COMMIT.txt)" = "$release_sha"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
