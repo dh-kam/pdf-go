@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"errors"
 	"flag"
 	"fmt"
 	"html"
@@ -92,6 +93,7 @@ type summary struct {
 	Rows           int
 	ExactPages     int
 	ErrorRows      int
+	ReferenceCrash int
 	MatchedPixels  int64
 	TotalPixels    int64
 	OverallPercent float64
@@ -263,6 +265,9 @@ func run(cfg config) error {
 	fmt.Printf("HTML report: %s\n", filepath.Join(cfg.outDir, "index.html"))
 	fmt.Printf("CSV report:  %s\n", filepath.Join(cfg.outDir, "report.csv"))
 	fmt.Printf("Exact100:    %d/%d pages (%.2f%%)\n", sum.ExactPages, sum.Rows, percent(int64(sum.ExactPages), int64(sum.Rows)))
+	if sum.ReferenceCrash > 0 {
+		fmt.Printf("Reference crashed on %d page(s); they cannot be compared (see reference-crash rows in report.csv)\n", sum.ReferenceCrash)
+	}
 	return nil
 }
 
@@ -581,7 +586,12 @@ func comparePageRange(
 	for page := pageStart; page <= pageEnd; page++ {
 		row := pageRow{PDF: filepath.Base(job.path), PDFRel: job.rel, Page: page}
 		if popplerErr != "" {
-			row.Error = appendError(row.Error, "poppler: "+popplerErr)
+			if isReferenceCrash(popplerErr) {
+				// The reference renderer itself crashed, so no comparison is possible.
+				row.Error = appendError(row.Error, "reference-crash: poppler: "+popplerErr)
+			} else {
+				row.Error = appendError(row.Error, "poppler: "+popplerErr)
+			}
 		}
 		if oursErr != "" {
 			row.Error = appendError(row.Error, "ours: "+oursErr)
@@ -658,6 +668,12 @@ func comparePageRange(
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// isReferenceCrash reports whether a command error describes a process killed
+// by a signal (for example a Poppler segmentation fault).
+func isReferenceCrash(errText string) bool {
+	return strings.Contains(errText, "signal: ")
 }
 
 func isZeroPageRenderFailure(errText string) bool {
@@ -931,6 +947,12 @@ func runLogged(cfg config, logDir, name string, pageStart, pageEnd int, command 
 		}
 		if msg == "" {
 			msg = err.Error()
+		}
+		// A crash loses its signal name when the tool printed warnings first;
+		// keep it so callers can tell a crashed reference from a render error.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ProcessState != nil && !exitErr.ProcessState.Exited() {
+			msg += " (" + err.Error() + ")"
 		}
 		profile.err = oneLine(msg)
 		return profile.err, profile
@@ -1843,6 +1865,9 @@ func summarize(rows []pageRow, docs int) summary {
 		}
 		if row.Error != "" {
 			sum.ErrorRows++
+		}
+		if strings.Contains(row.Error, "reference-crash:") {
+			sum.ReferenceCrash++
 		}
 		sum.MatchedPixels += row.MatchedPixels
 		sum.TotalPixels += row.TotalPixels

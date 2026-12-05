@@ -339,7 +339,7 @@ coverage-core-no-cgo: coverage-no-cgo
 # Run render regression exact-compare tests without CGo dependencies
 render-regression-no-cgo:
 	@echo "Running render regression tests (no CGo)..."
-	$(NO_CGO_ENV) $(GOTEST) -v -count=1 $(NO_CGO_TAG_FLAGS) ./test/e2e -run TestCLI_PDFRender_ExactBaseline
+	PDF_RUN_EXACT_BASELINE=1 $(NO_CGO_ENV) $(GOTEST) -v -count=1 $(NO_CGO_TAG_FLAGS) ./test/e2e -run TestCLI_PDFRender_ExactBaseline
 
 # Run linter
 lint:

@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"image"
-	_ "image/png"
+	"image/png"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -763,37 +763,37 @@ func exactBaselineRenderCases(root string) []exactBaselineCase {
 			name:        "minimal_document",
 			pdfPath:     filepath.Join(root, "test", "testdata", "sample-files", "001-trivial", "minimal-document.pdf"),
 			outputName:  "minimal-document_page_0001.png",
-			baselinePNG: filepath.Join(root, "test", "testdata", "output", "minimal-document.pdf.png"),
+			baselinePNG: filepath.Join(root, "test", "testdata", "exact_baseline", "minimal-document.pdf.png"),
 		},
 		{
 			name:        "libreoffice_writer",
 			pdfPath:     filepath.Join(root, "test", "testdata", "sample-files", "002-trivial-libre-office-writer", "002-trivial-libre-office-writer.pdf"),
 			outputName:  "002-trivial-libre-office-writer_page_0001.png",
-			baselinePNG: filepath.Join(root, "test", "testdata", "output", "002-trivial-libre-office-writer.pdf.png"),
+			baselinePNG: filepath.Join(root, "test", "testdata", "exact_baseline", "002-trivial-libre-office-writer.pdf.png"),
 		},
 		{
 			name:        "pdflatex_image",
 			pdfPath:     filepath.Join(root, "test", "testdata", "sample-files", "003-pdflatex-image", "pdflatex-image.pdf"),
 			outputName:  "pdflatex-image_page_0001.png",
-			baselinePNG: filepath.Join(root, "test", "testdata", "output", "pdflatex-image.pdf.png"),
+			baselinePNG: filepath.Join(root, "test", "testdata", "exact_baseline", "pdflatex-image.pdf.png"),
 		},
 		{
 			name:        "imagemagick_images",
 			pdfPath:     filepath.Join(root, "test", "testdata", "sample-files", "007-imagemagick-images", "imagemagick-images.pdf"),
 			outputName:  "imagemagick-images_page_0001.png",
-			baselinePNG: filepath.Join(root, "test", "testdata", "output", "imagemagick-images.pdf.png"),
+			baselinePNG: filepath.Join(root, "test", "testdata", "exact_baseline", "imagemagick-images.pdf.png"),
 		},
 		{
 			name:        "inline_image",
 			pdfPath:     filepath.Join(root, "test", "testdata", "sample-files", "008-reportlab-inline-image", "inline-image.pdf"),
 			outputName:  "inline-image_page_0001.png",
-			baselinePNG: filepath.Join(root, "test", "testdata", "output", "inline-image.pdf.png"),
+			baselinePNG: filepath.Join(root, "test", "testdata", "exact_baseline", "inline-image.pdf.png"),
 		},
 		{
 			name:        "google_doc_document",
 			pdfPath:     filepath.Join(root, "test", "testdata", "sample-files", "011-google-doc-document", "google-doc-document.pdf"),
 			outputName:  "google-doc-document_page_0001.png",
-			baselinePNG: filepath.Join(root, "test", "testdata", "output", "google-doc-document.pdf.png"),
+			baselinePNG: filepath.Join(root, "test", "testdata", "exact_baseline", "google-doc-document.pdf.png"),
 		},
 	}
 }
@@ -820,6 +820,10 @@ func assertCLIRenderMatchesBaseline(t *testing.T, root string, pdfrender string,
 	if bytes.Equal(rendered, expected) {
 		return
 	}
+	// PNG encoders differ in compression, so equal pixels is the real contract.
+	if pngPixelsEqual(rendered, expected) {
+		return
+	}
 
 	renderedHash := sha256.Sum256(rendered)
 	expectedHash := sha256.Sum256(expected)
@@ -833,6 +837,32 @@ func assertCLIRenderMatchesBaseline(t *testing.T, root string, pdfrender string,
 		tc.baselinePNG,
 		hex.EncodeToString(expectedHash[:]),
 	)
+}
+
+// pngPixelsEqual reports whether two PNG files decode to identical pixels.
+func pngPixelsEqual(a, b []byte) bool {
+	imgA, err := png.Decode(bytes.NewReader(a))
+	if err != nil {
+		return false
+	}
+	imgB, err := png.Decode(bytes.NewReader(b))
+	if err != nil {
+		return false
+	}
+	if imgA.Bounds() != imgB.Bounds() {
+		return false
+	}
+	bounds := imgA.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			ar, ag, ab, aa := imgA.At(x, y).RGBA()
+			br, bg, bb, ba := imgB.At(x, y).RGBA()
+			if ar != br || ag != bg || ab != bb || aa != ba {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func assertCLIRenderModesMatch(t *testing.T, root string, pdfrender string, pdfPath string, leftArgs []string, rightArgs []string) {
