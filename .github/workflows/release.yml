@@ -1,6 +1,7 @@
 name: "[03] Release"
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -32,6 +33,10 @@ jobs:
 
       - name: Validate release tag
         run: |
+          if [[ "${GITHUB_REF_TYPE}" != tag ]]; then
+            echo "The release workflow requires a Git tag." >&2
+            exit 1
+          fi
           if ! [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z-]*-[0-9]{6}\.[1-9][0-9]*$ ]]; then
             echo "Invalid release tag: ${GITHUB_REF_NAME}" >&2
             echo "Expected: v<project-semver>-<upstream-slug>-YYYYMM.seq" >&2
@@ -41,11 +46,8 @@ jobs:
       - name: Run release validation gate
         run: make release-ci
 
-      - name: Build release binaries
-        run: make release-build
-
       - name: Package release assets
-        run: ./scripts/package_release_assets.sh "${GITHUB_REF_NAME}" dist
+        run: make release-package RELEASE_VERSION="${GITHUB_REF_NAME}"
 
       - name: Upload release build artifacts
         uses: actions/upload-artifact@v4

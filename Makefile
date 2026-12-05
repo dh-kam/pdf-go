@@ -32,7 +32,7 @@ NO_CGO_ENV=CGO_ENABLED=0 PDF_FREETYPE_GO=1
 TARGET_CGO_ENABLED?=0
 TARGET_TAGS?=
 GO_DEFAULT_FLAGS?=-trimpath
-GO_RELEASE_FLAGS?=-trimpath -ldflags="-s -w"
+GO_RELEASE_FLAGS?=-trimpath -ldflags="-s -w -X github.com/dh-kam/pdf-go/internal/version.Current=$(patsubst v%,%,$(RELEASE_VERSION))"
 TARGET_GOFLAGS?=$(if $(filter release,$(TARGET_VARIANT)),$(GO_RELEASE_FLAGS),$(GO_DEFAULT_FLAGS))
 TARGET_TAG_FLAGS=$(if $(TARGET_TAGS),-tags='$(TARGET_TAGS)',)
 TARGET_EXE=$(if $(filter windows,$(TARGET_OS)),.exe,)
@@ -147,6 +147,7 @@ RELEASE_DRY_RUN?=true
 RELEASE_OS_LIST?=linux darwin windows
 RELEASE_ARCH_LIST?=amd64 arm64
 RELEASE_DIST_DIR?=$(CURDIR)/dist
+RELEASE_WASM_DIR=$(BUILD_ROOT)/js-wasm/release
 PDFJS_SCAN_ROOT?=$(abspath $(CURDIR)/..)
 PDFJS_ROOT?=$(PDFJS_SCAN_ROOT)/pdf.js
 PDFJS_TEST_ROOT?=$(PDFJS_ROOT)/test
@@ -226,7 +227,7 @@ build-pdfrender:
 build-wasm:
 	@echo "Building browser WASM renderer into $(WASM_BUILD_DIR)..."
 	@mkdir -p "$(WASM_BUILD_DIR)"
-	CGO_ENABLED=0 GOOS=js GOARCH=wasm $(GOBUILD) $(GO_DEFAULT_FLAGS) -o "$(WASM_BUILD_DIR)/pdfwasm.wasm" $(CMD_DIR)/pdfwasm
+	CGO_ENABLED=0 GOOS=js GOARCH=wasm $(GOBUILD) $(TARGET_GOFLAGS) -o "$(WASM_BUILD_DIR)/pdfwasm.wasm" $(CMD_DIR)/pdfwasm
 	@rm -f "$(WASM_BUILD_DIR)/wasm_exec.js"
 	@cp "$(WASM_EXEC_JS)" "$(WASM_BUILD_DIR)/wasm_exec.js"
 	@chmod u+w "$(WASM_BUILD_DIR)/wasm_exec.js"
@@ -792,8 +793,12 @@ release-build:
 	@$(MAKE) --no-print-directory all OS_LIST="$(RELEASE_OS_LIST)" ARCH_LIST="$(RELEASE_ARCH_LIST)" BUILD_VARIANTS=release
 	@echo "Release build complete: $(BUILD_ROOT)"
 
-# Package release binaries into archives and checksums.
+# Package release binaries and the browser demo into archives and checksums.
 release-package: release-build
+	@$(MAKE) --no-print-directory build-wasm TARGET_VARIANT=release WASM_BUILD_DIR="$(RELEASE_WASM_DIR)"
+	@touch "$(RELEASE_WASM_DIR)/.nojekyll"
+	@git rev-parse HEAD > "$(RELEASE_WASM_DIR)/COMMIT.txt"
+	@printf '%s\n' "$(RELEASE_VERSION)" > "$(RELEASE_WASM_DIR)/VERSION.txt"
 	@./scripts/package_release_assets.sh "$(RELEASE_VERSION)" "$(RELEASE_DIST_DIR)"
 	@echo "Release package complete: $(RELEASE_DIST_DIR)"
 

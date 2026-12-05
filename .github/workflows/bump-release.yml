@@ -29,6 +29,7 @@ on:
         type: boolean
 
 permissions:
+  actions: write
   contents: write
 
 concurrency:
@@ -62,8 +63,13 @@ jobs:
 
       - name: Determine next version
         id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+          UPSTREAM_VERSION: ${{ inputs.upstream_version }}
+          RELEASE_MONTH: ${{ inputs.release_month }}
         run: |
-          version="$(./scripts/next_version.sh "${{ inputs.bump }}" "${{ inputs.version }}" "${{ inputs.upstream_version }}" "${{ inputs.release_month }}")"
+          version="$(./scripts/next_version.sh "$BUMP" "$VERSION" "$UPSTREAM_VERSION" "$RELEASE_MONTH")"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Next release tag: ${version}"
 
@@ -85,7 +91,14 @@ jobs:
 
       - name: Push release tag
         if: ${{ !inputs.dry_run }}
-        run: git push origin "${{ steps.version.outputs.version }}"
+        run: git push origin "refs/tags/${{ steps.version.outputs.version }}"
+
+      - name: Start release workflow
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.version }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG"
 
       - name: Dry-run summary
         if: ${{ inputs.dry_run }}
