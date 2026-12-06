@@ -5,8 +5,8 @@ go 1.26.11
 require (
 	github.com/ajroetker/go-jpeg2000 v0.0.2
 	github.com/andybalholm/brotli v1.3.0
-	github.com/dh-kam/djpeg-go v0.10.0-202612.1-9f
-	github.com/dh-kam/freetype-go v0.2.0
+	github.com/dh-kam/djpeg-go v0.10.1-202612.1-9f
+	github.com/dh-kam/freetype-go v0.2.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
