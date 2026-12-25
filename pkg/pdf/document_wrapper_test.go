@@ -157,6 +157,7 @@ func TestRenderPages_Wrapper(t *testing.T) {
 func TestDefaultRenderOptions_ExposeImageSamplingMode(t *testing.T) {
 	opts := DefaultRenderOptions()
 	assert.Equal(t, domainrenderer.ImageSamplingModeLegacy, opts.ImageSamplingMode)
+	assert.Equal(t, RendererBackendSplash, DefaultRendererOptions().Backend)
 }
 
 func TestRenderPage_WrapperPassesImageSamplingMode(t *testing.T) {

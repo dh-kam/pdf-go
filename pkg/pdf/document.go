@@ -562,6 +562,7 @@ func DefaultRendererOptions() RendererOptions {
 		MaxWorkers: 4,
 		CacheSize:  20,
 		CacheTTL:   10 * time.Minute,
+		Backend:    RendererBackendSplash,
 	}
 }
 

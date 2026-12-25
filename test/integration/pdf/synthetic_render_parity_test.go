@@ -6998,7 +6998,9 @@ func renderSamplePageParityBetweenModes(t *testing.T, pdfPath string, leftMode s
 	page, err := doc.Page(0)
 	require.NoError(t, err)
 
-	renderer := pdf.NewRenderer(pdf.DefaultRendererOptions())
+	rendererOpts := pdf.DefaultRendererOptions()
+	rendererOpts.Backend = pdf.RendererBackendImageCanvas
+	renderer := pdf.NewRenderer(rendererOpts)
 
 	leftOpts := pdf.DefaultRenderOptions()
 	leftOpts.DPI = 72

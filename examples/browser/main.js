@@ -46,12 +46,16 @@ worker.addEventListener("message", (event) => {
   }
   if (message.type === "rendered") {
     const pixels = new Uint8ClampedArray(message.buffer);
+    const renderDPR = Number(message.dpr) > 1 ? Number(message.dpr) : 1;
+    const logicalWidth = Math.max(1, Math.round(message.width / renderDPR));
     canvas.width = message.width;
     canvas.height = message.height;
+    canvas.style.setProperty("--canvas-logical-width", `${logicalWidth}px`);
     canvasWrap.dataset.rendered = "true";
     context.putImageData(new ImageData(pixels, message.width, message.height), 0, 0);
     canvas.setAttribute("aria-label", `Rendered PDF page ${message.pageIndex + 1} of ${pageCount}`);
-    setStatus(`Page ${message.pageIndex + 1} of ${pageCount} · ${message.width} × ${message.height} px`, "ready");
+    const hidpiSuffix = renderDPR > 1 ? ` · ${renderDPR}× HiDPI` : "";
+    setStatus(`Page ${message.pageIndex + 1} of ${pageCount} · ${message.width} × ${message.height} px${hidpiSuffix}`, "ready");
     busy = false;
     updateRenderState();
     return;
@@ -164,27 +168,49 @@ function renderCurrentPage() {
   }
   const pageNumber = clampNumber(Number(pageInput.value || 1), 1, pageCount || 1);
   pageInput.value = String(pageNumber);
+  const requestedDPI = Number(dpiInput.value || 144);
+  const requestedScale = Number(scaleInput.value || 1);
+  const renderDPR = computeRenderDPR(requestedDPI, requestedScale);
   busy = true;
   updateRenderState();
   setStatus(`Rendering page ${pageNumber}…`, "busy");
   appendLog("main: render requested", {
     documentID,
     pageIndex: pageNumber - 1,
-    dpi: Number(dpiInput.value || 144),
-    scale: Number(scaleInput.value || 1),
+    dpi: requestedDPI,
+    scale: requestedScale,
+    dpr: renderDPR,
   });
   worker.postMessage({
     type: "render",
     id: documentID,
     pageIndex: pageNumber - 1,
+    dpr: renderDPR,
     options: {
-      dpi: Number(dpiInput.value || 144),
-      scale: Number(scaleInput.value || 1),
+      dpi: requestedDPI,
+      scale: requestedScale * renderDPR,
       timeoutMs: 0,
       maxPagePixels: 80000000,
       enableCache: true,
     },
   });
+}
+
+function computeRenderDPR(dpi, scale) {
+  const raw = Number(window.devicePixelRatio || 1);
+  if (!Number.isFinite(raw) || raw <= 1) {
+    return 1;
+  }
+  const capped = Math.min(raw, 2);
+  const effective = dpi * scale;
+  if (!Number.isFinite(effective) || effective <= 0) {
+    return 1;
+  }
+  // Keep Retina backing resolution sharp while avoiding excessive pixel counts at extreme DPI/scale.
+  if (effective * capped > 600) {
+    return 1;
+  }
+  return capped;
 }
 
 function updateRenderState() {

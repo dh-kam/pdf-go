@@ -50,6 +50,7 @@ self.addEventListener("message", async (event) => {
           pageIndex: result.pageIndex,
           width: result.width,
           height: result.height,
+          dpr: message.dpr || 1,
           buffer: result.data.buffer,
         },
         [result.data.buffer],
@@ -74,7 +75,7 @@ async function init() {
   importScripts("./wasm_exec.js");
   const go = new self.Go();
   postLog("worker: fetching wasm");
-  const response = await fetch("./pdfwasm.wasm");
+  const response = await fetch("./pdfwasm.wasm", { cache: "no-cache" });
   const wasmBytes = await response.arrayBuffer();
   postLog("worker: compiling wasm", { bytes: wasmBytes.byteLength });
   const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);

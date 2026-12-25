@@ -199,6 +199,20 @@ func (c *ImageCanvas) drawAxisAlignedPopplerStyle2xBox(
 	}
 }
 
+func isAxisAlignedSplashDownscaleSampler(sampler string) bool {
+	switch sampler {
+	case "auto_downscale_bilinear",
+		"auto_downscale_bilinear_fixed_avg",
+		"explicit_approx_bilinear",
+		"auto_indexed_flate_splash_scale_downscale",
+		"auto_dct_rgb_splash_scale_downscale",
+		"explicit_dct_downscale_scale_then_flip":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *ImageCanvas) canUseAxisAlignedSplashDownscaleFastPath(
 	sampler string,
 	p00X, p00Y float64,
@@ -206,7 +220,7 @@ func (c *ImageCanvas) canUseAxisAlignedSplashDownscaleFastPath(
 	p01X, p01Y float64,
 	srcBounds image.Rectangle,
 ) bool {
-	if sampler != "auto_downscale_bilinear" {
+	if !isAxisAlignedSplashDownscaleSampler(sampler) {
 		return false
 	}
 	if !nearlyEqual(p10Y, p00Y) || !nearlyEqual(p01X, p00X) {
@@ -221,7 +235,9 @@ func (c *ImageCanvas) canUseAxisAlignedSplashDownscaleFastPath(
 		return false
 	}
 	scaledW := imgCoordMungeUpper(p10X) - imgCoordMungeLower(p00X)
-	scaledH := imgCoordMungeUpper(p01Y) - imgCoordMungeLower(p00Y)
+	canvasYTop := imgCoordMungeLower(float64(c.height) - math.Max(p00Y, p01Y))
+	canvasYBot := imgCoordMungeUpper(float64(c.height) - math.Min(p00Y, p01Y))
+	scaledH := canvasYBot - canvasYTop
 	return scaledW > 0 && scaledH > 0 && scaledW < srcW && scaledH < srcH
 }
 
@@ -238,10 +254,10 @@ func (c *ImageCanvas) drawAxisAlignedSplashDownscale(
 
 	splashX0 := imgCoordMungeLower(p00X)
 	splashX1 := imgCoordMungeUpper(p10X)
-	splashY0 := imgCoordMungeLower(math.Min(p00Y, p01Y))
-	splashY1 := imgCoordMungeUpper(math.Max(p00Y, p01Y))
+	canvasYTop := imgCoordMungeLower(float64(c.height) - math.Max(p00Y, p01Y))
+	canvasYBot := imgCoordMungeUpper(float64(c.height) - math.Min(p00Y, p01Y))
 	scaledW := splashX1 - splashX0
-	scaledH := splashY1 - splashY0
+	scaledH := canvasYBot - canvasYTop
 	if scaledW <= 0 || scaledH <= 0 {
 		return
 	}
@@ -263,7 +279,6 @@ func (c *ImageCanvas) drawAxisAlignedSplashDownscale(
 		pixA = make([]uint64, srcW)
 	}
 	canvasBounds := c.img.Bounds()
-	canvasYTop := imgCoordMungeLower(float64(c.height) - math.Max(p00Y, p01Y))
 	srcMinX := srcBounds.Min.X
 	srcMinY := srcBounds.Min.Y
 

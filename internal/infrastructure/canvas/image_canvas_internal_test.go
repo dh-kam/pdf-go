@@ -1484,7 +1484,9 @@ func TestImageCanvas_DrawImageSplashDownscaleUsesBresenhamAreaAverage(t *testing
 	}
 
 	actual := NewImageCanvas(image.Rect(0, 0, 3, 3)).(*ImageCanvas)
-	actual.drawAxisAlignedSplashDownscale(src, src.Bounds(), 0, 0, 2.1, 2.1)
+	// In PDF Y-up coordinates on a height-3 canvas, y=[0.9, 3.0] maps to canvas Y-down [0.0, 2.1],
+	// matching x=[0.0, 2.1] (scaledW=3, scaledH=3).
+	actual.drawAxisAlignedSplashDownscale(src, src.Bounds(), 0, 0.9, 2.1, 3.0)
 
 	expected := [3][3]uint8{
 		{0, 1, 3},
@@ -1500,6 +1502,90 @@ func TestImageCanvas_DrawImageSplashDownscaleUsesBresenhamAreaAverage(t *testing
 			assert.Equal(t, uint8(255), got.A, "pixel (%d,%d) A", x, y)
 		}
 	}
+}
+
+func TestImageCanvas_DrawImageSplashDownscalePreservesThinLinesAndCirclesForExplicitAndIndexedSamplers(t *testing.T) {
+	// Simulate a 235x235 image with a thin horizontal and vertical cross (like '+' or a circle outline)
+	// downscaled ~14x into ~17x17 pixels. Point sampling (ApproxBiLinear / NearestNeighbor) drops
+	// thin lines and breaks circles; Splash Bresenham area downscaling preserves continuous coverage.
+	src := image.NewRGBA(image.Rect(0, 0, 235, 235))
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	black := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	for y := 0; y < 235; y++ {
+		for x := 0; x < 235; x++ {
+			src.SetRGBA(x, y, white)
+		}
+	}
+	// Draw a 3px-wide vertical stroke at x=116..118 and horizontal stroke at y=116..118.
+	for i := 30; i < 205; i++ {
+		for d := -1; d <= 1; d++ {
+			src.SetRGBA(117+d, i, black)
+			src.SetRGBA(i, 117+d, black)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		sampler     string
+		interpolate bool
+	}{
+		{name: "explicit_approx_bilinear", sampler: "explicit_approx_bilinear", interpolate: true},
+		{name: "auto_indexed_flate_splash_scale_downscale", sampler: "auto_indexed_flate_splash_scale_downscale", interpolate: false},
+		{name: "auto_dct_rgb_splash_scale_downscale", sampler: "auto_dct_rgb_splash_scale_downscale", interpolate: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewImageCanvas(image.Rect(0, 0, 32, 32)).(*ImageCanvas)
+			err := c.DrawImageWithPhaseAndSampler(src, 4.0, 4.0, 16.8, 16.8, tc.interpolate, tc.sampler, 0, 0)
+			require.NoError(t, err)
+
+			// Verify both strokes remain visible (non-white pixels present along center row & col).
+			darkInMidCol := 0
+			darkInMidRow := 0
+			for y := 10; y <= 24; y++ {
+				if c.img.RGBAAt(12, y).R < 250 {
+					darkInMidCol++
+				}
+			}
+			for x := 6; x <= 19; x++ {
+				if c.img.RGBAAt(x, 19).R < 250 {
+					darkInMidRow++
+				}
+			}
+			assert.GreaterOrEqual(t, darkInMidCol, 8, "vertical stroke should remain continuous after 14x downscale")
+			assert.GreaterOrEqual(t, darkInMidRow, 8, "horizontal stroke should remain continuous after 14x downscale")
+		})
+	}
+}
+
+func TestImageCanvas_DrawImageSplashDownscaleMatchesPopplerYDownBoundsOnIntegerEdges(t *testing.T) {
+	src := image.NewGray(image.Rect(0, 0, 235, 235))
+	for y := 0; y < 235; y++ {
+		for x := 0; x < 235; x++ {
+			src.SetGray(x, y, color.Gray{Y: 0})
+		}
+	}
+
+	// Case 1: exact integer top in Y-up (p01Y=646.0 on H=1684 -> yTop=1038.0, yBot=1054.8 -> scaledH=17).
+	c1 := NewImageCanvas(image.Rect(0, 0, 100, 1684)).(*ImageCanvas)
+	c1.drawAxisAlignedSplashDownscale(src, src.Bounds(), 10.0, 629.2, 26.8, 646.0)
+	nonZeroRows1 := 0
+	for y := 1035; y <= 1060; y++ {
+		if c1.img.RGBAAt(15, y).A > 0 {
+			nonZeroRows1++
+		}
+	}
+	assert.Equal(t, 17, nonZeroRows1, "integer Y-up top edge should yield Poppler Y-down scaledH=17")
+
+	// Case 2: exact integer bottom in Y-up (p00Y=256.0 on H=1684 -> yTop=1410.96, yBot=1428.0 -> scaledH=19).
+	c2 := NewImageCanvas(image.Rect(0, 0, 100, 1684)).(*ImageCanvas)
+	c2.drawAxisAlignedSplashDownscale(src, src.Bounds(), 10.0, 256.0, 27.04, 273.04)
+	nonZeroRows2 := 0
+	for y := 1408; y <= 1432; y++ {
+		if c2.img.RGBAAt(15, y).A > 0 {
+			nonZeroRows2++
+		}
+	}
+	assert.Equal(t, 19, nonZeroRows2, "integer Y-up bottom edge should yield Poppler Y-down scaledH=19")
 }
 
 func TestImageCanvas_DrawImageSplashDownscaleKeepsOpaqueSourceAlpha(t *testing.T) {
