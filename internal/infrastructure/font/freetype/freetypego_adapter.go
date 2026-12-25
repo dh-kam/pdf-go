@@ -1,6 +1,7 @@
 package freetype
 
 import (
+	"encoding/binary"
 	"fmt"
 	"hash/maphash"
 	"math"
@@ -528,7 +529,7 @@ func loadFreeTypeGoFace(fontData []byte) (ftapi.Face, error) {
 		return nil, fmt.Errorf("empty font data")
 	}
 	sys := ftcore.NewSystem()
-	stream := freeTypeGoStream(fontData)
+	stream := freeTypeGoStream(normalizeTruncatedSFNTHmtx(fontData))
 	if face, err := ftsfnt.LoadFaceIndex(sys, stream, 0); err == nil {
 		return face, nil
 	}
@@ -539,6 +540,132 @@ func loadFreeTypeGoFace(fontData []byte) (ftapi.Face, error) {
 		return nil, fmt.Errorf("freetype-go Type1 adapter disabled")
 	}
 	return fttype1.NewLoader(sys).LoadFace(ftcore.NewMemoryStream(fontData))
+}
+
+// normalizeTruncatedSFNTHmtx pads truncated SFNT hmtx tables to match C
+// FreeType's tt_face_load_hmtx behavior (missing trailing leftSideBearings
+// default to 0 rather than discarding the entire hmtx table). Subsetted CJK
+// TrueType fonts commonly keep the original maxp.numGlyphs while truncating
+// trailing hmtx entries; without hmtx, freetype-go falls back to lsb = bbox.xMin
+// and loses non-zero (lsb - xMin) horizontal origin shifts.
+func normalizeTruncatedSFNTHmtx(fontData []byte) []byte {
+	if len(fontData) < 12 {
+		return fontData
+	}
+	sig := binary.BigEndian.Uint32(fontData[0:4])
+	switch sig {
+	case 0x00010000, 0x74727565, 0x74797031, 0x4F54544F: // \x00\x01\x00\x00, 'true', 'typ1', 'OTTO'
+	default:
+		return fontData
+	}
+
+	numTables := int(binary.BigEndian.Uint16(fontData[4:6]))
+	if numTables <= 0 || 12+numTables*16 > len(fontData) {
+		return fontData
+	}
+
+	var (
+		hasHhea, hasMaxp, hasHmtx bool
+		hheaOff                   int
+		maxpOff                   int
+		hmtxDirOff                int
+		hmtxOff                   uint64
+		hmtxLen                   uint64
+	)
+	dataLen := uint64(len(fontData))
+	for i := 0; i < numTables; i++ {
+		dirOff := 12 + i*16
+		tag := string(fontData[dirOff : dirOff+4])
+		tOff := uint64(binary.BigEndian.Uint32(fontData[dirOff+8 : dirOff+12]))
+		tLen := uint64(binary.BigEndian.Uint32(fontData[dirOff+12 : dirOff+16]))
+		if tOff > dataLen {
+			continue
+		}
+		switch tag {
+		case "hhea":
+			if tOff+36 <= dataLen {
+				hasHhea = true
+				hheaOff = int(tOff)
+			}
+		case "maxp":
+			if tOff+6 <= dataLen {
+				hasMaxp = true
+				maxpOff = int(tOff)
+			}
+		case "hmtx":
+			hasHmtx = true
+			hmtxDirOff = dirOff
+			hmtxOff = tOff
+			hmtxLen = tLen
+		}
+	}
+	if !hasHhea || !hasMaxp || !hasHmtx {
+		return fontData
+	}
+
+	numGlyphs := int(binary.BigEndian.Uint16(fontData[maxpOff+4 : maxpOff+6]))
+	numHMetrics := int(binary.BigEndian.Uint16(fontData[hheaOff+34 : hheaOff+36]))
+	if numGlyphs <= 0 || numHMetrics <= 0 {
+		return fontData
+	}
+
+	avail64 := hmtxLen
+	if maxRem := dataLen - hmtxOff; avail64 > maxRem {
+		avail64 = maxRem
+	}
+	if avail64 < 4 {
+		return fontData
+	}
+	avail := int(avail64)
+
+	if numHMetrics <= numGlyphs {
+		required := uint64(numHMetrics)*4 + uint64(numGlyphs-numHMetrics)*2
+		if avail64 >= required {
+			return fontData
+		}
+	}
+
+	effNumHMetrics := numHMetrics
+	if effNumHMetrics > numGlyphs {
+		effNumHMetrics = numGlyphs
+	}
+	if maxMetrics := avail / 4; effNumHMetrics > maxMetrics {
+		effNumHMetrics = maxMetrics
+	}
+	if effNumHMetrics <= 0 {
+		return fontData
+	}
+
+	newHmtxLen := effNumHMetrics*4 + (numGlyphs-effNumHMetrics)*2
+	const maxNormalizedHmtxBytes = 16 << 20
+	if newHmtxLen <= 0 || newHmtxLen > maxNormalizedHmtxBytes {
+		return fontData
+	}
+
+	copyBytes := effNumHMetrics * 4
+	if effNumHMetrics == numHMetrics && avail > copyBytes {
+		extra := avail - copyBytes
+		extra &^= 1 // whole 16-bit LSB records only
+		if copyBytes+extra > newHmtxLen {
+			extra = newHmtxLen - copyBytes
+		}
+		copyBytes += extra
+	}
+
+	newHmtxOff := (len(fontData) + 3) &^ 3
+	if uint64(newHmtxOff)+uint64(newHmtxLen) > math.MaxUint32 {
+		return fontData
+	}
+
+	out := make([]byte, newHmtxOff+newHmtxLen)
+	copy(out, fontData)
+	copy(out[newHmtxOff:], fontData[int(hmtxOff):int(hmtxOff)+copyBytes])
+	binary.BigEndian.PutUint32(out[hmtxDirOff+8:hmtxDirOff+12], uint32(newHmtxOff))
+	binary.BigEndian.PutUint32(out[hmtxDirOff+12:hmtxDirOff+16], uint32(newHmtxLen))
+	if effNumHMetrics != numHMetrics {
+		binary.BigEndian.PutUint16(out[hheaOff+34:hheaOff+36], uint16(effNumHMetrics))
+	}
+	return out
 }
 
 func freeTypeGoStream(fontData []byte) ftapi.Stream {

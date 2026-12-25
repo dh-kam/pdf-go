@@ -282,98 +282,52 @@ func TestVertFlipBitmap(t *testing.T) {
 	}
 }
 
-// TestIntegerAligned2xDownscaleVFlipBoxAverage pins the
-// integer-aligned axis-aligned 2× downscale fast path
-// (drawIntegerAligned2xDownscaleVFlip) introduced 2026-04-27 to fix
-// 007-imagemagick at 150 DPI. The bug: Splash's standard mat[3]<0 path
-// computes scaledHeight = imgCoordMungeUpper(mat[5]) = 9 for an integer
-// mat[5]=8, then runs Bresenham 16→9 + vertFlipBitmap + blit. That
-// produced a 1-row vertical shift versus pdftoppm/legacy's reference,
-// which uses Poppler's asymmetric 2× box grouping (popplerSourceRange1D
-// at canvas/image_canvas_image_fastpath.go:113).
-//
-// The fixture: a 16×16 source whose unique-row pattern lets us identify
-// exactly which source rows the kernel grouped together. We assert the
-// asymmetric mapping (j=0 → src[0] alone, j=4 → src[7] alone, src rows
-// 14&15 unused).
-func TestIntegerAligned2xDownscaleVFlipBoxAverage(t *testing.T) {
-	// Source rows 0..15: row r has R-channel value (r*16) so each row is
-	// uniquely identifiable in the down-sampled output. G/B = 0.
-	const W, H = 16, 16
-	src, _ := makeSrcRGB(W, H, func(x, y int) [3]byte {
-		// Splash's ImageSource closure (backend.go:651) reverses Y, so the
-		// row index passed in here is the closure index, NOT the stdlib
-		// row. Our DrawImage helper bypasses the closure and constructs an
-		// ImageSource directly via makeSrcRGB which streams rows in
-		// order — so y here is exactly the row order seen by
-		// scaleImage / our fastpath.
-		return [3]byte{byte(y * 16), 0, 0}
+// TestIntegerAligned2xDownscaleUsesPopplerImgCoordMungeUpper verifies that an
+// integer-aligned 2x downscale follows Poppler's Splash::drawImage +
+// scaleImageYdownXdown contract: imgCoordMungeUpper(y0+h) = Floor(y0+h)+1
+// produces dstH = h+1 (including the trailing row inside a larger bitmap) and
+// distributes Bresenham steps across all srcH rows without dropping the last 2
+// source rows or shifting odd destination heights.
+func TestIntegerAligned2xDownscaleUsesPopplerImgCoordMungeUpper(t *testing.T) {
+	// 10x10 source drawn at (2, 2) with 2x downscale mat=[5,0,0,5,2,2] into a
+	// 12x12 bitmap -> Poppler computes x0=2, x1=Floor(7)+1=8 (dstW=6),
+	// y0=2, y1=Floor(7)+1=8 (dstH=6). For 10->6: yp=1, yq=4 -> ySteps are
+	// [1, 2, 2, 1, 2, 2] covering src rows [0], [1..2], [3..4], [5], [6..7], [8..9].
+	const srcW, srcH = 10, 10
+	src, _ := makeSrcRGB(srcW, srcH, func(x, y int) [3]byte {
+		return [3]byte{byte(y * 20), 0, 0}
 	})
-	bm := NewBitmap(8, 8, ModeRGB8, false)
+	bm := NewBitmap(12, 12, ModeRGB8, false)
 	bm.Clear(Color{0xFF, 0xFF, 0xFF})
 	s, _ := New(bm, false)
 	s.SetFillPattern(NewSolidColor(Color{}))
-	// mat[3]=-8, mat[5]=8 → integer-aligned 2× vertical-flip downscale.
-	mat := [6]float64{8, 0, 0, -8, 0, 8}
-	if err := s.DrawImage(src, W, H, mat, false); err != nil {
+
+	mat := [6]float64{5, 0, 0, 5, 2, 2}
+	if err := s.DrawImage(src, srcW, srcH, mat, false); err != nil {
 		t.Fatalf("DrawImage: %v", err)
 	}
 
-	// makeSrcRGB streams rows 0..H-1 in call order; the splash backend's
-	// closure reverses Y for the standard pipeline. Our test uses
-	// DrawImage directly so the closure isn't invoked — the source row r
-	// passed by scaleImage IS the row whose generator argument was r.
-	// drawIntegerAligned2xDownscaleVFlip uses `srcH-1-k` to invert that,
-	// so the value it stores at stdlib row k = generator output for
-	// closure row (srcH-1-k). With our generator y → 16y, closure row k
-	// holds value 16k; after the fastpath's reverse, stdlib row r = 16
-	// * (srcH-1-r). The popplerRange1D mapping then averages those
-	// stdlib values. Compute the expected R for each (dy):
-	expectR := func(dy int) byte {
-		ry0, ry1 := popplerRange1D(dy, 8, H)
-		var sum int
-		for r := ry0; r < ry1; r++ {
-			// stdlib row r has value (srcH-1-r)*16 in this test.
-			sum += (H - 1 - r) * 16
-		}
-		return byte(sum / (ry1 - ry0))
-	}
-	for dy := 0; dy < 8; dy++ {
-		want := expectR(dy)
-		// All output columns should share R because src is constant in X.
-		for dx := 0; dx < 8; dx++ {
-			off := dy*bm.rowSize + dx*3
-			got := bm.data[off]
-			if got != want {
-				t.Fatalf("dy=%d dx=%d: R=%d want=%d", dy, dx, got, want)
+	// Expected R values for dst rows dy=0..5 (bitmap y=2..7):
+	// dy=0: src[0] = 0
+	// dy=1: avg(src[1], src[2]) = (20+40)/2 = 30
+	// dy=2: avg(src[3], src[4]) = (60+80)/2 = 70
+	// dy=3: src[5] = 100
+	// dy=4: avg(src[6], src[7]) = (120+140)/2 = 130
+	// dy=5: avg(src[8], src[9]) = (160+180)/2 = 170  (the +1 upper boundary row!)
+	wantR := []byte{0, 30, 70, 100, 130, 170}
+	for dy, want := range wantR {
+		y := 2 + dy
+		for dx := 0; dx < 6; dx++ {
+			x := 2 + dx
+			off := y*bm.rowSize + x*3
+			if got := bm.data[off]; got != want {
+				t.Fatalf("y=%d x=%d (dy=%d dx=%d): R=%d, want %d", y, x, dy, dx, got, want)
 			}
 		}
 	}
-}
-
-func TestIntegerAligned2xDownscaleDispatcher(t *testing.T) {
-	// Sanity: isIntegerAligned2xDownscale must accept the canonical 16×16
-	// → 8×8 case and reject near-misses (non-integer origin, non-2×).
-	cases := []struct {
-		name string
-		mat  [6]float64
-		w, h int
-		want bool
-	}{
-		{"canonical_2x_int_origin", [6]float64{8, 0, 0, -8, 0, 8}, 16, 16, true},
-		{"shifted_int_origin", [6]float64{8, 0, 0, -8, 12, 16}, 16, 16, true},
-		{"non_integer_origin", [6]float64{8, 0, 0, -8, 0.5, 8}, 16, 16, false},
-		{"non_2x_ratio", [6]float64{8, 0, 0, -8, 0, 8}, 24, 16, false},
-		{"odd_src", [6]float64{8, 0, 0, -8, 0, 8}, 17, 16, false},
-		{"y_not_negative", [6]float64{8, 0, 0, 8, 0, 8}, 16, 16, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := isIntegerAligned2xDownscale(tc.mat, tc.w, tc.h)
-			if got != tc.want {
-				t.Errorf("got %v want %v", got, tc.want)
-			}
-		})
+	// Row outside imgCoordMungeUpper (y=8) must remain paper-white.
+	if got := bm.data[8*bm.rowSize+2*3]; got != 0xFF {
+		t.Fatalf("y=8 x=2: R=%d, want 255", got)
 	}
 }
 

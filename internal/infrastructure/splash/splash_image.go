@@ -194,18 +194,6 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 		}
 		dstW := x1 - x0
 		dstH := y1 - y0
-		forcePopplerScaleThenFlip := s.forceScaleThenFlip || options.forceScaleThenFlip
-		if !forcePopplerScaleThenFlip && isIntegerAligned2xDownscaleNoFlip(mat, w, h) {
-			dstW := w / 2
-			dstH := h / 2
-			x0 := int(math.Round(mat[4]))
-			y0 := int(math.Round(mat[5]))
-			clipRes := s.testRect(x0, y0, x0+dstW-1, y0+dstH-1)
-			if clipRes == xpath.ClipAllOutside {
-				return nil
-			}
-			return s.drawIntegerAligned2xDownscale(src, w, h, dstW, dstH, x0, y0, clipRes, sourceAlpha, postTransform)
-		}
 		clipRes := s.testRect(x0, y0, x1-1, y1-1)
 		if clipRes == xpath.ClipAllOutside {
 			return nil
@@ -245,27 +233,6 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 		dstW := x1 - x0
 		dstH := y1 - y0
 		forcePopplerScaleThenFlip := s.forceScaleThenFlip || options.forceScaleThenFlip
-		// Integer-aligned 2× downscale fastpath (2026-04-27, Path A).
-		// When both axes are exact 2× integer downscales at integer device
-		// origins (e.g. 150 DPI on a 3.84pt page → 16-pixel image scaled to
-		// 8 device pixels) the standard Bresenham 16→9 + vertFlipBitmap +
-		// blit pipeline produces a 1-row vertical shift vs pdftoppm. The
-		// reference (pdftoppm/legacy canvas) instead uses Poppler's
-		// asymmetric grouping (canvas/image_canvas_image_fastpath.go:113
-		// popplerSourceRange1D): j=0 alone, j=half alone, last 2 src rows
-		// unused. Mirror that here for the integer-aligned 2× case to fix
-		// 007-imagemagick at 150 DPI from 75% → ~100% similarity.
-		if !forcePopplerScaleThenFlip && isIntegerAligned2xDownscale(mat, w, h) {
-			dstW := w / 2
-			dstH := h / 2
-			x0 := int(math.Round(mat[4]))
-			y0 := int(math.Round(mat[3] + mat[5]))
-			clipRes := s.testRect(x0, y0, x0+dstW-1, y0+dstH-1)
-			if clipRes == xpath.ClipAllOutside {
-				return nil
-			}
-			return s.drawIntegerAligned2xDownscaleVFlip(src, w, h, dstW, dstH, x0, y0, clipRes, sourceAlpha, postTransform)
-		}
 		clipRes := s.testRect(x0, y0, x1-1, y1-1)
 		if clipRes == xpath.ClipAllOutside {
 			return nil
@@ -367,25 +334,6 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 
 	// general affine (Splash.cc:3623).
 	return s.arbitraryTransformImage(src, w, h, mat, interpolate, sourceAlpha, postTransform, options)
-}
-
-// popplerRange1D mirrors canvas.popplerSourceRange1D
-// (image_canvas_image_fastpath.go:113) — Poppler's asymmetric 2× downscale
-// grouping. Returns [start, end) source indices for destination index j.
-func popplerRange1D(j, dstDim, srcDim int) (int, int) {
-	half := dstDim / 2
-	switch {
-	case j == 0:
-		return 0, 1
-	case j == half:
-		return srcDim/2 - 1, srcDim / 2
-	case j < half:
-		s := 2*j - 1
-		return s, s + 2
-	default:
-		s := srcDim/2 + 2*(j-half-1)
-		return s, s + 2
-	}
 }
 
 // testRect mirrors SplashClip::testRect (SplashClip.cc) — phase-3 callers
