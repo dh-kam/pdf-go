@@ -59,15 +59,17 @@ func TestSetFillColorSplitsPremultipliedAlpha(t *testing.T) {
 	}
 }
 
-func TestMatchingFillClipKeepsScannerYFloorPhase(t *testing.T) {
+func TestClipMatchesFillScannerYFloorPhase(t *testing.T) {
 	const nearIntegerY = 2.0 - 1e-13
 	path := nearIntegerTrianglePath(nearIntegerY)
+	rotatedPath := rotatedNearIntegerTrianglePath(nearIntegerY)
 
 	clipOnly := newTestBackend(t, 16, 16)
 	clipOnly.path = path.Clone()
 	clipOnly.Clip()
-	if got := backendClipAACoverage(t, clipOnly, 2, 1); got != 0 {
-		t.Fatalf("clip-only snapped coverage = %d, want 0", got)
+	clipOnlyCov := backendClipAACoverage(t, clipOnly, 2, 1)
+	if clipOnlyCov == 0 {
+		t.Fatalf("clip-only coverage = 0, want Poppler floor-row coverage")
 	}
 
 	fillThenClip := newTestBackend(t, 16, 16)
@@ -75,34 +77,17 @@ func TestMatchingFillClipKeepsScannerYFloorPhase(t *testing.T) {
 	fillThenClip.Fill()
 	fillThenClip.path = path.Clone()
 	fillThenClip.Clip()
-	if got := backendClipAACoverage(t, fillThenClip, 2, 1); got == 0 {
-		t.Fatalf("matching fill/clip coverage = 0, want unsnapped coverage")
-	}
-}
-
-func TestRotatedClosedFillClipKeepsScannerYFloorPhase(t *testing.T) {
-	const nearIntegerY = 2.0 - 1e-13
-	fillPath := nearIntegerTrianglePath(nearIntegerY)
-	clipPath := rotatedNearIntegerTrianglePath(nearIntegerY)
-
-	if !pathsMatchForFillClipScannerPhase(fillPath, clipPath) {
-		t.Fatal("rotated closed fill/clip path did not match")
+	if got := backendClipAACoverage(t, fillThenClip, 2, 1); got != clipOnlyCov {
+		t.Fatalf("matching fill/clip coverage = %d, want %d", got, clipOnlyCov)
 	}
 
-	clipOnly := newTestBackend(t, 16, 16)
-	clipOnly.path = clipPath.Clone()
-	clipOnly.Clip()
-	if got := backendClipAACoverage(t, clipOnly, 2, 1); got != 0 {
-		t.Fatalf("rotated clip-only snapped coverage = %d, want 0", got)
-	}
-
-	fillThenClip := newTestBackend(t, 16, 16)
-	fillThenClip.path = fillPath.Clone()
-	fillThenClip.Fill()
-	fillThenClip.path = clipPath.Clone()
-	fillThenClip.Clip()
-	if got := backendClipAACoverage(t, fillThenClip, 2, 1); got == 0 {
-		t.Fatalf("rotated matching fill/clip coverage = 0, want unsnapped coverage")
+	rotatedFillThenClip := newTestBackend(t, 16, 16)
+	rotatedFillThenClip.path = path.Clone()
+	rotatedFillThenClip.Fill()
+	rotatedFillThenClip.path = rotatedPath.Clone()
+	rotatedFillThenClip.Clip()
+	if got := backendClipAACoverage(t, rotatedFillThenClip, 2, 1); got != clipOnlyCov {
+		t.Fatalf("rotated fill/clip coverage = %d, want %d", got, clipOnlyCov)
 	}
 }
 

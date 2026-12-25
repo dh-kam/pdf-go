@@ -41,9 +41,6 @@ type Splash struct {
 	// toward Poppler's callback arithmetic only while Tr 2/6 text glyph paths are
 	// painted. Generic vector paths must not inherit this AA tie-breaker.
 	textGlyphPathIntegerSlopeBias bool
-	// disableClipScannerYFloorSnapOnce keeps a just-painted fill path's AA scanner
-	// phase consistent when the identical path is immediately reused as a clip.
-	disableClipScannerYFloorSnapOnce bool
 	// groupStack holds saved per-group bitmaps + composite parameters for the
 	// transparency-group stack (Splash.cc:5021-5254 + PDF spec 11.4.7).
 	groupStack []*groupState
@@ -285,17 +282,7 @@ func (s *Splash) ClipToRect(x0, y0, x1, y1 float64) error {
 
 // ClipToPath intersects the clip with a path (Splash.cc:1704).
 func (s *Splash) ClipToPath(p *xpath.Path, eo bool) error {
-	if s.disableClipScannerYFloorSnapOnce {
-		s.disableClipScannerYFloorSnapOnce = false
-		return s.ensureClip().ClipToPathWithYFloorSnapEps(p, s.state.matrix, s.state.flatness, eo, 0)
-	}
 	return s.ensureClip().ClipToPath(p, s.state.matrix, s.state.flatness, eo)
-}
-
-func (s *Splash) disableNextClipScannerYFloorSnap() {
-	if s != nil {
-		s.disableClipScannerYFloorSnapOnce = true
-	}
 }
 
 func (s *Splash) ensureClip() *xpath.Clip {

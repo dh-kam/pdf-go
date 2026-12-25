@@ -103,7 +103,6 @@ type splashCanvas struct {
 	pendingSoftMaskClip   clipBoundsSnapshot
 	pendingSoftMaskClipOK bool
 	softMaskClipStack     []softMaskClipStackEntry
-	lastFillPathForClip   *xpath.Path
 }
 
 type softMaskClipStackEntry struct {
@@ -388,7 +387,6 @@ func (c *splashCanvas) fill(evenOdd bool) {
 	_ = c.s.Fill(fillPath, evenOdd)
 	c.s.state.strokeAdjust = savedStrokeAdjust
 	c.paintType3GlyphCacheRectFringe(fillPath)
-	c.rememberLastFillPathForClip(fillPath)
 	c.resetCurrentPath()
 }
 
@@ -722,7 +720,6 @@ func strokePathIsLongOnePointVerticalGridLine(p0, p1 xpath.PathPoint, lineWidth 
 // Clip intersects the clip with the current path, non-zero rule (Splash::clipToPath, Splash.cc:1704).
 func (c *splashCanvas) Clip() {
 	c.intersectCurrentPathVectorClipBounds()
-	c.prepareClipPathYFloorSnap()
 	_ = c.s.ClipToPath(c.path, false)
 	c.resetCurrentPath()
 }
@@ -730,129 +727,8 @@ func (c *splashCanvas) Clip() {
 // EoClip intersects the clip with the current path, even-odd rule (Splash::clipToPath, Splash.cc:1704).
 func (c *splashCanvas) EoClip() {
 	c.intersectCurrentPathVectorClipBounds()
-	c.prepareClipPathYFloorSnap()
 	_ = c.s.ClipToPath(c.path, true)
 	c.resetCurrentPath()
-}
-
-func (c *splashCanvas) rememberLastFillPathForClip(path *xpath.Path) {
-	if c == nil || path == nil || path.IsEmpty() {
-		c.clearLastFillPathForClip()
-		return
-	}
-	c.lastFillPathForClip = path.Clone()
-}
-
-func (c *splashCanvas) clearLastFillPathForClip() {
-	if c != nil {
-		c.lastFillPathForClip = nil
-	}
-}
-
-func (c *splashCanvas) prepareClipPathYFloorSnap() {
-	if c == nil || c.s == nil {
-		return
-	}
-	if pathsMatchForFillClipScannerPhase(c.lastFillPathForClip, c.path) {
-		c.s.disableNextClipScannerYFloorSnap()
-	}
-	c.clearLastFillPathForClip()
-}
-
-func pathsMatchForFillClipScannerPhase(a, b *xpath.Path) bool {
-	if a == nil || b == nil || a.IsEmpty() || b.IsEmpty() {
-		return false
-	}
-	n := a.Length()
-	if n != b.Length() {
-		return false
-	}
-	const eps = 1e-9
-	strictMatch := true
-	for i := 0; i < n; i++ {
-		ap, af := a.Point(i)
-		bp, bf := b.Point(i)
-		if af != bf {
-			strictMatch = false
-			break
-		}
-		if math.Abs(ap.X-bp.X) > eps || math.Abs(ap.Y-bp.Y) > eps {
-			strictMatch = false
-			break
-		}
-	}
-	if strictMatch {
-		return true
-	}
-	const maxCyclicFillClipPathPoints = 64
-	if n > maxCyclicFillClipPathPoints {
-		return false
-	}
-	return closedSingleSubpathMatchesCyclic(a, b, eps)
-}
-
-func closedSingleSubpathMatchesCyclic(a, b *xpath.Path, eps float64) bool {
-	aLen, ok := closedSingleSubpathUniqueLen(a, eps)
-	if !ok {
-		return false
-	}
-	bLen, ok := closedSingleSubpathUniqueLen(b, eps)
-	if !ok || aLen != bLen {
-		return false
-	}
-	for offset := 0; offset < aLen; offset++ {
-		if !pathPointsNear(a, offset, b, 0, eps) {
-			continue
-		}
-		matches := true
-		for i := 0; i < aLen; i++ {
-			ai := (offset + i) % aLen
-			if !pathPointsNear(a, ai, b, i, eps) || pathCurveFlag(a, ai) != pathCurveFlag(b, i) {
-				matches = false
-				break
-			}
-		}
-		if matches {
-			return true
-		}
-	}
-	return false
-}
-
-func closedSingleSubpathUniqueLen(path *xpath.Path, eps float64) (int, bool) {
-	if path == nil || path.Length() < 4 {
-		return 0, false
-	}
-	n := path.Length()
-	_, firstFlag := path.Point(0)
-	_, lastFlag := path.Point(n - 1)
-	if firstFlag&pathFlagFirst == 0 ||
-		firstFlag&pathFlagClosed == 0 ||
-		lastFlag&pathFlagLast == 0 ||
-		lastFlag&pathFlagClosed == 0 {
-		return 0, false
-	}
-	for i := 1; i < n-1; i++ {
-		_, flag := path.Point(i)
-		if flag&(pathFlagFirst|pathFlagLast|pathFlagClosed) != 0 {
-			return 0, false
-		}
-	}
-	if !pathPointsNear(path, 0, path, n-1, eps) {
-		return 0, false
-	}
-	return n - 1, true
-}
-
-func pathPointsNear(a *xpath.Path, ai int, b *xpath.Path, bi int, eps float64) bool {
-	ap, _ := a.Point(ai)
-	bp, _ := b.Point(bi)
-	return math.Abs(ap.X-bp.X) <= eps && math.Abs(ap.Y-bp.Y) <= eps
-}
-
-func pathCurveFlag(path *xpath.Path, i int) bool {
-	_, flag := path.Point(i)
-	return flag&pathFlagCurve != 0
 }
 
 func (c *splashCanvas) intersectCurrentPathVectorClipBounds() {

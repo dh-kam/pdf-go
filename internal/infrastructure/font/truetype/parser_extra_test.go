@@ -484,3 +484,54 @@ func TestFontGlyphIDByNameUsesUnicodeAndMacRomanCmaps(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint32(55), gid)
 }
+
+func TestParseHmtxTableTruncatedTrailingLSB(t *testing.T) {
+	// Subsetted CJK TrueType fonts often retain original maxp.numGlyphs while
+	// truncating trailing leftSideBearings past the subsetted glyphs.
+	// Ensure parseHmtxTable stays strictly within entry.Length and does not
+	// fail with EOF or read into subsequent tables.
+	var payload bytes.Buffer
+	// 2 longHorMetrics (8 bytes) + 1 trailing LSB (2 bytes) = 10 bytes.
+	_ = binary.Write(&payload, binary.BigEndian, uint16(600))
+	_ = binary.Write(&payload, binary.BigEndian, int16(10))
+	_ = binary.Write(&payload, binary.BigEndian, uint16(1000))
+	_ = binary.Write(&payload, binary.BigEndian, int16(20))
+	_ = binary.Write(&payload, binary.BigEndian, int16(-5))
+	hmtxLen := uint32(payload.Len())
+	// Sentinel bytes simulating the start of the next SFNT table immediately after hmtx.
+	_ = binary.Write(&payload, binary.BigEndian, int16(0x7777))
+	_ = binary.Write(&payload, binary.BigEndian, int16(0x6666))
+
+	font := &FontFile{
+		Maxp: &MaxpTable{NumGlyphs: 5000},
+		Hhea: &HheaTable{NumberOfHMetrics: 2},
+	}
+
+	err := font.parseHmtxTable(bytes.NewReader(payload.Bytes()), TableEntry{Length: hmtxLen})
+	require.NoError(t, err)
+	require.NotNil(t, font.Hmtx)
+	assert.Equal(t, []HorizontalMetric{
+		{AdvanceWidth: 600, LeftSideBearing: 10},
+		{AdvanceWidth: 1000, LeftSideBearing: 20},
+	}, font.Hmtx.Metrics)
+	assert.Equal(t, []int16{-5}, font.Hmtx.LeftSideBearings)
+
+	// Glyphs beyond len(Metrics) inherit the last longHorMetric's advanceWidth.
+	w0, err := font.GetGlyphWidth(0)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(600), w0)
+
+	w4999, err := font.GetGlyphWidth(4999)
+	require.NoError(t, err)
+	assert.Equal(t, uint16(1000), w4999)
+
+	// Truncated inside longHorMetrics itself must also clamp cleanly without EOF.
+	truncatedFont := &FontFile{
+		Maxp: &MaxpTable{NumGlyphs: 10},
+		Hhea: &HheaTable{NumberOfHMetrics: 5},
+	}
+	err = truncatedFont.parseHmtxTable(bytes.NewReader(payload.Bytes()[:6]), TableEntry{Length: 6})
+	require.NoError(t, err)
+	assert.Len(t, truncatedFont.Hmtx.Metrics, 1)
+	assert.Empty(t, truncatedFont.Hmtx.LeftSideBearings)
+}

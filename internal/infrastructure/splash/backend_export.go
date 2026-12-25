@@ -551,7 +551,6 @@ func (c *splashCanvas) ReleaseTransientCaches() {
 		releaseGlyphCache(c.glyphCache)
 		c.glyphCache = nil
 	}
-	c.lastFillPathForClip = nil
 	c.textClipPath = nil
 	c.pendingFillTilingPattern = nil
 	c.pendingFillShadingPattern = nil

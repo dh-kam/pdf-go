@@ -881,39 +881,68 @@ func (f *FontFile) parseCmapTable(r io.ReadSeeker, entry TableEntry) error {
 }
 
 // parseHmtxTable parses the hmtx table.
+// Matches FreeType (ttmtx.c:tt_face_load_hmtx) and Poppler (FoFiTrueType.cc):
+// subsetted TrueType fonts (e.g. Hancom/ePapyrus/Quartz CJK subsets) commonly
+// truncate trailing leftSideBearings past the last subsetted glyph while
+// keeping maxp.numGlyphs at the original glyph count. Read strictly within
+// entry.Length and tolerate truncated trailing entries rather than reading into
+// subsequent tables or failing with EOF.
 func (f *FontFile) parseHmtxTable(r io.Reader, entry TableEntry) error {
-	table := &HmtxTable{}
-
 	if f.Maxp == nil || f.Hhea == nil {
 		return errors.Invalid("truetype_hmtx", nil)
 	}
 
-	numGlyphs := f.Maxp.NumGlyphs
-	numHMetrics := f.Hhea.NumberOfHMetrics
+	numGlyphs := int(f.Maxp.NumGlyphs)
+	numHMetrics := int(f.Hhea.NumberOfHMetrics)
 
-	table.Metrics = make([]HorizontalMetric, numHMetrics)
-	table.LeftSideBearings = make([]int16, 0)
-
-	// Read long hor metrics
-	for i := uint16(0); i < numHMetrics; i++ {
-		metric := HorizontalMetric{}
-		if err := binary.Read(r, binary.BigEndian, &metric.AdvanceWidth); err != nil {
-			return err
+	const maxTablePayloadBytes = 64 << 20
+	var limit int64 = maxTablePayloadBytes
+	if entry.Length > 0 {
+		if entry.Length > maxTablePayloadBytes {
+			return fmt.Errorf("hmtx table payload length %d exceeds safety limit", entry.Length)
 		}
-		if err := binary.Read(r, binary.BigEndian, &metric.LeftSideBearing); err != nil {
-			return err
-		}
-		table.Metrics[i] = metric
+		limit = int64(entry.Length)
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, limit))
+	if err != nil {
+		return err
 	}
 
-	// Read left side bearings for remaining glyphs
-	if int(numGlyphs) > int(numHMetrics) {
-		for i := numHMetrics; i < numGlyphs; i++ {
-			var lsb int16
-			if err := binary.Read(r, binary.BigEndian, &lsb); err != nil {
-				return err
+	origNumHMetrics := numHMetrics
+	availMetrics := len(raw) / 4
+	if numHMetrics > availMetrics {
+		numHMetrics = availMetrics
+	}
+	table := &HmtxTable{
+		Metrics:          make([]HorizontalMetric, numHMetrics),
+		LeftSideBearings: make([]int16, 0),
+	}
+
+	// Read long hor metrics
+	for i := 0; i < numHMetrics; i++ {
+		off := i * 4
+		table.Metrics[i] = HorizontalMetric{
+			AdvanceWidth:    binary.BigEndian.Uint16(raw[off : off+2]),
+			LeftSideBearing: int16(binary.BigEndian.Uint16(raw[off+2 : off+4])),
+		}
+	}
+
+	// Read left side bearings for remaining glyphs present within table bounds.
+	// Only interpret trailing bytes as leftSideBearings if all declared
+	// longHorMetrics were present; otherwise any leftover bytes belong to a
+	// truncated longHorMetric record.
+	if numHMetrics == origNumHMetrics && numGlyphs > numHMetrics {
+		rem := raw[numHMetrics*4:]
+		lsbCount := numGlyphs - numHMetrics
+		if availLSB := len(rem) / 2; lsbCount > availLSB {
+			lsbCount = availLSB
+		}
+		if lsbCount > 0 {
+			table.LeftSideBearings = make([]int16, lsbCount)
+			for i := 0; i < lsbCount; i++ {
+				off := i * 2
+				table.LeftSideBearings[i] = int16(binary.BigEndian.Uint16(rem[off : off+2]))
 			}
-			table.LeftSideBearings = append(table.LeftSideBearings, lsb)
 		}
 	}
 
@@ -1204,7 +1233,7 @@ func readTablePayload(r io.Reader, length uint32) ([]byte, error) {
 
 // GetGlyphData returns the glyph data for a given glyph ID.
 func (f *FontFile) GetGlyphData(glyphID uint16) (*Glyph, error) {
-	if f.Glyf == nil || uint16(len(f.Glyf.Glyphs)) <= glyphID {
+	if f.Glyf == nil || int(glyphID) >= len(f.Glyf.Glyphs) {
 		return nil, errors.NotFoundf("glyph", "glyph ID %d not found", glyphID)
 	}
 	return &f.Glyf.Glyphs[glyphID], nil
@@ -1278,7 +1307,7 @@ func (f *FontFile) GetGlyphWidth(glyphID uint16) (uint16, error) {
 		return 0, errors.Invalid("truetype_metrics", nil)
 	}
 
-	if uint16(len(f.Hmtx.Metrics)) > glyphID {
+	if int(glyphID) < len(f.Hmtx.Metrics) {
 		return f.Hmtx.Metrics[glyphID].AdvanceWidth, nil
 	}
 

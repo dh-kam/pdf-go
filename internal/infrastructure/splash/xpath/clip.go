@@ -3,7 +3,6 @@ package xpath
 import (
 	"errors"
 	"math"
-	"os"
 )
 
 // errEmptyClip is the sentinel returned when ClipToRect collapses the clip to empty.
@@ -356,13 +355,6 @@ func (c *Clip) HasPathClip() bool {
 // scanners/eo arrays. flags grows in lockstep, holding splashClipEO|0 per
 // SplashClip.cc:210.
 func (c *Clip) ClipToPath(path *Path, matrix [6]float64, flatness float64, eo bool) error {
-	return c.ClipToPathWithYFloorSnapEps(path, matrix, flatness, eo, clipScannerYFloorSnapEps())
-}
-
-// ClipToPathWithYFloorSnapEps is the ClipToPath implementation with an explicit
-// clip-scanner y-boundary snap epsilon. Passing 0 mirrors Poppler's raw floor()
-// path for fill/clip AA consistency when the same geometry was already painted.
-func (c *Clip) ClipToPathWithYFloorSnapEps(path *Path, matrix [6]float64, flatness float64, eo bool, yFloorSnapEps float64) error {
 	xPath := acquireXPath()
 	defer releaseXPath(xPath)
 	xPath.Reset(path, matrix, flatness, true)
@@ -397,9 +389,7 @@ func (c *Clip) ClipToPathWithYFloorSnapEps(path *Path, matrix [6]float64, flatne
 		yMaxAA = c.yMax
 	}
 
-	// Clip scanners receive a tiny y-floor snap so matrix roundoff at exact
-	// horizontal clip boundaries does not leak a subpixel row outside the path.
-	scanner := acquireScanner(xPath, eo, c.xMin, yMinAA, c.xMax, yMaxAA, yFloorSnapEps)
+	scanner := acquireScanner(xPath, eo, c.xMin, yMinAA, c.xMax, yMaxAA)
 
 	// Append parallel entries; flags grows in lockstep per SplashClip.cc:210.
 	c.scanners = append(c.scanners, scanner)
@@ -410,13 +400,6 @@ func (c *Clip) ClipToPathWithYFloorSnapEps(path *Path, matrix [6]float64, flatne
 	}
 	c.flags = append(c.flags, flag)
 	return nil
-}
-
-func clipScannerYFloorSnapEps() float64 {
-	if os.Getenv("PDF_DISABLE_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP") == "1" {
-		return 0
-	}
-	return 1e-9
 }
 
 func (c *Clip) intersectPathBounds(xPath *XPath) {

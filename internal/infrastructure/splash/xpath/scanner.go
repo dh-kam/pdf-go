@@ -20,7 +20,6 @@ type Scanner struct {
 	xMinFP, yMinFP   float64
 	xMaxFP, yMaxFP   float64
 	partialClip      bool
-	yFloorSnapEps    float64
 	allIntersections [][]intersect
 	countScratch     []int32
 	intersections    []intersect
@@ -37,23 +36,18 @@ type ScanIterator struct {
 
 // NewScanner builds a scanner from a sorted XPath (SplashXPathScanner ctor, SplashXPathScanner.cc:42-113).
 func NewScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int) *Scanner {
-	return newScanner(x, eo, xMinA, yMinA, xMaxA, yMaxA, 0)
-}
-
-func newScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int, yFloorSnapEps float64) *Scanner {
 	s := &Scanner{}
-	s.reset(x, eo, xMinA, yMinA, xMaxA, yMaxA, yFloorSnapEps)
+	s.reset(x, eo, xMinA, yMinA, xMaxA, yMaxA)
 	return s
 }
 
-func (s *Scanner) reset(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int, yFloorSnapEps float64) {
+func (s *Scanner) reset(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int) {
 	countScratch := s.countScratch
 	allIntersections := s.allIntersections
 	intersections := s.intersections
 	*s = Scanner{
 		xPath:         x,
 		eo:            eo,
-		yFloorSnapEps: yFloorSnapEps,
 		countScratch:  countScratch[:0],
 		intersections: intersections[:0],
 	}
@@ -115,8 +109,8 @@ func (s *Scanner) reset(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int, yFloo
 		s.yMinFP, s.yMaxFP = yMinFP, yMaxFP
 		s.xMin = splashFloor(xMinFP)
 		s.xMax = splashFloor(xMaxFP)
-		s.yMin = s.floorY(yMinFP)
-		s.yMax = s.floorY(yMaxFP)
+		s.yMin = splashFloor(yMinFP)
+		s.yMax = splashFloor(yMaxFP)
 		// clipYMin/clipYMax adjust (SplashXPathScanner.cc:102-109).
 		if yMinA > s.yMin {
 			s.yMin = yMinA
@@ -190,7 +184,7 @@ func (s *Scanner) countIntersections(counts []int32) {
 	for i := 0; i < len(segs); i++ {
 		seg := &segs[i]
 		if seg.Flags&XPathHoriz != 0 {
-			y := s.floorY(seg.Y0)
+			y := splashFloor(seg.Y0)
 			if y >= yMin && y <= yMax {
 				counts[y-yMin]++
 			}
@@ -202,11 +196,11 @@ func (s *Scanner) countIntersections(counts []int32) {
 		} else {
 			segYMin, segYMax = seg.Y0, seg.Y1
 		}
-		y0 := s.floorY(segYMin)
+		y0 := splashFloor(segYMin)
 		if y0 < yMin {
 			y0 = yMin
 		}
-		y1 := s.floorY(segYMax)
+		y1 := splashFloor(segYMax)
 		if y1 > yMax {
 			y1 = yMax
 		}
@@ -237,7 +231,7 @@ func (s *Scanner) populateIntersections(nextOffsets []int32) {
 		}
 		switch {
 		case seg.Flags&XPathHoriz != 0:
-			y := s.floorY(seg.Y0)
+			y := splashFloor(seg.Y0)
 			if y >= yMin && y <= yMax {
 				row := y - yMin
 				idx := int(nextOffsets[row])
@@ -248,11 +242,11 @@ func (s *Scanner) populateIntersections(nextOffsets []int32) {
 				}
 			}
 		case seg.Flags&XPathVert != 0:
-			y0 := s.floorY(segYMin)
+			y0 := splashFloor(segYMin)
 			if y0 < yMin {
 				y0 = yMin
 			}
-			y1 := s.floorY(segYMax)
+			y1 := splashFloor(segYMax)
 			if y1 > yMax {
 				y1 = yMax
 			}
@@ -276,11 +270,11 @@ func (s *Scanner) populateIntersections(nextOffsets []int32) {
 			} else {
 				segXMin, segXMax = seg.X1, seg.X0
 			}
-			y0 := s.floorY(segYMin)
+			y0 := splashFloor(segYMin)
 			if y0 < yMin {
 				y0 = yMin
 			}
-			y1 := s.floorY(segYMax)
+			y1 := splashFloor(segYMax)
 			if y1 > yMax {
 				y1 = yMax
 			}
@@ -372,17 +366,17 @@ func (s *Scanner) visitIntersections(visit func(segIndex int, kind string, seg *
 		switch {
 		case seg.Flags&XPathHoriz != 0:
 			// horizontal — count=0 hard-coded (SplashXPathScanner.cc:250-256).
-			y := s.floorY(seg.Y0)
+			y := splashFloor(seg.Y0)
 			if y >= s.yMin && y <= s.yMax {
 				visit(i, "horiz", seg, segYMin, segYMax, y, splashFloor(seg.X0), splashFloor(seg.X1), 0)
 			}
 		case seg.Flags&XPathVert != 0:
 			// vertical (SplashXPathScanner.cc:257-272).
-			y0 := s.floorY(segYMin)
+			y0 := splashFloor(segYMin)
 			if y0 < s.yMin {
 				y0 = s.yMin
 			}
-			y1 := s.floorY(segYMax)
+			y1 := splashFloor(segYMax)
 			if y1 > s.yMax {
 				y1 = s.yMax
 			}
@@ -402,11 +396,11 @@ func (s *Scanner) visitIntersections(visit func(segIndex int, kind string, seg *
 			} else {
 				segXMin, segXMax = seg.X1, seg.X0
 			}
-			y0 := s.floorY(segYMin)
+			y0 := splashFloor(segYMin)
 			if y0 < s.yMin {
 				y0 = s.yMin
 			}
-			y1 := s.floorY(segYMax)
+			y1 := splashFloor(segYMax)
 			if y1 > s.yMax {
 				y1 = s.yMax
 			}
@@ -450,16 +444,6 @@ func sortIntersectionsStableByX0(line []intersect) {
 		}
 		line[j+1] = v
 	}
-}
-
-func (s *Scanner) floorY(y float64) int {
-	if s.yFloorSnapEps > 0 {
-		nearest := math.Round(y)
-		if math.Abs(y-nearest) <= s.yFloorSnapEps {
-			return int(nearest)
-		}
-	}
-	return splashFloor(y)
 }
 
 // addIntersection mirrors SplashXPathScanner::addIntersection.

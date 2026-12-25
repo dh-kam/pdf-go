@@ -52,17 +52,17 @@ func ReleaseXPath(x *XPath) {
 
 // AcquireScanner builds a transient scanner backed by pooled row buffers.
 func AcquireScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int) *Scanner {
-	return acquireScanner(x, eo, xMinA, yMinA, xMaxA, yMaxA, 0)
+	return acquireScanner(x, eo, xMinA, yMinA, xMaxA, yMaxA)
 }
 
-func acquireScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int, yFloorSnapEps float64) *Scanner {
+func acquireScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int) *Scanner {
 	var s *Scanner
 	if v := scannerPool.Get(); v != nil {
 		s = v.(*Scanner)
 	} else {
 		s = &Scanner{}
 	}
-	s.reset(x, eo, xMinA, yMinA, xMaxA, yMaxA, yFloorSnapEps)
+	s.reset(x, eo, xMinA, yMinA, xMaxA, yMaxA)
 	return s
 }
 

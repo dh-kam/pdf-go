@@ -871,3 +871,152 @@ func (f *cidIdentityFont) IsSymbolic() bool      { return f.base.IsSymbolic() }
 func (f *cidIdentityFont) UnitsPerEm() uint16    { return f.base.UnitsPerEm() }
 func (f *cidIdentityFont) Name() string          { return f.base.Name() }
 func (f *cidIdentityFont) BaseFont() entity.Font { return f.base }
+
+type cidCodeRange struct {
+	lo       uint32
+	hi       uint32
+	cidStart uint32
+}
+
+type type0EncodingCMap struct {
+	chars       map[uint32]uint32
+	ranges      []cidCodeRange
+	prefixMaxHi []uint32
+}
+
+func (m *type0EncodingCMap) mapCodeToCID(code uint32) (uint32, bool) {
+	if m == nil {
+		return 0, false
+	}
+	if m.chars != nil {
+		if cid, ok := m.chars[code]; ok {
+			return cid, true
+		}
+	}
+	// Binary search for the rightmost range with lo <= code.
+	lo, hi := 0, len(m.ranges)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if m.ranges[mid].lo <= code {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	for idx := lo - 1; idx >= 0; idx-- {
+		if idx < len(m.prefixMaxHi) && m.prefixMaxHi[idx] < code {
+			break
+		}
+		r := m.ranges[idx]
+		if code <= r.hi {
+			return r.cidStart + (code - r.lo), true
+		}
+	}
+	return 0, false
+}
+
+// cidCMapEncodedFont wraps a Type0 descendant CID font with a custom /Encoding
+// CMap stream so raw character codes are mapped to CIDs before CIDToGIDMap and
+// /W metric lookups (ISO 32000-1 §9.7.6, Poppler GfxCIDFont).
+type cidCMapEncodedFont struct {
+	base entity.Font
+	cmap *type0EncodingCMap
+}
+
+func (f *cidCMapEncodedFont) BaseFont() entity.Font { return f.base }
+
+func (f *cidCMapEncodedFont) CharCodeToGlyph(code uint32) (uint32, error) {
+	if f == nil || f.base == nil {
+		return 0, fmt.Errorf("font is nil")
+	}
+	cid, ok := f.cmap.mapCodeToCID(code)
+	if !ok {
+		return f.base.CharCodeToGlyph(0)
+	}
+	return f.base.CharCodeToGlyph(cid)
+}
+
+func unwrapWidthMappedFont(font entity.Font) (*widthMappedFont, bool) {
+	if font == nil {
+		return nil, false
+	}
+	if wm, ok := font.(*widthMappedFont); ok {
+		return wm, true
+	}
+	if unwrapper, ok := font.(interface{ BaseFont() entity.Font }); ok {
+		return unwrapWidthMappedFont(unwrapper.BaseFont())
+	}
+	return nil, false
+}
+
+func (f *cidCMapEncodedFont) GetCharCodeWidth(code uint32) (float64, bool) {
+	if f == nil || f.base == nil {
+		return 0, false
+	}
+	cid, ok := f.cmap.mapCodeToCID(code)
+	if !ok {
+		cid = 0
+	}
+	if typed, ok := unwrapCharCodeWidthFont(f.base); ok {
+		if w, found := typed.GetCharCodeWidth(cid); found {
+			return w, true
+		}
+	}
+	if wm, ok := unwrapWidthMappedFont(f.base); ok && wm.forceDefaultWidthForMissing && wm.defaultWidth > 0 {
+		return wm.defaultWidth, true
+	}
+	if gid, err := f.base.CharCodeToGlyph(cid); err == nil {
+		if w, err := f.base.GetGlyphWidth(gid); err == nil {
+			return w, true
+		}
+	}
+	return 0, false
+}
+
+func (f *cidCMapEncodedFont) GlyphName(glyph uint32) string {
+	if f == nil || f.base == nil {
+		return ""
+	}
+	return f.base.GlyphName(glyph)
+}
+
+func (f *cidCMapEncodedFont) GetGlyphWidth(glyph uint32) (float64, error) {
+	if f == nil || f.base == nil {
+		return 0, fmt.Errorf("font is nil")
+	}
+	return f.base.GetGlyphWidth(glyph)
+}
+
+func (f *cidCMapEncodedFont) GetBoundingBox() (float64, float64, float64, float64) {
+	if f == nil || f.base == nil {
+		return 0, 0, 0, 0
+	}
+	return f.base.GetBoundingBox()
+}
+
+func (f *cidCMapEncodedFont) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPath, error) {
+	if f == nil || f.base == nil {
+		return nil, fmt.Errorf("font is nil")
+	}
+	return f.base.RenderGlyph(glyph, size)
+}
+
+func (f *cidCMapEncodedFont) IsCIDFont() bool { return true }
+func (f *cidCMapEncodedFont) IsSymbolic() bool {
+	if f == nil || f.base == nil {
+		return false
+	}
+	return f.base.IsSymbolic()
+}
+func (f *cidCMapEncodedFont) UnitsPerEm() uint16 {
+	if f == nil || f.base == nil {
+		return 0
+	}
+	return f.base.UnitsPerEm()
+}
+func (f *cidCMapEncodedFont) Name() string {
+	if f == nil || f.base == nil {
+		return ""
+	}
+	return f.base.Name()
+}

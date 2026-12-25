@@ -2,6 +2,8 @@ package renderer
 
 import (
 	"hash/maphash"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -91,6 +93,18 @@ func (e *Evaluator) resolveType0FontCandidate(dict *entity.Dict, baseFont string
 				// Apply metrics after the wrapper so CharCodeToGlyph uses the
 				// CID map rather than the embedded TrueType cmap glyph key.
 				font = e.applyFontMetricsFromDict(descendantDict, font)
+			}
+		}
+	}
+
+	// ISO 32000-1 §9.7.6 & Poppler GfxCIDFont: when a Type0 font's /Encoding
+	// is an embedded custom CMap stream (e.g. WinCharSetFFFF-H2), map raw
+	// character codes to CIDs before descendant CIDToGIDMap and /W width lookup.
+	if font != nil {
+		if encodingCMap := e.parseType0EncodingCMap(dict); encodingCMap != nil {
+			font = &cidCMapEncodedFont{
+				base: font,
+				cmap: encodingCMap,
 			}
 		}
 	}
@@ -219,6 +233,117 @@ func (e *Evaluator) parseCIDToGIDMap(obj entity.Object) (map[uint32]uint32, bool
 	return result, true
 }
 
+// parseType0EncodingCMap parses an embedded custom CMap stream from a Type0
+// font's /Encoding entry, returning a charCode→CID mapper for begincidchar and
+// begincidrange definitions. Predefined named encodings (e.g. /Identity-H)
+// return nil.
+func (e *Evaluator) parseType0EncodingCMap(dict *entity.Dict) *type0EncodingCMap {
+	if dict == nil {
+		return nil
+	}
+	encObj := dict.Get(pdfNameEncoding)
+	if encObj == nil {
+		return nil
+	}
+	stream, ok := e.resolveStreamObject(encObj)
+	if !ok {
+		return nil
+	}
+	data, err := stream.Decode()
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	return parseCIDEncodingCMapData(data)
+}
+
+func parseCIDEncodingCMapData(data []byte) *type0EncodingCMap {
+	tokens := tokenizeCMapData(data)
+	var chars map[uint32]uint32
+	var ranges []cidCodeRange
+
+	i := 0
+	for i < len(tokens) {
+		switch tokens[i] {
+		case "begincidchar":
+			i++
+			for i < len(tokens) {
+				if tokens[i] == "endcidchar" {
+					i++
+					break
+				}
+				if i+1 >= len(tokens) {
+					i++
+					break
+				}
+				code, codeOK := parseHexToken(tokens[i])
+				cidVal, cidErr := strconv.ParseUint(tokens[i+1], 10, 32)
+				if codeOK && cidErr == nil {
+					if chars == nil {
+						chars = make(map[uint32]uint32)
+					}
+					chars[code] = uint32(cidVal)
+					i += 2
+				} else {
+					i++
+				}
+			}
+		case "begincidrange":
+			i++
+			for i < len(tokens) {
+				if tokens[i] == "endcidrange" {
+					i++
+					break
+				}
+				if i+2 >= len(tokens) {
+					i++
+					break
+				}
+				lo, loOK := parseHexToken(tokens[i])
+				hi, hiOK := parseHexToken(tokens[i+1])
+				cidVal, cidErr := strconv.ParseUint(tokens[i+2], 10, 32)
+				if loOK && hiOK && cidErr == nil && lo <= hi {
+					ranges = append(ranges, cidCodeRange{
+						lo:       lo,
+						hi:       hi,
+						cidStart: uint32(cidVal),
+					})
+					i += 3
+				} else {
+					i++
+				}
+			}
+		default:
+			i++
+		}
+	}
+
+	if len(chars) == 0 && len(ranges) == 0 {
+		return nil
+	}
+	sort.SliceStable(ranges, func(a, b int) bool {
+		if ranges[a].lo != ranges[b].lo {
+			return ranges[a].lo < ranges[b].lo
+		}
+		return ranges[a].hi < ranges[b].hi
+	})
+	var prefixMaxHi []uint32
+	if len(ranges) > 0 {
+		prefixMaxHi = make([]uint32, len(ranges))
+		maxHi := uint32(0)
+		for idx, r := range ranges {
+			if idx == 0 || r.hi > maxHi {
+				maxHi = r.hi
+			}
+			prefixMaxHi[idx] = maxHi
+		}
+	}
+	return &type0EncodingCMap{
+		chars:       chars,
+		ranges:      ranges,
+		prefixMaxHi: prefixMaxHi,
+	}
+}
+
 // parseType0ToUnicodeMap parses the ToUnicode CMap stream from a Type0 font dict,
 // returning a CID→Unicode rune mapping used to resolve glyph IDs via the TrueType cmap.
 func (e *Evaluator) parseType0ToUnicodeMap(dict *entity.Dict) map[uint32]rune {
@@ -277,6 +402,9 @@ func tokenizeCMapData(data []byte) []string {
 			j := i + 1
 			for j < len(data) && data[j] != '>' {
 				j++
+			}
+			if j >= len(data) {
+				break
 			}
 			tokens = append(tokens, string(data[i:j+1]))
 			i = j + 1
@@ -352,8 +480,11 @@ func parseBFRangeCIDs(tokens []string, start int, result map[uint32]rune) int {
 			}
 		} else if base, baseOK := parseHexToken(tokens[i+2]); baseOK {
 			// Sequential range: lo+j → base+j
-			for j := uint32(0); lo+j <= hi; j++ {
-				result[lo+j] = rune(base + j)
+			const maxBFRangeSpan = 65536
+			if lo <= hi && hi-lo < maxBFRangeSpan {
+				for code := uint64(lo); code <= uint64(hi); code++ {
+					result[uint32(code)] = rune(base + uint32(code-uint64(lo)))
+				}
 			}
 			i += 3
 		} else {

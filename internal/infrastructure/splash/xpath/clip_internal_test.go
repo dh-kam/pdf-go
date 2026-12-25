@@ -411,24 +411,17 @@ func TestClipAALineFullWidthUsesPopplerRightWholeByteClear(t *testing.T) {
 	}
 }
 
-func TestClipToPathSnapsNearIntegerYBoundaryForClipScanners(t *testing.T) {
+func TestClipToPathUsesPopplerFloorOnNearIntegerYBoundary(t *testing.T) {
+	// Upstream Poppler (SplashXPathScanner.cc) uses raw splashFloor(y) for both
+	// fill and clip scanners. A near-integer boundary such as 2.0 - 1e-13
+	// (or PDF y=648.68 -> y_aa=1610.999999999999) must floor to row 7 rather
+	// than snapping up to row 8.
 	const nearIntegerY = 2.0 - 1e-13
-	leakyRow := splashFloor(nearIntegerY * aaSize)
-	snappedRow := leakyRow + 1
+	floorRow := splashFloor(nearIntegerY * aaSize)
 
-	t.Setenv("PDF_DISABLE_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP", "0")
 	scanner := clipScannerForNearIntegerYBoundary(t, nearIntegerY)
-	if got := scannerIntersectionsAtRow(scanner, leakyRow); got != 0 {
-		t.Fatalf("default clip scanner row %d intersections = %d, want 0", leakyRow, got)
-	}
-	if got := scannerIntersectionsAtRow(scanner, snappedRow); got == 0 {
-		t.Fatalf("default clip scanner row %d intersections = 0, want snapped boundary intersections", snappedRow)
-	}
-
-	t.Setenv("PDF_DISABLE_SPLASH_CLIP_SCANNER_Y_FLOOR_SNAP", "1")
-	unsnapped := clipScannerForNearIntegerYBoundary(t, nearIntegerY)
-	if got := scannerIntersectionsAtRow(unsnapped, leakyRow); got == 0 {
-		t.Fatalf("disabled clip scanner row %d intersections = 0, want old floor-row intersections", leakyRow)
+	if got := scannerIntersectionsAtRow(scanner, floorRow); got == 0 {
+		t.Fatalf("clip scanner row %d intersections = 0, want Poppler floor-row intersections", floorRow)
 	}
 }
 

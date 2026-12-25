@@ -116,9 +116,6 @@ func (c *splashCanvas) fillUnivariateShadingPattern(pattern *entity.ShadingPatte
 
 	c.s.SaveState()
 	c.intersectCurrentPathVectorClipBounds()
-	// Poppler's internal doShadingPatternFill clip follows the raw clip scanner
-	// phase; the public clip-operator y-boundary snap is too broad here.
-	c.s.disableNextClipScannerYFloorSnap()
 	if err := c.s.ClipToPath(c.path, evenOdd); err != nil {
 		_ = c.s.RestoreState()
 		return false
