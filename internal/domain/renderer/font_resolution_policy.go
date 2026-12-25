@@ -1,7 +1,7 @@
 package renderer
 
 import (
-	"crypto/sha256"
+	"hash/maphash"
 	"strings"
 	"sync"
 
@@ -552,9 +552,24 @@ func (e *Evaluator) newEmbeddedTrueTypeFont(fontData []byte, fontErr error) enti
 	return font
 }
 
+var embeddedFontCacheSeed = maphash.MakeSeed()
+
 func embeddedFontDataCacheKey(fontData []byte) (embeddedFontCacheKey, bool) {
 	if len(fontData) == 0 {
 		return embeddedFontCacheKey{}, false
 	}
-	return embeddedFontCacheKey{sum: sha256.Sum256(fontData), size: len(fontData)}, true
+	var h maphash.Hash
+	h.SetSeed(embeddedFontCacheSeed)
+	_, _ = h.Write(fontData)
+	key := embeddedFontCacheKey{
+		hash: h.Sum64(),
+		size: len(fontData),
+	}
+	copy(key.head[:], fontData)
+	if len(fontData) >= len(key.tail) {
+		copy(key.tail[:], fontData[len(fontData)-len(key.tail):])
+	} else {
+		copy(key.tail[:], fontData)
+	}
+	return key, true
 }

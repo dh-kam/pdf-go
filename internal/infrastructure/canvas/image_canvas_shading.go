@@ -195,12 +195,16 @@ func (c *ImageCanvas) drawAxialShading(shading *entity.Shading, bbox [4]float64)
 	domainMin, domainMax := shadingUnivariateDomain(shading)
 	colorCache := c.newUnivariateShadingColorCache(shading, math.Hypot(dx, dy), bbox)
 
-	// Rasterize the bounding box
-	xMin := int(math.Floor(bbox[0]))
-	yMin := int(math.Floor(bbox[1]))
-	xMax := int(math.Ceil(bbox[2]))
-	yMax := int(math.Ceil(bbox[3]))
+	// Rasterize the bounding box clamped to canvas bounds.
+	xMin := max(0, int(math.Floor(bbox[0])))
+	yMin := max(0, int(math.Floor(bbox[1])))
+	xMax := min(c.width, int(math.Ceil(bbox[2])))
+	yMax := min(c.height, int(math.Ceil(bbox[3])))
+	if xMin >= xMax || yMin >= yMax {
+		return nil
+	}
 
+	var inputBuf [1]float64
 	// Sample at y-down top-left corner (Poppler convention). See drawRadialShading
 	// for the y-up/y-down derivation: integer device-pixel index in y-down maps
 	// to (x, y+1) in our y-up iteration.
@@ -229,7 +233,8 @@ func (c *ImageCanvas) drawAxialShading(shading *entity.Shading, bbox [4]float64)
 			colors, ok := colorCache.Evaluate(fnInput)
 			if !ok {
 				var err error
-				colors, err = evaluateShadingColorFunctions(functions, []float64{fnInput})
+				inputBuf[0] = fnInput
+				colors, err = evaluateShadingColorFunctions(functions, inputBuf[:])
 				if err != nil {
 					continue
 				}
@@ -278,11 +283,14 @@ func (c *ImageCanvas) drawRadialShading(shading *entity.Shading, bbox [4]float64
 	d := math.Sqrt(dx*dx + dy*dy)
 	dr := r1 - r0
 
-	// Rasterize the bounding box
-	xMin := int(math.Floor(bbox[0]))
-	yMin := int(math.Floor(bbox[1]))
-	xMax := int(math.Ceil(bbox[2]))
-	yMax := int(math.Ceil(bbox[3]))
+	// Rasterize the bounding box clamped to canvas bounds.
+	xMin := max(0, int(math.Floor(bbox[0])))
+	yMin := max(0, int(math.Floor(bbox[1])))
+	xMax := min(c.width, int(math.Ceil(bbox[2])))
+	yMax := min(c.height, int(math.Ceil(bbox[3])))
+	if xMin >= xMax || yMin >= yMax {
+		return nil
+	}
 
 	domainMin, domainMax := shadingUnivariateDomain(shading)
 	colorCache := c.newUnivariateShadingColorCache(shading, d+math.Abs(dr), bbox)
@@ -378,7 +386,12 @@ func (c *ImageCanvas) newUnivariateShadingColorCache(shading *entity.Shading, di
 		return nil
 	}
 
-	maxSize := int(math.Ceil(matrixNorm(c.transform) * distance))
+	const maxShadingColorCacheSize = 65536
+	maxSizeF := math.Ceil(matrixNorm(c.transform) * distance)
+	if math.IsNaN(maxSizeF) || math.IsInf(maxSizeF, 0) || maxSizeF > float64(maxShadingColorCacheSize) {
+		return nil
+	}
+	maxSize := int(maxSizeF)
 	if maxSize < 2 {
 		maxSize = 2
 	}
@@ -561,12 +574,19 @@ func (c *ImageCanvas) drawFunctionBasedShading(shading *entity.Shading, bbox [4]
 		return err
 	}
 
-	// Rasterize the bounding box
-	xMin := int(math.Floor(bbox[0]))
-	yMin := int(math.Floor(bbox[1]))
-	xMax := int(math.Ceil(bbox[2]))
-	yMax := int(math.Ceil(bbox[3]))
+	if domain[1] == domain[0] || domain[3] == domain[2] {
+		return nil
+	}
+	// Rasterize the bounding box clamped to canvas bounds.
+	xMin := max(0, int(math.Floor(bbox[0])))
+	yMin := max(0, int(math.Floor(bbox[1])))
+	xMax := min(c.width, int(math.Ceil(bbox[2])))
+	yMax := min(c.height, int(math.Ceil(bbox[3])))
+	if xMin >= xMax || yMin >= yMax {
+		return nil
+	}
 
+	var uvBuf [2]float64
 	for y := yMin; y < yMax; y++ {
 		for x := xMin; x < xMax; x++ {
 			// Map the device pixel center into shading space.
@@ -582,11 +602,11 @@ func (c *ImageCanvas) drawFunctionBasedShading(shading *entity.Shading, bbox [4]
 			}
 
 			// Normalize to [0, 1]
-			u := (sx - domain[0]) / (domain[1] - domain[0])
-			v := (sy - domain[2]) / (domain[3] - domain[2])
+			uvBuf[0] = (sx - domain[0]) / (domain[1] - domain[0])
+			uvBuf[1] = (sy - domain[2]) / (domain[3] - domain[2])
 
 			// Evaluate the shading function.
-			colors, err := evaluateShadingColorFunctions(functions, []float64{u, v})
+			colors, err := evaluateShadingColorFunctions(functions, uvBuf[:])
 			if err != nil {
 				continue
 			}
@@ -801,16 +821,26 @@ func (c *ImageCanvas) drawGouraudTriangleBarycentric(v0, v1, v2 entity.Vertex, f
 	}
 
 	// Iterate over pixels in bounding box
+	denom := (v1.Y-v2.Y)*(v0.X-v2.X) + (v2.X-v1.X)*(v0.Y-v2.Y)
+	if denom == 0 || math.IsNaN(denom) || math.IsInf(denom, 0) {
+		return
+	}
+	numComps := min(len(v0.Colors), min(len(v1.Colors), len(v2.Colors)))
+	if numComps == 0 {
+		return
+	}
+	var colorScratch [4]float64
+	var colors []float64
+	if numComps <= len(colorScratch) {
+		colors = colorScratch[:numComps]
+	} else {
+		colors = make([]float64, numComps)
+	}
+
 	for y := yMin; y <= yMax; y++ {
+		py := float64(y)
 		for x := xMin; x <= xMax; x++ {
 			px := float64(x)
-			py := float64(y)
-
-			// Calculate barycentric coordinates
-			denom := (v1.Y-v2.Y)*(v0.X-v2.X) + (v2.X-v1.X)*(v0.Y-v2.Y)
-			if denom == 0 {
-				continue
-			}
 
 			w0 := ((v1.Y-v2.Y)*(px-v2.X) + (v2.X-v1.X)*(py-v2.Y)) / denom
 			w1 := ((v2.Y-v0.Y)*(px-v2.X) + (v0.X-v2.X)*(py-v2.Y)) / denom
@@ -821,13 +851,6 @@ func (c *ImageCanvas) drawGouraudTriangleBarycentric(v0, v1, v2 entity.Vertex, f
 				continue
 			}
 
-			// Interpolate colors
-			numComps := len(v0.Colors)
-			if numComps == 0 {
-				continue
-			}
-
-			colors := make([]float64, numComps)
 			for i := 0; i < numComps; i++ {
 				colors[i] = w0*v0.Colors[i] + w1*v1.Colors[i] + w2*v2.Colors[i]
 			}

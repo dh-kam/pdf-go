@@ -34,7 +34,7 @@ func parseCodeTableSegment(data []byte) ([]huffmanTableEntry, error) {
 	decoder := newHuffmanDecoder(data[9:])
 
 	entries := make([]huffmanTableEntry, 0, 8)
-	for val := lowVal; val < highVal; {
+	for val := int64(lowVal); val < int64(highVal); {
 		prefixLen, err := decoder.readBits(prefixBits)
 		if err != nil {
 			return nil, err
@@ -43,15 +43,19 @@ func parseCodeTableSegment(data []byte) ([]huffmanTableEntry, error) {
 		if err != nil {
 			return nil, err
 		}
-		if rangeLen >= 31 && val > math.MaxInt-int(uint(1)<<rangeLen) {
+		if rangeLen > 32 {
+			return nil, fmt.Errorf("code table range length %d exceeds 32 bits", rangeLen)
+		}
+		step := int64(1) << uint(rangeLen)
+		if val > math.MaxInt32 || val < math.MinInt32 || val > math.MaxInt64-step {
 			return nil, fmt.Errorf("code table range overflow")
 		}
 		entries = append(entries, huffmanTableEntry{
-			val:       val,
+			val:       int(val),
 			prefixLen: uint(prefixLen),
 			rangeLen:  rangeLen,
 		})
-		val += 1 << rangeLen
+		val += step
 	}
 
 	prefixLen, err := decoder.readBits(prefixBits)

@@ -79,7 +79,7 @@ type splashCanvas struct {
 	// glyphCache memoises rasterized GlyphBitmaps keyed by font+glyph+size.
 	// Splash::fillGlyph is hot in text-heavy pages; without this every Tj
 	// rasterizes from scratch (Splash.cc:2603 callers in SplashOutputDev).
-	glyphCache map[glyphCacheKey]*GlyphBitmap
+	glyphCache map[glyphCacheKey]glyphCacheEntry
 
 	// glyphTransform mirrors ImageCanvas.glyphTransform — the linear part
 	// [a,b,c,d] of the text rendering matrix (TRM = CTM × textMatrix). The
@@ -96,6 +96,9 @@ type splashCanvas struct {
 	// alpha plane carries source coverage more faithfully than recovering it
 	// from black-on-white RGB luminance.
 	annotationMask        bool
+	pooledBitmap          bool
+	debugGT               bool
+	useFTFastPath         bool
 	pendingSoftMask       *Bitmap
 	pendingSoftMaskClip   clipBoundsSnapshot
 	pendingSoftMaskClipOK bool
@@ -115,8 +118,8 @@ type softMaskClipStackEntry struct {
 // behaviour) instead of leaving a transparent-black canvas where black ink
 // would be invisible.
 func NewBackend(width, height int) domaincanvas.Canvas {
-	bm := NewBitmap(width, height, ModeRGB8, true)
-	sp, _ := New(bm, true)
+	bm := acquireTransientGroupBitmap(width, height, ModeRGB8, true, false, false)
+	sp, _ := newSplash(bm, true, true)
 	// Match pdftoppm's SplashOutputDev::startPage which calls
 	// splash->setStrokeAdjust(globalParams->getStrokeAdjust()) — strokeAdjust
 	// is enabled by default in poppler builds, so pdftoppm snaps axis-aligned
@@ -135,12 +138,15 @@ func NewBackend(width, height int) domaincanvas.Canvas {
 		width:          width,
 		height:         height,
 		glyphTransform: [4]float64{1, 0, 0, 1},
+		pooledBitmap:   true,
+		debugGT:        os.Getenv("SPLASH_DEBUG_GT") != "",
+		useFTFastPath:  os.Getenv("SPLASH_DISABLE_FT_GLYPH") == "",
 	}
 }
 
 func newAnnotationMaskBackend(width, height int) *splashCanvas {
-	bm := NewBitmap(width, height, ModeRGB8, true)
-	sp, _ := New(bm, true)
+	bm := acquireTransientGroupBitmap(width, height, ModeRGB8, true, false, false)
+	sp, _ := newSplash(bm, true, true)
 	sp.SetStrokeAdjust(true)
 	sp.SetMirrorStrokeNormals(os.Getenv("PDF_SPLASH_DISABLE_MIRROR_STROKE_NORMALS") == "")
 	bm.ClearWithAlpha(paperColor(bm.Mode()), 0)
@@ -151,6 +157,9 @@ func newAnnotationMaskBackend(width, height int) *splashCanvas {
 		height:         height,
 		glyphTransform: [4]float64{1, 0, 0, 1},
 		annotationMask: true,
+		pooledBitmap:   true,
+		debugGT:        os.Getenv("SPLASH_DEBUG_GT") != "",
+		useFTFastPath:  os.Getenv("SPLASH_DISABLE_FT_GLYPH") == "",
 	}
 }
 
@@ -332,20 +341,26 @@ func (c *splashCanvas) FillEvenOdd() {
 	c.fill(true)
 }
 
+func (c *splashCanvas) resetCurrentPath() {
+	if c.path != nil {
+		c.path.Reset()
+	} else {
+		c.path = xpath.NewPath()
+	}
+	c.hasCur = false
+}
+
 func (c *splashCanvas) fill(evenOdd bool) {
 	if c.fillPendingShadingPattern(evenOdd) {
-		c.path = xpath.NewPath()
-		c.hasCur = false
+		c.resetCurrentPath()
 		return
 	}
 	if c.fillPendingTilingPatternPoppler(evenOdd) {
-		c.path = xpath.NewPath()
-		c.hasCur = false
+		c.resetCurrentPath()
 		return
 	}
 	if c.fillPendingTilingPatternByTileReplay(evenOdd) {
-		c.path = xpath.NewPath()
-		c.hasCur = false
+		c.resetCurrentPath()
 		return
 	}
 
@@ -374,8 +389,7 @@ func (c *splashCanvas) fill(evenOdd bool) {
 	c.s.state.strokeAdjust = savedStrokeAdjust
 	c.paintType3GlyphCacheRectFringe(fillPath)
 	c.rememberLastFillPathForClip(fillPath)
-	c.path = xpath.NewPath()
-	c.hasCur = false
+	c.resetCurrentPath()
 }
 
 // Stroke rasterizes the accumulated path with the stroke pattern (Splash::stroke, Splash.cc:1810).
@@ -396,17 +410,32 @@ func (c *splashCanvas) Stroke() {
 	c.s.SetMirrorStrokeNormals(savedMirrorStrokeNormals)
 	c.s.SetStrokeAdjust(savedStrokeAdjust)
 	c.s.SetMatrix(savedMatrix)
-	c.path = xpath.NewPath()
-	c.hasCur = false
+	c.resetCurrentPath()
 }
 
 // FillPathWithCTM rasterizes raw PDF user-space path coordinates with the full
 // PDF CTM inside Splash, matching SplashOutputDev::convertPath + Splash::fill.
 func (c *splashCanvas) FillPathWithCTM(elements []renderer.PathElement, ctm [6]float64, evenOdd bool) {
-	fillPath := popplerDropOpenSinglePointSubpaths(rendererPathElementsToXPath(elements))
+	raw := rendererPathElementsToXPathPooled(elements)
+	defer xpath.ReleasePath(raw)
+	c.fillXPathWithCTM(raw, ctm, evenOdd)
+}
+
+// FillPathObjectWithCTM avoids materializing []renderer.PathElement interface
+// wrappers when the evaluator passes its compact *renderer.Path directly.
+func (c *splashCanvas) FillPathObjectWithCTM(path *renderer.Path, ctm [6]float64, evenOdd bool) {
+	raw := rendererPathObjectToXPathPooled(path)
+	defer xpath.ReleasePath(raw)
+	c.fillXPathWithCTM(raw, ctm, evenOdd)
+}
+
+func (c *splashCanvas) fillXPathWithCTM(raw *xpath.Path, ctm [6]float64, evenOdd bool) {
+	fillPath, releaseFiltered := popplerDropOpenSinglePointSubpathsPooled(raw)
+	if releaseFiltered {
+		defer xpath.ReleasePath(fillPath)
+	}
 	if fillPath == nil || fillPath.IsEmpty() {
-		c.path = xpath.NewPath()
-		c.hasCur = false
+		c.resetCurrentPath()
 		return
 	}
 
@@ -424,24 +453,42 @@ func (c *splashCanvas) FillPathWithCTM(elements []renderer.PathElement, ctm [6]f
 	_ = c.s.Fill(fillPath, evenOdd)
 	c.s.state.strokeAdjust = savedStrokeAdjust
 	c.s.SetMatrix(savedMatrix)
-	c.path = xpath.NewPath()
-	c.hasCur = false
+	c.resetCurrentPath()
 }
 
 // StrokePathWithCTM rasterizes raw PDF user-space path coordinates with the full
 // PDF CTM inside Splash, matching SplashOutputDev::convertPath + Splash::stroke.
 func (c *splashCanvas) StrokePathWithCTM(elements []renderer.PathElement, ctm [6]float64, lineWidth float64, dash []float64, phase float64) {
-	strokePath := popplerDropOpenSinglePointSubpaths(rendererPathElementsToXPath(elements))
+	raw := rendererPathElementsToXPathPooled(elements)
+	defer xpath.ReleasePath(raw)
+	c.strokeXPathWithCTM(raw, ctm, lineWidth, dash, phase)
+}
+
+// StrokePathObjectWithCTM avoids materializing []renderer.PathElement interface
+// wrappers when the evaluator passes its compact *renderer.Path directly.
+func (c *splashCanvas) StrokePathObjectWithCTM(path *renderer.Path, ctm [6]float64, lineWidth float64, dash []float64, phase float64) {
+	raw := rendererPathObjectToXPathPooled(path)
+	defer xpath.ReleasePath(raw)
+	c.strokeXPathWithCTM(raw, ctm, lineWidth, dash, phase)
+}
+
+func (c *splashCanvas) strokeXPathWithCTM(raw *xpath.Path, ctm [6]float64, lineWidth float64, dash []float64, phase float64) {
+	strokePath, releaseFiltered := popplerDropOpenSinglePointSubpathsPooled(raw)
+	if releaseFiltered {
+		defer xpath.ReleasePath(strokePath)
+	}
 	if strokePath == nil || strokePath.IsEmpty() {
-		c.path = xpath.NewPath()
-		c.hasCur = false
+		c.resetCurrentPath()
 		return
 	}
 
 	strokeMatrix := c.deviceMatrixForCTM(ctm)
 	savedMatrix := c.s.state.matrix
 	savedLineWidth := c.s.state.lineWidth
-	savedDash := append([]float64(nil), c.s.state.lineDash...)
+	var savedDash []float64
+	if len(c.s.state.lineDash) > 0 {
+		savedDash = append([]float64(nil), c.s.state.lineDash...)
+	}
 	savedDashPhase := c.s.state.lineDashPhase
 	savedMirrorStrokeNormals := c.s.mirrorStrokeNormals
 	savedStrokeAdjust := c.s.state.strokeAdjust
@@ -463,12 +510,11 @@ func (c *splashCanvas) StrokePathWithCTM(elements []renderer.PathElement, ctm [6
 	c.s.SetLineDash(savedDash, savedDashPhase)
 	c.s.SetLineWidth(savedLineWidth)
 	c.s.SetMatrix(savedMatrix)
-	c.path = xpath.NewPath()
-	c.hasCur = false
+	c.resetCurrentPath()
 }
 
-func rendererPathElementsToXPath(elements []renderer.PathElement) *xpath.Path {
-	out := xpath.NewPath()
+func rendererPathElementsToXPathPooled(elements []renderer.PathElement) *xpath.Path {
+	out := xpath.AcquirePathWithCapacity(len(elements) * 2)
 	for _, elem := range elements {
 		switch el := elem.(type) {
 		case *renderer.MoveTo:
@@ -478,6 +524,31 @@ func rendererPathElementsToXPath(elements []renderer.PathElement) *xpath.Path {
 		case *renderer.CurveTo:
 			_ = out.CurveTo(el.X1, el.Y1, el.X2, el.Y2, el.X, el.Y)
 		case *renderer.Close:
+			_ = out.Close(false)
+		}
+	}
+	return out
+}
+
+func rendererPathObjectToXPathPooled(path *renderer.Path) *xpath.Path {
+	if path == nil {
+		return xpath.AcquirePathWithCapacity(0)
+	}
+	out := xpath.AcquirePathWithCapacity(path.PointCapacityHint())
+	count := path.ElementCount()
+	for i := 0; i < count; i++ {
+		typ, x1, y1, x2, y2, x, y, ok := path.ElementAt(i)
+		if !ok {
+			continue
+		}
+		switch typ {
+		case renderer.PathMoveTo:
+			_ = out.MoveToDroppingEmptySubpath(x, y)
+		case renderer.PathLineTo:
+			_ = out.LineTo(x, y)
+		case renderer.PathCurveTo:
+			_ = out.CurveTo(x1, y1, x2, y2, x, y)
+		case renderer.PathClose:
 			_ = out.Close(false)
 		}
 	}
@@ -542,22 +613,54 @@ func (c *splashCanvas) strokePathHasDeviceAlignedButtCapPlaneForPath(path *xpath
 	return false
 }
 
-func popplerDropOpenSinglePointSubpaths(path *xpath.Path) *xpath.Path {
-	out := xpath.NewPath()
+func hasOpenSinglePointSubpath(path *xpath.Path) bool {
 	if path == nil || path.IsEmpty() {
-		return out
+		return false
 	}
-	for start := 0; start < path.Length(); {
+	n := path.Length()
+	for i := 0; i < n; i++ {
+		_, flag := path.Point(i)
+		if flag&pathFlagFirst != 0 && flag&pathFlagLast != 0 && flag&pathFlagClosed == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func popplerDropOpenSinglePointSubpathsPooled(path *xpath.Path) (*xpath.Path, bool) {
+	if path == nil || path.IsEmpty() || !hasOpenSinglePointSubpath(path) {
+		return path, false
+	}
+	out := xpath.AcquirePathWithCapacity(path.Length())
+	filterOpenSinglePointSubpathsInto(out, path)
+	return out, true
+}
+
+func popplerDropOpenSinglePointSubpaths(path *xpath.Path) *xpath.Path {
+	if path == nil || path.IsEmpty() {
+		return xpath.NewPath()
+	}
+	if !hasOpenSinglePointSubpath(path) {
+		return path
+	}
+	out := xpath.NewPath()
+	filterOpenSinglePointSubpathsInto(out, path)
+	return out
+}
+
+func filterOpenSinglePointSubpathsInto(out, path *xpath.Path) {
+	n := path.Length()
+	for start := 0; start < n; {
 		end := start
-		for end < path.Length() {
+		for end < n {
 			_, flag := path.Point(end)
 			if flag&pathFlagLast != 0 {
 				break
 			}
 			end++
 		}
-		if end >= path.Length() {
-			end = path.Length() - 1
+		if end >= n {
+			end = n - 1
 		}
 
 		_, firstFlag := path.Point(start)
@@ -574,7 +677,6 @@ func popplerDropOpenSinglePointSubpaths(path *xpath.Path) *xpath.Path {
 		appendPopplerStrokeSubpath(out, path, start, end)
 		start = end + 1
 	}
-	return out
 }
 
 func appendPopplerStrokeSubpath(out, path *xpath.Path, start, end int) {
@@ -622,8 +724,7 @@ func (c *splashCanvas) Clip() {
 	c.intersectCurrentPathVectorClipBounds()
 	c.prepareClipPathYFloorSnap()
 	_ = c.s.ClipToPath(c.path, false)
-	c.path = xpath.NewPath()
-	c.hasCur = false
+	c.resetCurrentPath()
 }
 
 // EoClip intersects the clip with the current path, even-odd rule (Splash::clipToPath, Splash.cc:1704).
@@ -631,8 +732,7 @@ func (c *splashCanvas) EoClip() {
 	c.intersectCurrentPathVectorClipBounds()
 	c.prepareClipPathYFloorSnap()
 	_ = c.s.ClipToPath(c.path, true)
-	c.path = xpath.NewPath()
-	c.hasCur = false
+	c.resetCurrentPath()
 }
 
 func (c *splashCanvas) rememberLastFillPathForClip(path *xpath.Path) {
@@ -844,6 +944,25 @@ func (c *splashCanvas) SetYDownBase(on bool) { c.yDownBase = on }
 // YDownBase reports whether CTMs are composed in y-down device space.
 func (c *splashCanvas) YDownBase() bool { return c.yDownBase }
 
+var graySolidColorsRGB8 = func() [256]SolidColor {
+	var table [256]SolidColor
+	for i := 0; i < 256; i++ {
+		v := byte(i)
+		table[i] = SolidColor{c: Color{v, v, v}}
+	}
+	return table
+}()
+
+func solidPatternForColor(sc Color, mode ColorMode, existing Pattern) Pattern {
+	if existingSolid, ok := existing.(*SolidColor); ok && existingSolid != nil && existingSolid.c == sc {
+		return existingSolid
+	}
+	if mode == ModeRGB8 && sc[0] == sc[1] && sc[1] == sc[2] && sc[3] == 0 && sc[4] == 0 && sc[5] == 0 && sc[6] == 0 && sc[7] == 0 {
+		return &graySolidColorsRGB8[sc[0]]
+	}
+	return NewSolidColor(sc)
+}
+
 // SetFillColor installs a SolidColor fill pattern from a stdlib color.Color
 // (Splash::setFillPattern, Splash.cc:1601). Hotfix #2 wired this away from
 // the Phase 0 stub: without it the renderer's `canvas.SetFillColor(black)`
@@ -858,8 +977,9 @@ func (c *splashCanvas) SetFillColor(col color.Color) {
 	c.pendingFillTilingPattern = nil
 	c.pendingFillTilingTint = Color{}
 	c.pendingFillShadingPattern = nil
-	sc, alpha := convertColorAndAlpha(col, c.s.bitmap.Mode())
-	c.s.SetFillPattern(NewSolidColor(sc))
+	mode := c.s.bitmap.Mode()
+	sc, alpha := convertColorAndAlpha(col, mode)
+	c.s.SetFillPattern(solidPatternForColor(sc, mode, c.s.state.fillPattern))
 	c.s.SetFillAlpha(alpha)
 }
 
@@ -883,8 +1003,9 @@ func (c *splashCanvas) SetStrokeColor(col color.Color) {
 	if c.setColorSkipsType3Temp() {
 		return
 	}
-	sc, alpha := convertColorAndAlpha(col, c.s.bitmap.Mode())
-	c.s.SetStrokePattern(NewSolidColor(sc))
+	mode := c.s.bitmap.Mode()
+	sc, alpha := convertColorAndAlpha(col, mode)
+	c.s.SetStrokePattern(solidPatternForColor(sc, mode, c.s.state.strokePattern))
 	c.s.SetStrokeAlpha(alpha)
 }
 

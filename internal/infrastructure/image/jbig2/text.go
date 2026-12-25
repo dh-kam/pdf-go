@@ -84,9 +84,10 @@ func parseTextRegionSegment(data []byte) (textRegion, error) {
 	if len(data)-offset < 4 {
 		return textRegion{}, fmt.Errorf("truncated text region instance count")
 	}
+	const maxJBIG2TextInstances = 1 << 20 // 1M instances ceiling against arithmetic CPU DoS
 	numInstances := binary.BigEndian.Uint32(data[offset : offset+4])
-	if numInstances > uint32(maxInt()) {
-		return textRegion{}, fmt.Errorf("text region instance count too large")
+	if numInstances > maxJBIG2TextInstances {
+		return textRegion{}, fmt.Errorf("text region instance count %d exceeds safety limit", numInstances)
 	}
 	region.numInstances = int(numInstances)
 	region.payload = data[offset+4:]
@@ -102,7 +103,10 @@ func decodeTextRegionSegmentWithCodeTables(segment segmentHeader, dictionaries m
 	if err != nil {
 		return regionInfo{}, nil, errors.Invalid("jbig2_text_region", err)
 	}
-	symbols, _ := collectReferencedSymbols(segment, dictionaries)
+	symbols, _, err := collectReferencedSymbols(segment, dictionaries)
+	if err != nil {
+		return regionInfo{}, nil, errors.Invalid("jbig2_text_region", err)
+	}
 	referencedCodeTables := collectReferencedCodeTables(segment, codeTables)
 	if !region.huff {
 		for _, ref := range segment.referredToSegmentNumbers {
@@ -485,12 +489,20 @@ func decodeHuffmanTextRefinementSymbol(region textRegion, symbol *stdimage.Gray,
 
 	width := symbol.Bounds().Dx() + rdw
 	height := symbol.Bounds().Dy() + rdh
-	if width <= 0 || height <= 0 {
-		return nil, errors.Invalid("jbig2_text_region", fmt.Errorf("invalid refinement symbol size: %dx%d", width, height))
+	if err := validateJBIG2Dimensions(width, height); err != nil {
+		return nil, errors.Invalid("jbig2_text_region", fmt.Errorf("invalid refinement symbol size %dx%d: %w", width, height, err))
 	}
 
 	decoder.reset()
-	arithmeticDecoder := NewArithmeticDecoder(decoder.remainingBytes())
+	remaining := decoder.remainingBytes()
+	if bitmapSize > len(remaining) {
+		return nil, errors.Invalid("jbig2_text_region", fmt.Errorf("refinement bitmap size %d exceeds remaining bytes %d", bitmapSize, len(remaining)))
+	}
+	refData := remaining
+	if bitmapSize > 0 {
+		refData = remaining[:bitmapSize]
+	}
+	arithmeticDecoder := NewArithmeticDecoder(refData)
 	refinementStats := make([]uint8, refinementRegionStatsSize(region.template))
 	refinement := genericRefinementRegion{
 		info: regionInfo{
@@ -507,10 +519,13 @@ func decodeHuffmanTextRefinementSymbol(region textRegion, symbol *stdimage.Gray,
 	if err != nil {
 		return nil, err
 	}
-	if err := decoder.advanceBytes(arithmeticDecoder.offset); err != nil {
+	advance := arithmeticDecoder.offset
+	if bitmapSize > 0 {
+		advance = bitmapSize
+	}
+	if err := decoder.advanceBytes(advance); err != nil {
 		return nil, errors.Invalid("jbig2_text_region", err)
 	}
-	_ = bitmapSize
 	return refined, nil
 }
 
@@ -657,8 +672,8 @@ func decodeTextRefinementSymbol(region textRegion, symbol *stdimage.Gray, decode
 
 	width := symbol.Bounds().Dx() + rdw
 	height := symbol.Bounds().Dy() + rdh
-	if width <= 0 || height <= 0 {
-		return nil, errors.Invalid("jbig2_text_region", fmt.Errorf("invalid refinement symbol size: %dx%d", width, height))
+	if err := validateJBIG2Dimensions(width, height); err != nil {
+		return nil, errors.Invalid("jbig2_text_region", fmt.Errorf("invalid refinement symbol size %dx%d: %w", width, height, err))
 	}
 	refDX := jbig2HalfDelta(rdw) + rdx
 	refDY := jbig2HalfDelta(rdh) + rdy

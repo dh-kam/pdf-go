@@ -13,30 +13,31 @@ import (
 // groupState saves a parent's render target while drawing into a child
 // transparency-group bitmap (Splash.cc:5021-5254 + PDF spec 11.4.7).
 type groupState struct {
-	bbox                      [4]float64
-	compositeBounds           [4]int
-	cropped                   bool
-	tx                        int
-	ty                        int
-	blendMode                 BlendFunc
-	isolated                  bool
-	knockout                  bool
-	knockoutActive            bool    // SplashOutputDev::SplashTransparencyGroup::knockout
-	knockoutOpacity           float64 // SplashOutputDev::SplashTransparencyGroup::knockoutOpacity
-	shape                     *Bitmap // SplashOutputDev::SplashTransparencyGroup::shape (copy of parent when knockout && !isolated)
-	groupBitmap               *Bitmap
-	savedBitmap               *Bitmap
-	savedAaBuf                []byte
-	savedClip                 any
-	groupClip                 any
-	savedAlpha0               *Bitmap
-	savedAlpha0X              int
-	savedAlpha0Y              int
-	savedNonIsolated          bool
-	savedStrokeAdjust         bool
-	savedStrokeAlpha          float64
-	savedFillAlpha            float64
-	savedBlendFunc            BlendFunc
+	bbox              [4]float64
+	compositeBounds   [4]int
+	cropped           bool
+	tx                int
+	ty                int
+	blendMode         BlendFunc
+	isolated          bool
+	knockout          bool
+	knockoutActive    bool    // SplashOutputDev::SplashTransparencyGroup::knockout
+	knockoutOpacity   float64 // SplashOutputDev::SplashTransparencyGroup::knockoutOpacity
+	shape             *Bitmap // SplashOutputDev::SplashTransparencyGroup::shape (copy of parent when knockout && !isolated)
+	groupBitmap       *Bitmap
+	savedBitmap       *Bitmap
+	savedAaBuf        []byte
+	groupAaBuf        []byte
+	savedClip         any
+	groupClip         any
+	savedAlpha0       *Bitmap
+	savedAlpha0X      int
+	savedAlpha0Y      int
+	savedNonIsolated  bool
+	savedStrokeAdjust bool
+	savedStrokeAlpha  float64
+	savedFillAlpha    float64
+	savedBlendFunc    BlendFunc
 	// savedSoftMask captures the parent's soft mask at BeginTransparencyGroup
 	// time. Poppler renders each group in a fresh child Splash (whose state has
 	// no soft mask) and composites via Splash::composite, whose pipe applies
@@ -141,7 +142,8 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 	}
 	s.resetNestedIsolatedGroupStateForSoftMask(isolated)
 	if s.vectorAA && gb.Width() > 0 {
-		s.aaBuf = make([]byte, splashAASize*gb.Width())
+		gs.groupAaBuf = acquireGroupBuf(splashAASize*gb.Width(), true)
+		s.aaBuf = gs.groupAaBuf
 	}
 	// Poppler creates a cropped bitmap for the transformed group bbox, then
 	// shifts the CTM/clip into that child bitmap. This full-page group model
@@ -239,7 +241,8 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 	}
 	s.resetNestedIsolatedGroupStateForSoftMask(isolated)
 	if s.vectorAA && gb.Width() > 0 {
-		s.aaBuf = make([]byte, splashAASize*gb.Width())
+		gs.groupAaBuf = acquireGroupBuf(splashAASize*gb.Width(), true)
+		s.aaBuf = gs.groupAaBuf
 	}
 	groupClip := xpath.NewClip(0, 0, w-1, h-1, s.vectorAA)
 	gs.groupClip = groupClip
@@ -565,6 +568,10 @@ func (s *Splash) resetNestedIsolatedGroupStateForSoftMask(isolated bool) {
 }
 
 func (s *Splash) restoreTransparencyGroupState(top *groupState, clip any) {
+	if top.groupAaBuf != nil {
+		releaseGroupBuf(top.groupAaBuf)
+		top.groupAaBuf = nil
+	}
 	s.bitmap = top.savedBitmap
 	s.aaBuf = top.savedAaBuf
 	s.state.strokeAdjust = top.savedStrokeAdjust

@@ -197,10 +197,10 @@ func decodeHalftoneGrayImage(region halftoneRegion, skip *stdimage.Gray, gray []
 			{x: -2, y: -2},
 		},
 	}
+	bitmap := stdimage.NewGray(stdimage.Rect(0, 0, region.gridW, region.gridH))
 	if region.mmr {
 		decoder := NewMMRDecoder(region.payload, region.gridW, region.gridH)
 		for bit := bpp - 1; bit >= 0; bit-- {
-			bitmap := stdimage.NewGray(stdimage.Rect(0, 0, region.gridW, region.gridH))
 			for i := range bitmap.Pix {
 				bitmap.Pix[i] = 0xff
 			}
@@ -218,7 +218,6 @@ func decodeHalftoneGrayImage(region halftoneRegion, skip *stdimage.Gray, gray []
 	stats := make([]uint8, genericRegionStatsSize(region.template))
 	decoder := NewArithmeticDecoder(region.payload)
 	for bit := bpp - 1; bit >= 0; bit-- {
-		bitmap := stdimage.NewGray(stdimage.Rect(0, 0, region.gridW, region.gridH))
 		for i := range bitmap.Pix {
 			bitmap.Pix[i] = 0xff
 		}

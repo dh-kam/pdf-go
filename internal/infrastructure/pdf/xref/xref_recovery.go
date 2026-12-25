@@ -2,8 +2,9 @@ package xref
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -549,12 +550,7 @@ func (x *Table) collectPageRefsFromEntries() []entity.Ref {
 		candidates = append(candidates, pageCandidate{ref: ref, offset: entry.Offset})
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].offset == candidates[j].offset {
-			return candidates[i].ref.Num() < candidates[j].ref.Num()
-		}
-		return candidates[i].offset < candidates[j].offset
-	})
+	slices.SortStableFunc(candidates, comparePageCandidates)
 
 	pageRefs := make([]entity.Ref, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -562,6 +558,13 @@ func (x *Table) collectPageRefsFromEntries() []entity.Ref {
 	}
 
 	return pageRefs
+}
+
+func comparePageCandidates(a, b pageCandidate) int {
+	if c := cmp.Compare(a.offset, b.offset); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.ref.Num(), b.ref.Num())
 }
 
 func hasPageTypeToken(objData []byte) bool {
@@ -649,12 +652,7 @@ func (x *Table) collectPageRefsFromRawPatterns(data []byte) []entity.Ref {
 		}
 	}
 
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].offset == candidates[j].offset {
-			return candidates[i].ref.Num() < candidates[j].ref.Num()
-		}
-		return candidates[i].offset < candidates[j].offset
-	})
+	slices.SortStableFunc(candidates, comparePageCandidates)
 
 	pageRefs := make([]entity.Ref, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -904,16 +902,18 @@ func (x *Table) tryRecoverUncompressedEntry(ref entity.Ref, skipOffset uint64) b
 		return false
 	}
 
+	x.mu.Lock()
 	if !x.ensureEntryIndex(objNum) {
+		x.mu.Unlock()
 		return false
 	}
-
 	x.entries[objNum] = &repository.XRefEntry{
 		Offset:     offset,
 		Generation: gen,
 		Type:       repository.EntryTypeUncompressed,
 		Free:       false,
 	}
+	x.mu.Unlock()
 
 	return true
 }
@@ -997,22 +997,45 @@ func (x *Table) findUncompressedObjectOffset(objNum int, expectedGen uint16, ski
 
 func (x *Table) tryRecoverCompressedEntry(ref entity.Ref) bool {
 	refNum := ref.Num()
-	if loc, ok := x.objStreamLocations[refNum]; ok {
-		return x.setRecoveredCompressedEntry(refNum, loc)
-	}
 
-	if !x.objStreamIndexBuilt {
-		x.buildObjectStreamLocations()
-		x.objStreamIndexBuilt = true
-		if loc, ok := x.objStreamLocations[refNum]; ok {
-			return x.setRecoveredCompressedEntry(refNum, loc)
+	x.mu.Lock()
+	if loc, ok := x.objStreamLocations[refNum]; ok {
+		okSet := x.setRecoveredCompressedEntryLocked(refNum, loc)
+		x.mu.Unlock()
+		return okSet
+	}
+	alreadyBuilt := x.objStreamIndexBuilt
+	if alreadyBuilt {
+		x.mu.Unlock()
+		return false
+	}
+	entriesSnapshot := make([]*repository.XRefEntry, len(x.entries))
+	copy(entriesSnapshot, x.entries)
+	x.mu.Unlock()
+
+	locations := x.scanObjectStreamLocations(entriesSnapshot)
+
+	x.mu.Lock()
+	if x.objStreamLocations == nil {
+		x.objStreamLocations = make(map[uint32]objectStreamLocation, len(locations))
+	}
+	for k, v := range locations {
+		if _, exists := x.objStreamLocations[k]; !exists {
+			x.objStreamLocations[k] = v
 		}
 	}
-
-	return false
+	x.objStreamIndexBuilt = true
+	loc, ok := x.objStreamLocations[refNum]
+	if !ok {
+		x.mu.Unlock()
+		return false
+	}
+	okSet := x.setRecoveredCompressedEntryLocked(refNum, loc)
+	x.mu.Unlock()
+	return okSet
 }
 
-func (x *Table) setRecoveredCompressedEntry(refNum uint32, loc objectStreamLocation) bool {
+func (x *Table) setRecoveredCompressedEntryLocked(refNum uint32, loc objectStreamLocation) bool {
 	objNum := int(refNum)
 	if objNum < 0 {
 		return false
@@ -1029,8 +1052,9 @@ func (x *Table) setRecoveredCompressedEntry(refNum uint32, loc objectStreamLocat
 	return true
 }
 
-func (x *Table) buildObjectStreamLocations() {
-	for streamObjNum, entry := range x.entries {
+func (x *Table) scanObjectStreamLocations(entries []*repository.XRefEntry) map[uint32]objectStreamLocation {
+	locations := make(map[uint32]objectStreamLocation)
+	for streamObjNum, entry := range entries {
 		if entry == nil || entry.Free || entry.Type != repository.EntryTypeUncompressed {
 			continue
 		}
@@ -1056,7 +1080,7 @@ func (x *Table) buildObjectStreamLocations() {
 		}
 
 		nVal, ok := dict.Get(entity.Name("/N")).(*entity.Integer)
-		if !ok || nVal.Value() <= 0 {
+		if !ok || nVal.Value() <= 0 || nVal.Value() > maxXRefObjectNum {
 			continue
 		}
 		firstVal, ok := dict.Get(entity.Name("/First")).(*entity.Integer)
@@ -1093,13 +1117,14 @@ func (x *Table) buildObjectStreamLocations() {
 				continue
 			}
 			locRef := uint32(objNum)
-			if _, exists := x.objStreamLocations[locRef]; exists {
+			if _, exists := locations[locRef]; exists {
 				continue
 			}
-			x.objStreamLocations[locRef] = objectStreamLocation{
+			locations[locRef] = objectStreamLocation{
 				streamNum: uint32(streamObjNum),
 				index:     uint16(i),
 			}
 		}
 	}
+	return locations
 }

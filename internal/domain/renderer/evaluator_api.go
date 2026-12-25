@@ -331,4 +331,3 @@ func (e *Evaluator) SetLineJoin(op Operator) error {
 func (e *Evaluator) SetMiterLimit(op Operator) error {
 	return e.setMiterLimit(op)
 }
-

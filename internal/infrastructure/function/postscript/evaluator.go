@@ -171,6 +171,9 @@ func (e *Evaluator) executeOperator(op string, stack *Stack, counter int) (int, 
 		if err != nil {
 			return counter, err
 		}
+		if b == 0 {
+			return counter, fmt.Errorf("division by zero")
+		}
 		if err := stack.Push(math.Mod(a, b)); err != nil {
 			return counter, err
 		}
@@ -567,6 +570,9 @@ func (e *Evaluator) executeOperator(op string, stack *Stack, counter int) (int, 
 		a, err = stack.Pop() // n (count)
 		if err != nil {
 			return counter, err
+		}
+		if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) {
+			return counter, fmt.Errorf("invalid roll arguments")
 		}
 		if err := stack.Roll(int(a), int(b)); err != nil {
 			return counter, err

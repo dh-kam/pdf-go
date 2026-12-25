@@ -76,78 +76,7 @@ func (s *Splash) drawIntegerAligned2xDownscaleVFlip(
 	sourceAlpha bool,
 	postTransform postScaleRGBTransform,
 ) error {
-	nComps := nCompsForMode(s.bitmap.mode)
-	hasAlpha := sourceAlpha
-
-	// Buffer all source rows (top-to-bottom in stdlib order). Splash's
-	// closure delivers row k = stdlib row (srcH-1-k), so closureRow[srcH-1]
-	// is the stdlib top row.
-	rows := make([][]byte, srcH)
-	var alphaRows [][]byte
-	if hasAlpha {
-		alphaRows = make([][]byte, srcH)
-	}
-	for k := 0; k < srcH; k++ {
-		row := make([]byte, srcW*nComps)
-		var alpha []byte
-		if hasAlpha {
-			alpha = make([]byte, srcW)
-		}
-		if err := src(k, row, alpha); err != nil {
-			return err
-		}
-		// closure row k = stdlib row (srcH-1-k).
-		stdlibRow := srcH - 1 - k
-		rows[stdlibRow] = row
-		if hasAlpha {
-			alphaRows[stdlibRow] = alpha
-		}
-	}
-
-	// Build a temporary scaled bitmap, then blit it through the same
-	// pipeline as the standard path (so clipping / fill-alpha composition
-	// stay consistent).
-	scaled := NewBitmap(dstW, dstH, s.bitmap.mode, hasAlpha)
-	if scaled.data == nil {
-		return ErrZeroImage
-	}
-	bpp := bytesPerPixel(scaled.mode)
-
-	for dy := 0; dy < dstH; dy++ {
-		ry0, ry1 := popplerRange1D(dy, dstH, srcH)
-		for dx := 0; dx < dstW; dx++ {
-			rx0, rx1 := popplerRange1D(dx, dstW, srcW)
-			var pix [splashMaxColorComps]uint32
-			var aSum uint32
-			count := uint32((ry1 - ry0) * (rx1 - rx0))
-			if count == 0 {
-				continue
-			}
-			for sy := ry0; sy < ry1; sy++ {
-				row := rows[sy]
-				for sx := rx0; sx < rx1; sx++ {
-					base := sx * nComps
-					for c := 0; c < nComps; c++ {
-						pix[c] += uint32(row[base+c])
-					}
-					if hasAlpha {
-						aSum += uint32(alphaRows[sy][sx])
-					}
-				}
-			}
-			for c := 0; c < nComps; c++ {
-				pix[c] /= count
-			}
-			off := (dy*dstW + dx) * bpp
-			writePixel(scaled.data, off, scaled.mode, pix[:])
-			if hasAlpha {
-				scaled.alpha[dy*dstW+dx] = byte(aSum / count)
-			}
-		}
-	}
-
-	s.applyPostScaleRGBTransform(scaled, postTransform)
-	return s.blitImage(scaled, dstX, dstY, clipRes)
+	return s.drawIntegerAligned2xDownscaleOriented(src, srcW, srcH, dstW, dstH, dstX, dstY, clipRes, sourceAlpha, postTransform, true)
 }
 
 func (s *Splash) drawIntegerAligned2xDownscale(
@@ -157,33 +86,52 @@ func (s *Splash) drawIntegerAligned2xDownscale(
 	sourceAlpha bool,
 	postTransform postScaleRGBTransform,
 ) error {
+	return s.drawIntegerAligned2xDownscaleOriented(src, srcW, srcH, dstW, dstH, dstX, dstY, clipRes, sourceAlpha, postTransform, false)
+}
+
+func (s *Splash) drawIntegerAligned2xDownscaleOriented(
+	src ImageSource,
+	srcW, srcH, dstW, dstH, dstX, dstY int,
+	clipRes xpath.ClipResult,
+	sourceAlpha bool,
+	postTransform postScaleRGBTransform,
+	vFlip bool,
+) error {
 	nComps := nCompsForMode(s.bitmap.mode)
 	hasAlpha := sourceAlpha
+	rowStride := srcW * nComps
 
-	rows := make([][]byte, srcH)
-	var alphaRows [][]byte
+	rowBuf := acquireGroupBuf(srcH*rowStride, false)
+	defer releaseGroupBuf(rowBuf)
+	var alphaBuf []byte
 	if hasAlpha {
-		alphaRows = make([][]byte, srcH)
+		alphaBuf = acquireGroupBuf(srcH*srcW, false)
+		defer releaseGroupBuf(alphaBuf)
 	}
-	for rowIdx := 0; rowIdx < srcH; rowIdx++ {
-		row := make([]byte, srcW*nComps)
+	for k := 0; k < srcH; k++ {
+		dstRow := k
+		if vFlip {
+			// closure row k = stdlib row (srcH-1-k).
+			dstRow = srcH - 1 - k
+		}
+		row := rowBuf[dstRow*rowStride : (dstRow+1)*rowStride]
 		var alpha []byte
 		if hasAlpha {
-			alpha = make([]byte, srcW)
+			alpha = alphaBuf[dstRow*srcW : (dstRow+1)*srcW]
 		}
-		if err := src(rowIdx, row, alpha); err != nil {
+		if err := src(k, row, alpha); err != nil {
 			return err
-		}
-		rows[rowIdx] = row
-		if hasAlpha {
-			alphaRows[rowIdx] = alpha
 		}
 	}
 
-	scaled := NewBitmap(dstW, dstH, s.bitmap.mode, hasAlpha)
+	// Build a temporary scaled bitmap, then blit it through the same
+	// pipeline as the standard path (so clipping / fill-alpha composition
+	// stay consistent).
+	scaled := acquireTransientGroupBitmap(dstW, dstH, s.bitmap.mode, hasAlpha, true, true)
 	if scaled.data == nil {
 		return ErrZeroImage
 	}
+	defer releaseTransientGroupBitmap(scaled)
 	bpp := bytesPerPixel(scaled.mode)
 
 	for dy := 0; dy < dstH; dy++ {
@@ -197,14 +145,15 @@ func (s *Splash) drawIntegerAligned2xDownscale(
 				continue
 			}
 			for sy := ry0; sy < ry1; sy++ {
-				row := rows[sy]
+				row := rowBuf[sy*rowStride : (sy+1)*rowStride]
+				aRowOff := sy * srcW
 				for sx := rx0; sx < rx1; sx++ {
 					base := sx * nComps
 					for c := 0; c < nComps; c++ {
 						pix[c] += uint32(row[base+c])
 					}
 					if hasAlpha {
-						aSum += uint32(alphaRows[sy][sx])
+						aSum += uint32(alphaBuf[aRowOff+sx])
 					}
 				}
 			}

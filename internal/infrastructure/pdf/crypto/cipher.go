@@ -149,6 +149,9 @@ func (a *AESCipher) DecryptECB(data []byte) []byte {
 
 // EncryptCBC encrypts data using AES in CBC mode with the given IV.
 func (a *AESCipher) EncryptCBC(data, iv []byte) []byte {
+	if len(iv) != aes.BlockSize {
+		return data
+	}
 	block, err := aes.NewCipher(a.key)
 	if err != nil {
 		return data
@@ -169,6 +172,9 @@ func (a *AESCipher) EncryptCBC(data, iv []byte) []byte {
 
 // DecryptCBC decrypts data using AES in CBC mode with the given IV.
 func (a *AESCipher) DecryptCBC(data, iv []byte) []byte {
+	if len(iv) != aes.BlockSize {
+		return data
+	}
 	block, err := aes.NewCipher(a.key)
 	if err != nil {
 		return data
@@ -197,6 +203,9 @@ func (a *AESCipher) DecryptCBC(data, iv []byte) []byte {
 
 // EncryptCTR encrypts data using AES in CTR mode with the given IV.
 func (a *AESCipher) EncryptCTR(data, iv []byte) []byte {
+	if len(iv) != aes.BlockSize {
+		return data
+	}
 	block, err := aes.NewCipher(a.key)
 	if err != nil {
 		return data

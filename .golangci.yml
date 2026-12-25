@@ -56,7 +56,4 @@ issues:
 
 run:
   timeout: 5m
-  go: '1.24'
-  build-tags:
-    - nojpx
-    - nojbig2
+  go: '1.26'

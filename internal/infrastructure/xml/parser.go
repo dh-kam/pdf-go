@@ -87,6 +87,9 @@ func (p *XMLParser) ParseFromString(data string) (metadata.XMLDocument, error) {
 	if parser.errorCode != NoError {
 		return nil, parser.errorCode
 	}
+	if len(parser.stack) > 0 {
+		return nil, UnterminatedElement
+	}
 
 	if len(*parser.currentFragment) == 0 {
 		return nil, fmt.Errorf("no root element found")
@@ -123,23 +126,28 @@ func isWhitespaceString(s string) bool {
 	return true
 }
 
+var (
+	xmlHexEntityRe = regexp.MustCompile(`&#x([0-9a-fA-F]+);`)
+	xmlDecEntityRe = regexp.MustCompile(`&#(\d+);`)
+)
+
 // resolveEntities resolves HTML/XML entities in a string.
 func resolveEntities(s string) string {
+	if !strings.ContainsRune(s, '&') {
+		return s
+	}
+
 	// Numeric character references (&#xHHHH; and &#DDDD;)
-	hexRe := regexp.MustCompile(`&#x([0-9a-fA-F]+);`)
-	s = hexRe.ReplaceAllStringFunc(s, func(match string) string {
-		hex := hexRe.FindStringSubmatch(match)[1]
-		code, err := strconv.ParseInt(hex, 16, 32)
+	s = xmlHexEntityRe.ReplaceAllStringFunc(s, func(match string) string {
+		code, err := strconv.ParseInt(match[3:len(match)-1], 16, 32)
 		if err != nil {
 			return match
 		}
 		return string(rune(code))
 	})
 
-	decRe := regexp.MustCompile(`&#(\d+);`)
-	s = decRe.ReplaceAllStringFunc(s, func(match string) string {
-		dec := decRe.FindStringSubmatch(match)[1]
-		code, err := strconv.ParseInt(dec, 10, 32)
+	s = xmlDecEntityRe.ReplaceAllStringFunc(s, func(match string) string {
+		code, err := strconv.ParseInt(match[2:len(match)-1], 10, 32)
 		if err != nil {
 			return match
 		}
@@ -322,7 +330,7 @@ func (p *xmlParserState) parseXML(s string) {
 				isClosed := false
 				if j+parsed+1 < len(s) && s[j+parsed:j+parsed+2] == "/>" {
 					isClosed = true
-				} else if j+parsed < len(s) && s[j+parsed] != '>' {
+				} else if j+parsed >= len(s) || s[j+parsed] != '>' {
 					p.errorCode = UnterminatedElement
 					return
 				}
@@ -391,7 +399,10 @@ func (p *xmlParserState) onEndElement(name string) {
 	}
 
 	lastElement := (*p.currentFragment)[len(*p.currentFragment)-1]
-	for _, child := range lastElement.childNodes {
+	for idx, child := range lastElement.childNodes {
 		child.parentNode = lastElement
+		if idx+1 < len(lastElement.childNodes) {
+			child.nextSibling = lastElement.childNodes[idx+1]
+		}
 	}
 }

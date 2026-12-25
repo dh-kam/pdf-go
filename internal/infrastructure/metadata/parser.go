@@ -44,52 +44,60 @@ func (p *MetadataParser) Parse() (*metadata.Metadata, error) {
 	return p.buildMetadata(), nil
 }
 
+var (
+	metadataLeadingJunkRe = regexp.MustCompile(`^[^<]+`)
+	metadataUTF16GhostRe  = regexp.MustCompile(`>\\376\\377([^<]+)`)
+)
+
 // repair fixes common issues in Ghostscript-generated metadata.
 func (p *MetadataParser) repair(data string) string {
 	// Remove junk before the first tag
-	data = regexp.MustCompile(`^[^<]+`).ReplaceAllString(data, "")
+	data = metadataLeadingJunkRe.ReplaceAllString(data, "")
 
 	// Fix Ghostscript UTF-16BE encoding issues
 	// Pattern: >\376\377([^<]+)
-	re := regexp.MustCompile(`>\\376\\377([^<]+)`)
-	data = re.ReplaceAllStringFunc(data, func(match string) string {
-		codes := re.FindStringSubmatch(match)[1]
+	data = metadataUTF16GhostRe.ReplaceAllStringFunc(data, func(match string) string {
+		sub := metadataUTF16GhostRe.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		codes := sub[1]
 
-		// Decode octal escapes (\ddd)
-		octalRe := regexp.MustCompile(`\\([0-3])([0-7])([0-7])`)
-		codes = octalRe.ReplaceAllStringFunc(codes, func(octal string) string {
-			parts := octalRe.FindStringSubmatch(octal)
-			d1Val := int(parts[1][0] - '0')
-			d2Val := int(parts[2][0] - '0')
-			d3Val := int(parts[3][0] - '0')
-			charCode := d1Val*64 + d2Val*8 + d3Val
-			return string(rune(charCode))
-		})
-
-		// Unescape XML entities
+		// Unescape XML entities before decoding raw octal bytes so &lt;/&gt;/&amp; become single bytes.
 		codes = strings.ReplaceAll(codes, "&amp;", "&")
 		codes = strings.ReplaceAll(codes, "&apos;", "'")
 		codes = strings.ReplaceAll(codes, "&gt;", ">")
 		codes = strings.ReplaceAll(codes, "&lt;", "<")
 		codes = strings.ReplaceAll(codes, "&quot;", "\"")
 
-		// Convert UTF-16BE to UTF-8
+		// Decode octal escapes (\ddd) directly into raw bytes (not UTF-8 runes) to preserve UTF-16BE byte pairs.
+		raw := make([]byte, 0, len(codes))
+		for i := 0; i < len(codes); {
+			if codes[i] == '\\' && i+3 < len(codes) &&
+				codes[i+1] >= '0' && codes[i+1] <= '3' &&
+				codes[i+2] >= '0' && codes[i+2] <= '7' &&
+				codes[i+3] >= '0' && codes[i+3] <= '7' {
+				b := (codes[i+1]-'0')*64 + (codes[i+2]-'0')*8 + (codes[i+3] - '0')
+				raw = append(raw, b)
+				i += 4
+				continue
+			}
+			raw = append(raw, codes[i])
+			i++
+		}
+
+		// Convert UTF-16BE to ASCII / numeric XML entities.
 		var result strings.Builder
 		result.WriteString(">")
 
-		for i := 0; i+1 < len(codes); i += 2 {
-			highByte := int(codes[i])
-			lowByte := int(codes[i+1])
-			charCode := highByte*256 + lowByte
+		for i := 0; i+1 < len(raw); i += 2 {
+			charCode := int(raw[i])*256 + int(raw[i+1])
 
-			// Only include printable characters and escape special XML chars
+			// Only include printable ASCII characters directly and escape special/non-ASCII chars.
 			if charCode >= 32 && charCode < 127 && charCode != '<' && charCode != '>' && charCode != '&' {
-				result.WriteRune(rune(charCode))
+				result.WriteByte(byte(charCode))
 			} else {
-				result.WriteString("&#x")
-				result.WriteString(strings.ToUpper(strings.TrimPrefix(
-					strings.ToUpper(string(rune(0x10000+charCode))), "1")))
-				result.WriteString(";")
+				fmt.Fprintf(&result, "&#x%04X;", charCode)
 			}
 		}
 

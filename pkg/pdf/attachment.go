@@ -230,23 +230,78 @@ func (d *Document) baseAttachments() ([]*Attachment, error) {
 	return out, nil
 }
 
-// Attachment returns one attachment matched by name or file name.
+// Attachment returns one attachment matched by name or file name without decoding unrelated streams.
 func (d *Document) Attachment(name string) (*Attachment, error) {
 	key := normalizeAttachmentKey(name)
 	if key == "" {
 		return nil, fmt.Errorf("attachment name is empty")
 	}
 
-	items, err := d.Attachments()
-	if err != nil {
-		return nil, err
-	}
-	for _, item := range items {
-		if normalizeAttachmentKey(item.Name) == key || normalizeAttachmentKey(item.FileName) == key {
-			return item, nil
+	added, deleted := d.snapshotAttachmentOverlays()
+	if state, ok := added[key]; ok {
+		att := state.toAttachment()
+		if !isAttachmentDeletedForKey(deleted, key, att) {
+			return att, nil
 		}
 	}
+	for addedKey, state := range added {
+		att := state.toAttachment()
+		if isAttachmentDeletedForKey(deleted, addedKey, att) {
+			continue
+		}
+		if normalizeAttachmentKey(att.Name) == key || normalizeAttachmentKey(att.FileName) == key {
+			return att, nil
+		}
+	}
+
+	// Scan embedded files tree and decode only matching entries.
+	if catalog := d.doc.Catalog(); catalog != nil {
+		if namesObj := catalog.Get(entity.Name("Names")); namesObj != nil {
+			if namesDict, err := d.asDict(namesObj); err == nil {
+				if embeddedObj := namesDict.Get(entity.Name("EmbeddedFiles")); embeddedObj != nil {
+					if embeddedTree, err := d.asDict(embeddedObj); err == nil {
+						entries := make([]nameTreeEntry, 0)
+						if err := d.collectNameTreeEntries(embeddedTree, 0, map[*entity.Dict]struct{}{}, &entries); err == nil {
+							for _, entry := range entries {
+								if !d.attachmentEntryMatchesKey(entry, key) {
+									continue
+								}
+								att, parseErr := d.parseAttachment(entry.name, entry.value)
+								if parseErr != nil || att == nil {
+									continue
+								}
+								ovKey := attachmentOverlayKey(att.Name, att.FileName)
+								if isAttachmentDeletedForKey(deleted, ovKey, att) {
+									continue
+								}
+								if normalizeAttachmentKey(att.Name) == key || normalizeAttachmentKey(att.FileName) == key {
+									return att, nil
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	return nil, fmt.Errorf("attachment not found: %s", name)
+}
+
+func (d *Document) attachmentEntryMatchesKey(entry nameTreeEntry, key string) bool {
+	if normalizeAttachmentKey(entry.name) == key {
+		return true
+	}
+	specDict, err := d.asDict(entry.value)
+	if err != nil || specDict == nil {
+		return false
+	}
+	for _, k := range []entity.Name{"UF", "F"} {
+		if s := extractEntityString(specDict.Get(k)); normalizeAttachmentKey(s) == key {
+			return true
+		}
+	}
+	return false
 }
 
 // ExportAttachmentData returns attachment bytes matched by name or file name.
@@ -574,6 +629,9 @@ func (d *Document) asStream(obj entity.Object) (*entity.Stream, error) {
 	case *entity.Stream:
 		return v, nil
 	case entity.Ref:
+		if d == nil || d.doc == nil || d.doc.XRef() == nil {
+			return nil, fmt.Errorf("fetch stream ref: xref is unavailable")
+		}
 		fetched, err := d.doc.XRef().Fetch(v)
 		if err != nil {
 			return nil, fmt.Errorf("fetch stream ref: %w", err)

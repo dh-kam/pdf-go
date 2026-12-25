@@ -181,35 +181,81 @@ func (s *Splash) blitImage(scaled *Bitmap, xDest, yDest int, clipRes xpath.ClipR
 
 	if x0 < x1 && y0 < y1 {
 		alphaIn := byte(Round(s.state.fillAlpha * 255))
-		p := imagePipePool.Get().(*pipe)
-		s.pipeInit(p, xDest+x0, yDest+y0, nil, &Color{}, alphaIn, hasAlpha, false)
-
-		for y := y0; y < y1; y++ {
-			s.pipeSetXY(p, xDest+x0, yDest+y)
-			srcOff := (y*w + x0) * srcBpp
-			var aOff int
-			if hasAlpha {
-				aOff = y*w + x0
-			}
-			for x := x0; x < x1; x++ {
-				var c Color
-				readScaledPixel(scaled.data, srcOff, scaled.mode, &c)
-				shape := byte(255)
-				if hasAlpha {
-					shape = scaled.alpha[aOff]
-					p.shape = shape
-					if shouldUnpremultiplyImageColor() {
-						unpremultiplyImageColor(&c, scaled.mode, shape)
+		inNonIsoAlpha0 := s.state.inNonIsolatedGroup && s.nonIsoAlpha0 != nil && s.nonIsoAlpha0.alpha != nil
+		if s.bitmap.mode == ModeRGB8 &&
+			!hasAlpha &&
+			alphaIn == 255 &&
+			s.state.blendFunc == nil &&
+			s.state.softMask == nil &&
+			!inNonIsoAlpha0 {
+			// Fast path for opaque RGB8 image blits (bit-identical to pipeRunSimpleRGB8NoPat).
+			spanPixels := x1 - x0
+			spanBytes := spanPixels * 3
+			dstData := s.bitmap.data
+			dstRS := s.bitmap.rowSize
+			dstAlpha := s.bitmap.alpha
+			dstW := s.bitmap.width
+			srcData := scaled.data
+			srcRS := w * 3
+			if s.state.transferTables == &identityTransferTables {
+				for y := y0; y < y1; y++ {
+					srcStart := y*srcRS + x0*3
+					dstStart := (yDest+y)*dstRS + (xDest+x0)*3
+					copy(dstData[dstStart:dstStart+spanBytes], srcData[srcStart:srcStart+spanBytes])
+					if dstAlpha != nil {
+						aStart := (yDest+y)*dstW + (xDest + x0)
+						fillBitmapBytes(dstAlpha[aStart:aStart+spanPixels], 255)
 					}
-					aOff++
 				}
-				p.cSrc = c
-				p.run(p)
-				srcOff += srcBpp
+			} else {
+				trR := &s.state.rgbTransferR
+				trG := &s.state.rgbTransferG
+				trB := &s.state.rgbTransferB
+				for y := y0; y < y1; y++ {
+					srcRow := srcData[y*srcRS+x0*3 : y*srcRS+x0*3+spanBytes]
+					dstRow := dstData[(yDest+y)*dstRS+(xDest+x0)*3 : (yDest+y)*dstRS+(xDest+x0)*3+spanBytes]
+					for i := 0; i < spanBytes; i += 3 {
+						dstRow[i] = trR[srcRow[i]]
+						dstRow[i+1] = trG[srcRow[i+1]]
+						dstRow[i+2] = trB[srcRow[i+2]]
+					}
+					if dstAlpha != nil {
+						aStart := (yDest+y)*dstW + (xDest + x0)
+						fillBitmapBytes(dstAlpha[aStart:aStart+spanPixels], 255)
+					}
+				}
 			}
+		} else {
+			p := imagePipePool.Get().(*pipe)
+			s.pipeInit(p, xDest+x0, yDest+y0, nil, &Color{}, alphaIn, hasAlpha, false)
+
+			for y := y0; y < y1; y++ {
+				s.pipeSetXY(p, xDest+x0, yDest+y)
+				srcOff := (y*w + x0) * srcBpp
+				var aOff int
+				if hasAlpha {
+					aOff = y*w + x0
+				}
+				for x := x0; x < x1; x++ {
+					var c Color
+					readScaledPixel(scaled.data, srcOff, scaled.mode, &c)
+					shape := byte(255)
+					if hasAlpha {
+						shape = scaled.alpha[aOff]
+						p.shape = shape
+						if shouldUnpremultiplyImageColor() {
+							unpremultiplyImageColor(&c, scaled.mode, shape)
+						}
+						aOff++
+					}
+					p.cSrc = c
+					p.run(p)
+					srcOff += srcBpp
+				}
+			}
+			*p = pipe{}
+			imagePipePool.Put(p)
 		}
-		*p = pipe{}
-		imagePipePool.Put(p)
 	}
 
 	if clipRes == xpath.ClipAllInside {

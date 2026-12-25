@@ -1,8 +1,8 @@
 package splash
 
 import (
-	"testing"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
+	"testing"
 )
 
 func TestSmallBitmapFill(t *testing.T) {

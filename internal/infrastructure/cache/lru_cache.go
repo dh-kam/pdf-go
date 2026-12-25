@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	domaincache "github.com/dh-kam/pdf-go/internal/domain/cache"
@@ -61,15 +63,23 @@ func (e *lruEntry) ExpiredAt() time.Time {
 
 // IsExpired returns true if the entry is expired.
 func (e *lruEntry) IsExpired() bool {
+	return e.isExpiredAt(time.Now())
+}
+
+func (e *lruEntry) isExpiredAt(now time.Time) bool {
 	if e.expiredAt.IsZero() {
 		return false
 	}
-	return time.Now().After(e.expiredAt)
+	return now.After(e.expiredAt)
 }
 
 // Touch updates the access time and count.
 func (e *lruEntry) Touch() {
-	e.accessedAt = time.Now()
+	e.touchAt(time.Now())
+}
+
+func (e *lruEntry) touchAt(now time.Time) {
+	e.accessedAt = now
 	e.accessCount++
 }
 
@@ -127,6 +137,8 @@ type lruCache struct {
 }
 
 // NewLRUCache creates a new LRU cache with the given configuration.
+// Setting CleanupInterval < 0 disables the background cleanup goroutine
+// (expired entries are still evicted lazily on Get/Purge).
 func NewLRUCache(config domaincache.CacheConfig) domaincache.LRUCache {
 	if config.MaxSize <= 0 {
 		config.MaxSize = 1000
@@ -134,7 +146,10 @@ func NewLRUCache(config domaincache.CacheConfig) domaincache.LRUCache {
 	if config.TTL <= 0 {
 		config.TTL = time.Hour
 	}
-	if config.CleanupInterval <= 0 {
+	startCleanup := true
+	if config.CleanupInterval < 0 {
+		startCleanup = false
+	} else if config.CleanupInterval == 0 {
 		config.CleanupInterval = 5 * time.Minute
 	}
 
@@ -147,8 +162,9 @@ func NewLRUCache(config domaincache.CacheConfig) domaincache.LRUCache {
 		stopCh:   make(chan struct{}),
 	}
 
-	// Start cleanup goroutine
-	go c.cleanup(config.CleanupInterval)
+	if startCleanup {
+		go c.cleanup(config.CleanupInterval)
+	}
 
 	return c
 }
@@ -164,7 +180,8 @@ func (c *lruCache) Get(ctx context.Context, key domaincache.CacheKey) (interface
 		return nil, false
 	}
 
-	if entry.IsExpired() {
+	now := time.Now()
+	if entry.isExpiredAt(now) {
 		c.removeEntry(entry)
 		c.stats.recordMiss()
 		return nil, false
@@ -172,7 +189,7 @@ func (c *lruCache) Get(ctx context.Context, key domaincache.CacheKey) (interface
 
 	// Move to front (most recently used)
 	c.moveToFront(entry)
-	entry.Touch()
+	entry.touchAt(now)
 
 	c.stats.recordHit()
 	return entry.value, true
@@ -188,6 +205,7 @@ func (c *lruCache) SetWithTTL(ctx context.Context, key domaincache.CacheKey, val
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	now := time.Now()
 	// Check if entry already exists
 	if entry, ok := c.entries[key]; ok {
 		// Update existing entry and keep currentBytes accurate
@@ -195,9 +213,9 @@ func (c *lruCache) SetWithTTL(ctx context.Context, key domaincache.CacheKey, val
 		c.currentBytes += newSize - entry.size
 		entry.size = newSize
 		entry.value = value
-		entry.expiredAt = time.Now().Add(ttl)
+		entry.expiredAt = now.Add(ttl)
 		c.moveToFront(entry)
-		entry.Touch()
+		entry.touchAt(now)
 		if c.maxBytes > 0 && c.currentBytes > c.maxBytes {
 			for c.currentBytes > c.maxBytes && c.tail != nil && c.tail != entry {
 				c.evictOne()
@@ -211,8 +229,8 @@ func (c *lruCache) SetWithTTL(ctx context.Context, key domaincache.CacheKey, val
 		key:       key,
 		value:     value,
 		size:      c.estimateSize(value),
-		createdAt: time.Now(),
-		expiredAt: time.Now().Add(ttl),
+		createdAt: now,
+		expiredAt: now.Add(ttl),
 	}
 
 	// Check if we need to evict entries
@@ -295,10 +313,13 @@ func (c *lruCache) Resize(ctx context.Context, capacity int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if capacity < 0 {
+		capacity = 0
+	}
 	c.maxBytes = capacity
 
 	// Evict entries if necessary
-	for c.currentBytes > c.maxBytes {
+	for c.currentBytes > c.maxBytes && c.tail != nil {
 		c.evictOne()
 	}
 
@@ -458,12 +479,11 @@ func (c *lruCache) cleanup(interval time.Duration) {
 	}
 }
 
-// cacheStats implements cache statistics.
+// cacheStats implements lock-free atomic cache statistics.
 type cacheStats struct {
-	mu        sync.RWMutex
-	hits      int64
-	misses    int64
-	evictions int64
+	hits      atomic.Int64
+	misses    atomic.Int64
+	evictions atomic.Int64
 }
 
 func newCacheStats() *cacheStats {
@@ -471,70 +491,52 @@ func newCacheStats() *cacheStats {
 }
 
 func (s *cacheStats) recordHit() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.hits++
+	s.hits.Add(1)
 }
 
 func (s *cacheStats) recordMiss() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.misses++
+	s.misses.Add(1)
 }
 
 func (s *cacheStats) recordEviction() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.evictions++
+	s.evictions.Add(1)
 }
 
 // Hits is an exported API.
 func (s *cacheStats) Hits() int64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.hits
+	return s.hits.Load()
 }
 
 // Misses is an exported API.
 func (s *cacheStats) Misses() int64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.misses
+	return s.misses.Load()
 }
 
 // HitRate is an exported API.
 func (s *cacheStats) HitRate() float64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	total := s.hits + s.misses
+	hits := s.hits.Load()
+	total := hits + s.misses.Load()
 	if total == 0 {
 		return 0
 	}
-	return float64(s.hits) / float64(total) * 100
+	return float64(hits) / float64(total) * 100
 }
 
 // Evictions is an exported API.
 func (s *cacheStats) Evictions() int64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.evictions
+	return s.evictions.Load()
 }
 
 // Size is an exported API.
 func (s *cacheStats) Size() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return int(s.hits + s.misses)
+	return int(s.hits.Load() + s.misses.Load())
 }
 
 // Reset is an exported API.
 func (s *cacheStats) Reset() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.hits = 0
-	s.misses = 0
-	s.evictions = 0
+	s.hits.Store(0)
+	s.misses.Store(0)
+	s.evictions.Store(0)
 }
 
 // pageCacheKey implements a cache key for pages.
@@ -571,6 +573,17 @@ func NewPageCache(config domaincache.CacheConfig) *PageCache {
 	return &PageCache{
 		cache: cacheImpl,
 	}
+}
+
+// Close stops any background cleanup goroutines owned by the page cache.
+func (c *PageCache) Close() error {
+	if c == nil || c.cache == nil {
+		return nil
+	}
+	if closer, ok := c.cache.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // GetPage retrieves a rendered page from the cache.

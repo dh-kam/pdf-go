@@ -3,31 +3,33 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
+	"unicode/utf16"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
-	"github.com/dh-kam/pdf-go/internal/infrastructure/pdf/xref"
+	pdfloader "github.com/dh-kam/pdf-go/internal/usecase/pdf"
 	appversion "github.com/dh-kam/pdf-go/internal/version"
 	publicpdf "github.com/dh-kam/pdf-go/pkg/pdf"
 )
 
 func main() {
 	// Parse command line flags
-	if len(os.Args) < 2 {
+	args := os.Args[1:]
+	if len(args) == 0 {
 		printUsage()
 		os.Exit(1)
 	}
 
-	// Check for help flag
-	if os.Args[1] == "-h" || os.Args[1] == "--help" {
+	// Check standalone help/version invocations first.
+	if args[0] == "-h" || args[0] == "--help" {
 		printUsage()
 		os.Exit(0)
 	}
-
-	// Check for version flag
-	if os.Args[1] == "-v" || os.Args[1] == "--version" {
+	if args[0] == "--version" || (len(args) == 1 && args[0] == "-v") {
 		fmt.Printf("pdfinfo version %s\n", appversion.Current)
 		os.Exit(0)
 	}
@@ -36,8 +38,18 @@ func main() {
 	var options Options
 	var pdfFiles []string
 
-	for _, arg := range os.Args[1:] {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "" {
+			continue
+		}
 		switch arg {
+		case "-h", "--help":
+			printUsage()
+			os.Exit(0)
+		case "--version":
+			fmt.Printf("pdfinfo version %s\n", appversion.Current)
+			os.Exit(0)
 		case "-j", "--json":
 			options.JSON = true
 		case "-v", "--verbose":
@@ -51,11 +63,12 @@ func main() {
 		case "-f", "--form-fields":
 			options.FormFields = true
 		case "-password", "--password":
-			// Next arg is password
-			idx := indexOf(os.Args[1:], arg)
-			if idx+1 < len(os.Args[1:]) {
-				options.Password = os.Args[1:][idx+1]
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "Error: -password requires a value")
+				os.Exit(1)
 			}
+			i++
+			options.Password = args[i]
 		default:
 			if arg[0] != '-' {
 				pdfFiles = append(pdfFiles, arg)
@@ -169,52 +182,24 @@ func processPDF(filePath string, options Options) error {
 		return fmt.Errorf("get file info: %w", err)
 	}
 
-	// Read PDF file
+	// Read PDF file once and reuse across all extractors.
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return fmt.Errorf("read file: %w", err)
 	}
 
-	// Parse PDF
-	xrefTable := xref.NewTable(data)
-	if err := xrefTable.Parse(); err != nil {
-		return fmt.Errorf("parse PDF: %w", err)
+	// Parse PDF via unified loader so XRef, encryption, /Info, and XMP metadata are all populated.
+	doc, err := pdfloader.OpenBytesWithPassword(data, options.Password)
+	if err != nil {
+		return fmt.Errorf("open PDF: %w", err)
 	}
 
-	// Handle encryption
-	if xrefTable.IsEncrypted() {
-		if err := xrefTable.ParseEncryptionDict(options.Password); err != nil {
-			return fmt.Errorf("parse encryption (try using -password flag): %w", err)
-		}
-		if !xrefTable.IsAuthenticated() {
-			return fmt.Errorf("invalid password or unsupported encryption")
+	var trailer *entity.Dict
+	if trailerProvider, ok := doc.XRef().(interface{ GetTrailer() (*entity.Dict, error) }); ok {
+		if t, trailerErr := trailerProvider.GetTrailer(); trailerErr == nil {
+			trailer = t
 		}
 	}
-
-	// Create document
-	doc := entity.NewDocument(xrefTable)
-
-	// Get catalog
-	catalog, err := xrefTable.GetCatalog()
-	if err == nil {
-		doc.SetCatalog(catalog)
-	}
-
-	// Resolve trailer and /Info dictionary.
-	trailer, trailerErr := xrefTable.GetTrailer()
-	if trailerErr != nil {
-		trailer = nil
-	}
-	if trailer != nil {
-		if infoObj := trailer.Get(entity.Name("/Info")); infoObj != nil {
-			if infoDict, ok := infoObj.(*entity.Dict); ok {
-				doc.SetInfo(infoDict)
-			}
-		}
-	}
-
-	// Set file size
-	doc.SetFileSize(int64(len(data)))
 
 	// Extract PDF version
 	pdfVersion := detectPDFVersion(data)
@@ -249,22 +234,31 @@ func processPDF(filePath string, options Options) error {
 		pdfInfo.Metadata = extractMetadata(doc)
 	}
 
-	// Extract outlines if requested.
-	if options.Outlines {
-		outlines, err := extractOutlines(filePath, options.Password)
-		if err != nil {
-			return fmt.Errorf("extract outlines: %w", err)
+	// Open public Document at most once when outlines and/or form fields are requested.
+	if options.Outlines || options.FormFields {
+		pubDoc, pubErr := publicpdf.OpenBytesWithPassword(data, options.Password)
+		if pubErr != nil {
+			return fmt.Errorf("open PDF for high-level info: %w", pubErr)
 		}
-		pdfInfo.Outlines = outlines
-	}
+		defer func() {
+			_ = pubDoc.Close()
+		}()
 
-	// Extract form fields if requested.
-	if options.FormFields {
-		formFields, err := extractFormFields(filePath, options.Password)
-		if err != nil {
-			return fmt.Errorf("extract form fields: %w", err)
+		if options.Outlines {
+			outlines, err := extractOutlinesFromDoc(pubDoc)
+			if err != nil {
+				return fmt.Errorf("extract outlines: %w", err)
+			}
+			pdfInfo.Outlines = outlines
 		}
-		pdfInfo.FormFields = formFields
+
+		if options.FormFields {
+			formFields, err := extractFormFieldsFromDoc(pubDoc)
+			if err != nil {
+				return fmt.Errorf("extract form fields: %w", err)
+			}
+			pdfInfo.FormFields = formFields
+		}
 	}
 
 	// Output the information
@@ -417,43 +411,64 @@ func printPDFInfo(info PDFInfo, options Options) {
 	}
 }
 
+func decodePDFInfoString(raw string) string {
+	b := []byte(raw)
+	if len(b) >= 2 && b[0] == 0xFE && b[1] == 0xFF {
+		b = b[2:]
+		units := make([]uint16, len(b)/2)
+		for i := range units {
+			units[i] = binary.BigEndian.Uint16(b[i*2 : i*2+2])
+		}
+		return string(utf16.Decode(units))
+	}
+	if len(b) >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+		b = b[2:]
+		units := make([]uint16, len(b)/2)
+		for i := range units {
+			units[i] = binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+		}
+		return string(utf16.Decode(units))
+	}
+	return raw
+}
+
 // extractDocumentInfo extracts document information from the info dictionary
 func extractDocumentInfo(info *entity.Dict) DocumentInfo {
 	docInfo := DocumentInfo{}
 
 	if val := info.Get(entity.Name("/Title")); val != nil {
 		if str, ok := val.(*entity.String); ok {
-			docInfo.Title = str.Value()
+			docInfo.Title = decodePDFInfoString(str.Value())
 		}
 	}
 
 	if val := info.Get(entity.Name("/Author")); val != nil {
 		if str, ok := val.(*entity.String); ok {
-			docInfo.Author = str.Value()
+			docInfo.Author = decodePDFInfoString(str.Value())
 		}
 	}
 
 	if val := info.Get(entity.Name("/Subject")); val != nil {
 		if str, ok := val.(*entity.String); ok {
-			docInfo.Subject = str.Value()
+			docInfo.Subject = decodePDFInfoString(str.Value())
 		}
 	}
 
 	if val := info.Get(entity.Name("/Keywords")); val != nil {
 		if str, ok := val.(*entity.String); ok {
-			docInfo.Keywords = str.Value()
+			docInfo.Keywords = decodePDFInfoString(str.Value())
 		}
 	}
 
 	if val := info.Get(entity.Name("/Creator")); val != nil {
 		if str, ok := val.(*entity.String); ok {
-			docInfo.Creator = str.Value()
+			docInfo.Creator = decodePDFInfoString(str.Value())
 		}
 	}
 
 	if val := info.Get(entity.Name("/Producer")); val != nil {
 		if str, ok := val.(*entity.String); ok {
-			docInfo.Producer = str.Value()
+			docInfo.Producer = decodePDFInfoString(str.Value())
 		}
 	}
 
@@ -552,7 +567,10 @@ func extractOutlines(filePath, password string) ([]OutlineInfo, error) {
 			return
 		}
 	}()
+	return extractOutlinesFromDoc(doc)
+}
 
+func extractOutlinesFromDoc(doc *publicpdf.Document) ([]OutlineInfo, error) {
 	items, err := doc.Outlines()
 	if err != nil {
 		return nil, err
@@ -611,7 +629,10 @@ func extractFormFields(filePath, password string) ([]FormFieldInfo, error) {
 			return
 		}
 	}()
+	return extractFormFieldsFromDoc(doc)
+}
 
+func extractFormFieldsFromDoc(doc *publicpdf.Document) ([]FormFieldInfo, error) {
 	fields, err := doc.FormFields()
 	if err != nil {
 		return nil, err
@@ -654,14 +675,7 @@ func stringifyPDFValue(value interface{}) string {
 
 // joinStrings joins a slice of strings with a separator.
 func joinStrings(strs []string, sep string) string {
-	if len(strs) == 0 {
-		return ""
-	}
-	result := strs[0]
-	for i := 1; i < len(strs); i++ {
-		result += sep + strs[i]
-	}
-	return result
+	return strings.Join(strs, sep)
 }
 
 // detectPDFVersion detects the PDF version from the file header

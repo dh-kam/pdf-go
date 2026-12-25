@@ -2,7 +2,6 @@
 package freetype
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"image"
 	"math"
@@ -16,10 +15,7 @@ import (
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
 
-type sfntCacheKey struct {
-	sum  [32]byte
-	size int
-}
+type sfntCacheKey = freeTypeGoFaceCacheKey
 
 type sfntCacheEntry struct {
 	font *sfnt.Font
@@ -27,6 +23,25 @@ type sfntCacheEntry struct {
 }
 
 var pureGoSFNTCache sync.Map
+
+// looksLikeSFNT reports whether fontData begins with an OpenType/TrueType/TTC
+// table header so non-SFNT blobs (such as raw Type1 PFB/PFA) can be rejected
+// without hashing the entire buffer.
+func looksLikeSFNT(fontData []byte) bool {
+	if len(fontData) < 4 {
+		return false
+	}
+	b0, b1, b2, b3 := fontData[0], fontData[1], fontData[2], fontData[3]
+	if b0 == 0x00 && b1 == 0x01 && b2 == 0x00 && b3 == 0x00 {
+		return true
+	}
+	switch string(fontData[:4]) {
+	case "OTTO", "true", "typ1", "ttcf":
+		return true
+	default:
+		return false
+	}
+}
 
 // IsAvailable returns true because the pure Go sfnt fallback is available.
 func IsAvailable() bool {
@@ -42,7 +57,10 @@ func parsePureGoSFNT(fontData []byte) (*sfnt.Font, error) {
 	if len(fontData) == 0 {
 		return nil, fmt.Errorf("empty font data")
 	}
-	key := sfntCacheKey{sum: sha256.Sum256(fontData), size: len(fontData)}
+	if !looksLikeSFNT(fontData) {
+		return nil, fmt.Errorf("not an sfnt font")
+	}
+	key := computeFreeTypeGoFaceCacheKey(fontData, false)
 	if cached, ok := pureGoSFNTCache.Load(key); ok {
 		entry := cached.(sfntCacheEntry)
 		return entry.font, entry.err
@@ -51,6 +69,120 @@ func parsePureGoSFNT(fontData []byte) (*sfnt.Font, error) {
 	entry := sfntCacheEntry{font: font, err: err}
 	pureGoSFNTCache.Store(key, entry)
 	return font, err
+}
+
+// FaceHandle binds a pre-resolved font buffer to its cached FreeType-go face
+// and SFNT fallback so repeated glyph lookups and bitmap renders do not re-hash
+// the font bytes on every call.
+type FaceHandle struct {
+	fontData []byte
+	ftEntry  *freeTypeGoFaceEntry
+	sfntOnce sync.Once
+	sfntFont *sfnt.Font
+	sfntErr  error
+}
+
+// OpenFace resolves and pins the cached face entry for fontData once.
+func OpenFace(fontData []byte) *FaceHandle {
+	if len(fontData) == 0 {
+		return nil
+	}
+	h := &FaceHandle{fontData: fontData}
+	if useFreeTypeGoAdapter() {
+		if entry, err := acquireFreeTypeGoFace(fontData); err == nil {
+			h.ftEntry = entry
+		}
+	}
+	return h
+}
+
+func (h *FaceHandle) sfntFallback() (*sfnt.Font, error) {
+	h.sfntOnce.Do(func() {
+		h.sfntFont, h.sfntErr = parsePureGoSFNT(h.fontData)
+	})
+	return h.sfntFont, h.sfntErr
+}
+
+// GlyphIndexByCharCode resolves a character code without re-hashing font bytes.
+func (h *FaceHandle) GlyphIndexByCharCode(charCode uint32) (uint32, bool) {
+	if h == nil {
+		return 0, false
+	}
+	if h.ftEntry != nil && useFreeTypeGoAdapter() {
+		h.ftEntry.mu.Lock()
+		glyphIndex, err := h.ftEntry.face.GetGlyphIndex(rune(charCode))
+		h.ftEntry.mu.Unlock()
+		if err != nil || glyphIndex == 0 {
+			return 0, false
+		}
+		return uint32(glyphIndex), true
+	}
+	font, err := h.sfntFallback()
+	if err != nil {
+		return 0, false
+	}
+	var buf sfnt.Buffer
+	glyph, err := font.GlyphIndex(&buf, rune(charCode))
+	if err != nil || glyph == 0 {
+		return 0, false
+	}
+	return uint32(glyph), true
+}
+
+// GlyphIndexByName resolves a glyph name without re-hashing font bytes.
+func (h *FaceHandle) GlyphIndexByName(glyphName string) (uint32, bool) {
+	if h == nil || glyphName == "" {
+		return 0, false
+	}
+	if h.ftEntry != nil && useFreeTypeGoAdapter() {
+		if glyphIndex, ok, handled := getGlyphIndexByNameFromEntry(h.ftEntry, glyphName); handled {
+			return glyphIndex, ok
+		}
+	}
+	font, err := h.sfntFallback()
+	if err != nil {
+		return 0, false
+	}
+	var buf sfnt.Buffer
+	for i := 0; i < font.NumGlyphs(); i++ {
+		name, err := font.GlyphName(&buf, sfnt.GlyphIndex(i))
+		if err == nil && name == glyphName {
+			return uint32(i), true
+		}
+	}
+	return 0, false
+}
+
+// RenderGlyphBitmapByIndex renders a glyph bitmap by index without re-hashing font bytes.
+func (h *FaceHandle) RenderGlyphBitmapByIndex(glyphIndex uint32, sizePt float64, dpi int) ([]byte, int, int, int, int, error) {
+	return h.renderGlyphBitmapByIndexMode(glyphIndex, sizePt, identityMatrix(), 0, 0, dpi, true, false)
+}
+
+// RenderGlyphBitmapByIndexPhased renders a phased glyph bitmap without re-hashing font bytes.
+func (h *FaceHandle) RenderGlyphBitmapByIndexPhased(glyphIndex uint32, sizePt float64, dpi int, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
+	return h.renderGlyphBitmapByIndexMode(glyphIndex, sizePt, identityMatrix(), phaseX, phaseY, dpi, true, false)
+}
+
+// RenderGlyphBitmapByIndexTransformedPhased renders a scaled phased glyph bitmap without re-hashing font bytes.
+func (h *FaceHandle) RenderGlyphBitmapByIndexTransformedPhased(glyphIndex uint32, sizePt, scaleX, scaleY, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
+	return h.renderGlyphBitmapByIndexMode(glyphIndex, sizePt, [4]float64{scaleX, 0, 0, scaleY}, phaseX, phaseY, 72, true, true)
+}
+
+// RenderGlyphBitmapByIndexMatrixPhased renders a matrix-transformed phased glyph bitmap without re-hashing font bytes.
+func (h *FaceHandle) RenderGlyphBitmapByIndexMatrixPhased(glyphIndex uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
+	return h.renderGlyphBitmapByIndexMode(glyphIndex, sizePt, matrix, phaseX, phaseY, 72, true, true)
+}
+
+func (h *FaceHandle) renderGlyphBitmapByIndexMode(glyphIndex uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64, dpi int, normalizeMatrix bool, floorPhase bool) ([]byte, int, int, int, int, error) {
+	if h == nil {
+		return nil, 0, 0, 0, 0, fmt.Errorf("nil face handle")
+	}
+	if h.ftEntry != nil && useFreeTypeGoAdapter() {
+		if buf, w, hOut, left, top, handled, err := renderGlyphBitmapByIndexFreeTypeGoEntry(h.ftEntry, glyphIndex, sizePt, matrix, phaseX, phaseY, dpi, normalizeMatrix, floorPhase); handled {
+			return buf, w, hOut, left, top, err
+		}
+	}
+	return renderGlyphBitmapByIndexMode(h.fontData, glyphIndex, sizePt, matrix, phaseX, phaseY, dpi, normalizeMatrix, floorPhase)
 }
 
 // GetGlyphIndexByCharCode returns the pure Go sfnt glyph index for a char code.

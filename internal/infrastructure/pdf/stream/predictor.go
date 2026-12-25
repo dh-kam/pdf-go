@@ -150,14 +150,13 @@ func (p *TIFFPredictor) DecodeInPlace(data []byte, columns int, colors int, bits
 			ErrInvalidDataSize, len(data), bytesPerRow)
 	}
 
-	// Apply horizontal differencing reversal
-	// Each byte is decoded as: original[i] = encoded[i] + original[i-1]
-	// The first byte of each component sample is not predicted
+	// Apply horizontal differencing reversal (ISO 32000-1 §7.4.4.4):
+	// each component sample is predicted from the same component of the previous pixel.
 	rows := len(data) / bytesPerRow
 	for row := 0; row < rows; row++ {
 		rowOffset := row * bytesPerRow
-		for col := 1; col < bytesPerRow; col++ {
-			data[rowOffset+col] += data[rowOffset+col-1]
+		for col := colors; col < bytesPerRow; col++ {
+			data[rowOffset+col] += data[rowOffset+col-colors]
 		}
 	}
 
@@ -431,21 +430,24 @@ func ApplyPredictorWithParams(data []byte, params *DecodeParams) ([]byte, error)
 // EncodeWithTIFFPredictor applies TIFF predictor 2 encoding (horizontal differencing).
 // This is provided for completeness - typically only decoding is needed for PDF reading.
 func EncodeWithTIFFPredictor(data []byte, columns int, colors int) []byte {
-	if len(data) == 0 {
+	if len(data) == 0 || columns <= 0 || colors <= 0 {
 		return data
 	}
 
 	bytesPerRow := columns * colors
+	if bytesPerRow <= 0 {
+		return data
+	}
 	result := make([]byte, len(data))
 
 	rows := len(data) / bytesPerRow
 	for row := 0; row < rows; row++ {
 		rowOffset := row * bytesPerRow
-		// First byte stays the same
-		result[rowOffset] = data[rowOffset]
-		// Subsequent bytes are the difference from the previous byte
-		for col := 1; col < bytesPerRow; col++ {
-			result[rowOffset+col] = data[rowOffset+col] - data[rowOffset+col-1]
+		// First pixel's component samples stay unchanged.
+		copy(result[rowOffset:rowOffset+colors], data[rowOffset:rowOffset+colors])
+		// Subsequent component samples store the difference from the previous pixel's matching component.
+		for col := colors; col < bytesPerRow; col++ {
+			result[rowOffset+col] = data[rowOffset+col] - data[rowOffset+col-colors]
 		}
 	}
 
@@ -462,12 +464,15 @@ func EncodeWithPNGPredictor(data []byte, columns int, colors int, bitsPerCompone
 	if algorithm < 0 || algorithm > 4 {
 		return nil, fmt.Errorf("%w: invalid PNG filter algorithm %d", ErrInvalidPredictor, algorithm)
 	}
+	if columns <= 0 || colors <= 0 || bitsPerComponent <= 0 || bitsPerComponent > 16 || colors > 64 {
+		return nil, fmt.Errorf("%w: invalid PNG predictor dimensions", ErrInvalidParameters)
+	}
 
-	bytesPerSample := (bitsPerComponent + 7) / 8
-	samplesPerRow := columns * colors
-	bytesPerRow := samplesPerRow * bytesPerSample
+	bitsPerPixel := int64(colors) * int64(bitsPerComponent)
+	bytesPerPixel := int((bitsPerPixel + 7) / 8)
+	bytesPerRow := int((int64(columns)*bitsPerPixel + 7) / 8)
 
-	if len(data)%bytesPerRow != 0 {
+	if bytesPerRow <= 0 || len(data)%bytesPerRow != 0 {
 		return nil, fmt.Errorf("%w: data length %d is not a multiple of row size %d",
 			ErrInvalidDataSize, len(data), bytesPerRow)
 	}
@@ -490,10 +495,10 @@ func EncodeWithPNGPredictor(data []byte, columns int, colors int, bitsPerCompone
 			copy(result[dataOffset:], rowData)
 		case 1: // Sub
 			for i := 0; i < bytesPerRow; i++ {
-				if i < bytesPerSample {
+				if i < bytesPerPixel {
 					result[dataOffset+i] = rowData[i]
 				} else {
-					result[dataOffset+i] = rowData[i] - rowData[i-bytesPerSample]
+					result[dataOffset+i] = rowData[i] - rowData[i-bytesPerPixel]
 				}
 			}
 		case 2: // Up
@@ -503,8 +508,8 @@ func EncodeWithPNGPredictor(data []byte, columns int, colors int, bitsPerCompone
 		case 3: // Average
 			for i := 0; i < bytesPerRow; i++ {
 				var left byte
-				if i >= bytesPerSample {
-					left = rowData[i-bytesPerSample]
+				if i >= bytesPerPixel {
+					left = rowData[i-bytesPerPixel]
 				}
 				avg := (int(left) + int(prevRow[i])) / 2
 				result[dataOffset+i] = rowData[i] - byte(avg)
@@ -512,12 +517,12 @@ func EncodeWithPNGPredictor(data []byte, columns int, colors int, bitsPerCompone
 		case 4: // Paeth
 			for i := 0; i < bytesPerRow; i++ {
 				var left byte
-				if i >= bytesPerSample {
-					left = rowData[i-bytesPerSample]
+				if i >= bytesPerPixel {
+					left = rowData[i-bytesPerPixel]
 				}
 				var upLeft byte
-				if i >= bytesPerSample {
-					upLeft = prevRow[i-bytesPerSample]
+				if i >= bytesPerPixel {
+					upLeft = prevRow[i-bytesPerPixel]
 				}
 				predictor := paeth(left, prevRow[i], upLeft)
 				result[dataOffset+i] = rowData[i] - predictor

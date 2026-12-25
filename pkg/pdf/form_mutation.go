@@ -114,11 +114,15 @@ func (d *Document) AddChoiceFieldItem(name, option string) error {
 		return err
 	}
 
-	merged := append([]string(nil), field.Options...)
-	merged = append(merged, option)
-
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	baseOptions := field.Options
+	if existing, ok := d.formOptions[field.Name]; ok {
+		baseOptions = existing
+	}
+	merged := make([]string, len(baseOptions)+1)
+	copy(merged, baseOptions)
+	merged[len(baseOptions)] = option
 	d.formOptions[field.Name] = normalizeChoiceFieldOptions(merged)
 	return nil
 }
@@ -129,16 +133,20 @@ func (d *Document) RemoveChoiceFieldItem(name string, index int) error {
 	if err != nil {
 		return err
 	}
-	if index < 0 || index >= len(field.Options) {
-		return fmt.Errorf("choice field index out of range: %d", index)
-	}
-
-	updated := make([]string, 0, len(field.Options)-1)
-	updated = append(updated, field.Options[:index]...)
-	updated = append(updated, field.Options[index+1:]...)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	baseOptions := field.Options
+	if existing, ok := d.formOptions[field.Name]; ok {
+		baseOptions = existing
+	}
+	if index < 0 || index >= len(baseOptions) {
+		return fmt.Errorf("choice field index out of range: %d", index)
+	}
+
+	updated := make([]string, 0, len(baseOptions)-1)
+	updated = append(updated, baseOptions[:index]...)
+	updated = append(updated, baseOptions[index+1:]...)
 	d.formOptions[field.Name] = normalizeChoiceFieldOptions(updated)
 	return nil
 }

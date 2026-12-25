@@ -9,11 +9,12 @@ import (
 // DOMNode implements the XMLNode interface.
 // It represents a node in an XML document tree.
 type DOMNode struct {
-	nodeName   string
-	nodeValue  string
-	childNodes []*DOMNode
-	parentNode *DOMNode
-	attributes []metadata.XMLAttribute
+	nodeName    string
+	nodeValue   string
+	childNodes  []*DOMNode
+	parentNode  *DOMNode
+	nextSibling *DOMNode
+	attributes  []metadata.XMLAttribute
 }
 
 // NewDOMNode creates a new DOM node with the given name and value.
@@ -54,6 +55,9 @@ func (n *DOMNode) FirstChild() metadata.XMLNode {
 
 // NextSibling returns the next sibling node, or nil if none.
 func (n *DOMNode) NextSibling() metadata.XMLNode {
+	if n.nextSibling != nil {
+		return n.nextSibling
+	}
 	if n.parentNode == nil {
 		return nil
 	}

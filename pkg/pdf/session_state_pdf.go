@@ -66,6 +66,7 @@ func (d *Document) SaveWithEmbeddedSession(path string) error {
 	)
 
 	var out bytes.Buffer
+	out.Grow(len(raw) + len(sessionObject) + 512)
 	out.Write(raw)
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		out.WriteByte('\n')
@@ -80,13 +81,15 @@ func (d *Document) SaveWithEmbeddedSession(path string) error {
 
 	fmt.Fprintf(
 		&out,
-		"trailer\n<< /Size %d /Root %d %d R /Prev %d /GoPDFSessionState %d 0 R >>\n",
+		"trailer\n<< /Size %d /Root %d %d R /Prev %d /GoPDFSessionState %d 0 R",
 		sessionObjNum+1,
 		rootRef.Num(),
 		rootRef.Gen(),
 		prevXRef,
 		sessionObjNum,
 	)
+	writePreservedTrailerEntries(&out, trailer)
+	out.WriteString(" >>\n")
 	fmt.Fprintf(&out, "startxref\n%d\n%%%%EOF\n", xrefOffset)
 
 	if err := os.WriteFile(path, out.Bytes(), 0o644); err != nil {
@@ -159,6 +162,9 @@ func (d *Document) extractEmbeddedSessionData(obj entity.Object) []byte {
 		}
 		return decoded
 	case entity.Ref:
+		if d == nil || d.doc == nil || d.doc.XRef() == nil {
+			return nil
+		}
 		fetched, err := d.doc.XRef().Fetch(v)
 		if err != nil {
 			return nil

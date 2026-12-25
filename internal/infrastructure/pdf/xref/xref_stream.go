@@ -12,7 +12,20 @@ import (
 
 // parseXRefStreamWithDetails parses an XRef stream at the given offset.
 func (x *Table) parseXRefStreamWithDetails(offset uint64) error {
-	if int(offset) >= len(x.stream) {
+	visited := make(map[uint64]struct{}, 4)
+	return x.parseXRefStreamWithDetailsVisited(offset, visited, 0)
+}
+
+func (x *Table) parseXRefStreamWithDetailsVisited(offset uint64, visited map[uint64]struct{}, depth int) error {
+	if depth >= maxPrevChainDepth {
+		return nil
+	}
+	if _, seen := visited[offset]; seen {
+		return nil
+	}
+	visited[offset] = struct{}{}
+
+	if offset >= uint64(len(x.stream)) {
 		return fmt.Errorf("xref stream offset out of bounds")
 	}
 
@@ -61,7 +74,7 @@ func (x *Table) parseXRefStreamWithDetails(offset uint64) error {
 
 	// Check Type
 	typeVal := streamDict.Get(entity.Name("/Type"))
-	if typeVal == nil || typeVal != entity.Name("XRef") {
+	if typeVal != entity.Name("XRef") && typeVal != entity.Name("/XRef") {
 		return fmt.Errorf("not an XRef stream (Type=%v)", typeVal)
 	}
 
@@ -89,25 +102,10 @@ func (x *Table) parseXRefStreamWithDetails(offset uint64) error {
 		return err
 	}
 
-	// Handle incremental updates: check for /Prev field
-	// The /Prev field contains the byte offset of the previous XRef stream
-	prevVal := streamDict.Get(entity.Name("/Prev"))
-	if prevVal != nil {
-		var prevOffset uint64
-		switch v := prevVal.(type) {
-		case *entity.Integer:
-			prevOffset = uint64(v.Value())
-		case *entity.Real:
-			prevOffset = uint64(v.Value())
-		default:
-			return fmt.Errorf("invalid /Prev type: %T", prevVal)
-		}
-
-		if prevOffset > 0 && prevOffset < uint64(len(x.stream)) {
-			// Recursively parse the previous XRef stream
-			// Older entries only fill missing object slots so the latest section
-			// remains authoritative for incremental updates.
-			return x.parseXRefStreamWithDetails(prevOffset)
+	// Handle incremental updates: check for /Prev field with cycle and depth protection.
+	if prevOffset, ok := extractValidPrevOffset(streamDict, uint64(len(x.stream))); ok {
+		if _, seen := visited[prevOffset]; !seen {
+			return x.parseXRefStreamWithDetailsVisited(prevOffset, visited, depth+1)
 		}
 	}
 
@@ -149,7 +147,7 @@ func (x *Table) extractStreamDataFromOffset(startOffset uint64, streamDict *enti
 	streamPos = skipStreamKeywordEOL(x.stream, streamPos+len("stream"))
 
 	// Check if we have enough data
-	if streamPos+int(length) > len(x.stream) {
+	if int64(streamPos)+length > int64(len(x.stream)) {
 		return nil, fmt.Errorf("stream data exceeds file bounds")
 	}
 
@@ -180,12 +178,16 @@ func (x *Table) parseXRefStreamData(data []byte, streamDict *entity.Dict) error 
 		return fmt.Errorf("invalid /W field")
 	}
 
-	// Extract field widths
+	// Extract and validate field widths
 	w := make([]int, 3)
 	for i := 0; i < 3; i++ {
 		if val := wArr.Get(i); val != nil {
 			if intVal, ok := val.(*entity.Integer); ok {
-				w[i] = int(intVal.Value())
+				width := intVal.Value()
+				if width < 0 || width > 8 {
+					return fmt.Errorf("invalid /W field width %d at index %d", width, i)
+				}
+				w[i] = int(width)
 			} else {
 				w[i] = 1 // default width
 			}
@@ -195,21 +197,17 @@ func (x *Table) parseXRefStreamData(data []byte, streamDict *entity.Dict) error 
 	}
 
 	// Get /Index field
-	var indexFields [][]int
+	var indexFields [][2]int64
 	indexVal := streamDict.Get(entity.Name("/Index"))
 	if indexVal != nil {
 		if arr, ok := indexVal.(*entity.Array); ok {
-			for i := 0; i < arr.Len(); i += 2 {
-				if i+1 < arr.Len() {
-					startValue, okStart := arr.Get(i).(*entity.Integer)
-					countValue, okCount := arr.Get(i + 1).(*entity.Integer)
-					if !okStart || !okCount {
-						continue
-					}
-					start := int(startValue.Value())
-					count := int(countValue.Value())
-					indexFields = append(indexFields, []int{start, count})
+			for i := 0; i+1 < arr.Len(); i += 2 {
+				startValue, okStart := arr.Get(i).(*entity.Integer)
+				countValue, okCount := arr.Get(i + 1).(*entity.Integer)
+				if !okStart || !okCount {
+					continue
 				}
+				indexFields = append(indexFields, [2]int64{startValue.Value(), countValue.Value()})
 			}
 		}
 	}
@@ -219,36 +217,37 @@ func (x *Table) parseXRefStreamData(data []byte, streamDict *entity.Dict) error 
 		sizeVal := streamDict.Get(entity.Name("/Size"))
 		if sizeVal != nil {
 			if sizeInt, ok := sizeVal.(*entity.Integer); ok {
-				indexFields = append(indexFields, []int{0, int(sizeInt.Value())})
+				indexFields = append(indexFields, [2]int64{0, sizeInt.Value()})
 			}
 		}
 	}
 
 	// Parse entries using the field widths
 	pos := 0
-	entryCount := 0
 	for _, index := range indexFields {
 		start := index[0]
 		count := index[1]
+		if start < 0 || count < 0 || start > maxXRefObjectNum || count > maxXRefObjectNum || start+count > maxXRefObjectNum+1 {
+			return fmt.Errorf("xref stream subsection out of bounds: start=%d count=%d", start, count)
+		}
+		if count == 0 {
+			continue
+		}
+		if !x.ensureEntryIndex(int(start + count - 1)) {
+			return fmt.Errorf("xref stream object number out of bounds: %d", start+count-1)
+		}
 
-		for i := 0; i < count; i++ {
+		for i := int64(0); i < count; i++ {
 			entry, _, err := x.readXRefStreamEntry(data, &pos, w)
 			if err != nil {
 				return fmt.Errorf("failed to read xref stream entry at position %d: %w", pos, err)
 			}
-			// Note: readXRefStreamEntry already advances pos internally via readXRefField
-			// So we don't need to add n to pos here
 
-			objNum := start + i
-
-			for len(x.entries) <= objNum {
-				x.entries = append(x.entries, nil)
-			}
+			objNum := int(start + i)
 			// Preserve newer xref entries already parsed from the latest section.
 			if x.entries[objNum] == nil {
 				x.entries[objNum] = entry
 			}
-			entryCount++
 		}
 	}
 

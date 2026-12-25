@@ -77,8 +77,7 @@ type ArithmeticDecoder struct {
 // NewArithmeticDecoder creates a new arithmetic decoder.
 func NewArithmeticDecoder(data []byte) *ArithmeticDecoder {
 	ad := &ArithmeticDecoder{
-		data:     data,
-		contexts: make([]uint8, 1<<16),
+		data: data,
 	}
 	if ad.readNextWord() == 0 {
 		ad.err = io.EOF
@@ -98,6 +97,9 @@ func NewArithmeticDecoder(data []byte) *ArithmeticDecoder {
 
 // DecodeBit decodes one bit using the decoder-owned context table.
 func (ad *ArithmeticDecoder) DecodeBit(context uint8) (uint8, error) {
+	if ad.contexts == nil {
+		ad.contexts = make([]uint8, 256)
+	}
 	return ad.DecodeBitContext(ad.contexts, uint32(context))
 }
 

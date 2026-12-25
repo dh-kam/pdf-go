@@ -771,22 +771,29 @@ func parseReal(s string) (float64, error) {
 
 // decodeHexString decodes a hex-encoded string.
 func decodeHexString(s string) (string, error) {
-	var result []byte
-
-	// Pad to even length
-	if len(s)%2 != 0 {
-		s += "0"
+	if len(s) == 0 {
+		return "", nil
 	}
-
-	for i := 0; i < len(s); i += 2 {
+	outLen := (len(s) + 1) / 2
+	result := make([]byte, outLen)
+	pairLimit := len(s) &^ 1
+	dst := 0
+	for i := 0; i < pairLimit; i += 2 {
 		high := decodeHexDigit(s[i])
 		low := decodeHexDigit(s[i+1])
 		if high == 16 || low == 16 {
 			return "", fmt.Errorf("invalid hex digit at position %d", i)
 		}
-		result = append(result, high<<4|low)
+		result[dst] = high<<4 | low
+		dst++
 	}
-
+	if pairLimit < len(s) {
+		high := decodeHexDigit(s[pairLimit])
+		if high == 16 {
+			return "", fmt.Errorf("invalid hex digit at position %d", pairLimit)
+		}
+		result[dst] = high << 4
+	}
 	return string(result), nil
 }
 

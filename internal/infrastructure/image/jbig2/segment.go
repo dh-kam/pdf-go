@@ -1,6 +1,7 @@
 package jbig2
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -39,7 +40,7 @@ type nativeDocument struct {
 }
 
 func hasStandaloneSignature(data []byte) bool {
-	return len(data) >= len(jbig2FileSignature) && string(data[:len(jbig2FileSignature)]) == string(jbig2FileSignature)
+	return len(data) >= len(jbig2FileSignature) && bytes.Equal(data[:len(jbig2FileSignature)], jbig2FileSignature)
 }
 
 func parseNativeDocument(data []byte) (*nativeDocument, error) {

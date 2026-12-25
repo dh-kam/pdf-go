@@ -81,39 +81,96 @@ func ApplyMask(img stdimage.Image, mask image.ImageMask) stdimage.Image {
 	imgW := bounds.Dx()
 	imgH := bounds.Dy()
 
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			original := img.At(x, y)
-			mx := maskBounds.Min.X + (x-bounds.Min.X)*maskW/imgW
-			my := maskBounds.Min.Y + (y-bounds.Min.Y)*maskH/imgH
-			maskValue := maskImg.GrayAt(mx, my).Y
+	// Precompute X mapping from image x -> mask x offset.
+	maskX := make([]int, imgW)
+	for dx := 0; dx < imgW; dx++ {
+		maskX[dx] = dx * maskW / imgW
+	}
 
-			var alpha uint8
+	switch src := img.(type) {
+	case *stdimage.RGBA:
+		for dy := 0; dy < imgH; dy++ {
+			my := dy * maskH / imgH
+			maskRow := maskImg.Pix[my*maskImg.Stride:]
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < imgW; dx++ {
+				alpha := maskRow[maskX[dx]]
+				if inverted {
+					alpha = 255 - alpha
+				}
+				si := dx * 4
+				alpha16 := uint32(alpha) * 257
+				dstRow[si] = uint8(((uint32(srcRow[si]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[si+1] = uint8(((uint32(srcRow[si+1]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[si+2] = uint8(((uint32(srcRow[si+2]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[si+3] = uint8(((uint32(srcRow[si+3]) * 257 * alpha16) / 65535) >> 8)
+			}
+		}
+		return result
+	case *RGBImage:
+		for dy := 0; dy < imgH; dy++ {
+			my := dy * maskH / imgH
+			maskRow := maskImg.Pix[my*maskImg.Stride:]
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < imgW; dx++ {
+				alpha := maskRow[maskX[dx]]
+				if inverted {
+					alpha = 255 - alpha
+				}
+				si := dx * 3
+				di := dx * 4
+				alpha16 := uint32(alpha) * 257
+				dstRow[di] = uint8(((uint32(srcRow[si]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[di+1] = uint8(((uint32(srcRow[si+1]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[di+2] = uint8(((uint32(srcRow[si+2]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[di+3] = alpha
+			}
+		}
+		return result
+	case *stdimage.Gray:
+		for dy := 0; dy < imgH; dy++ {
+			my := dy * maskH / imgH
+			maskRow := maskImg.Pix[my*maskImg.Stride:]
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < imgW; dx++ {
+				alpha := maskRow[maskX[dx]]
+				if inverted {
+					alpha = 255 - alpha
+				}
+				di := dx * 4
+				alpha16 := uint32(alpha) * 257
+				v := uint8(((uint32(srcRow[dx]) * 257 * alpha16) / 65535) >> 8)
+				dstRow[di] = v
+				dstRow[di+1] = v
+				dstRow[di+2] = v
+				dstRow[di+3] = alpha
+			}
+		}
+		return result
+	}
+
+	for dy := 0; dy < imgH; dy++ {
+		y := bounds.Min.Y + dy
+		my := dy * maskH / imgH
+		maskRow := maskImg.Pix[my*maskImg.Stride:]
+		dstRow := result.Pix[dy*result.Stride:]
+		for dx := 0; dx < imgW; dx++ {
+			original := img.At(bounds.Min.X+dx, y)
+			alpha := maskRow[maskX[dx]]
 			if inverted {
-				// Inverted: 255 = opaque, 0 = transparent (invert the mask value)
-				alpha = 255 - maskValue
-			} else {
-				// Normal: mask value directly (0 = transparent, 255 = opaque)
-				alpha = maskValue
+				alpha = 255 - alpha
 			}
 
-			// Apply alpha to the original color
 			r, g, b, oa := original.RGBA()
-			var a uint32
-			alpha16 := uint32(alpha) * 257 // Convert to 16-bit
-
-			// Blend with transparency while preserving source alpha.
-			r = (r * alpha16) / 65535
-			g = (g * alpha16) / 65535
-			b = (b * alpha16) / 65535
-			a = (oa * alpha16) / 65535
-
-			result.SetRGBA(x, y, color.RGBA{
-				R: uint8(r >> 8),
-				G: uint8(g >> 8),
-				B: uint8(b >> 8),
-				A: uint8(a >> 8),
-			})
+			alpha16 := uint32(alpha) * 257
+			di := dx * 4
+			dstRow[di] = uint8(((r * alpha16) / 65535) >> 8)
+			dstRow[di+1] = uint8(((g * alpha16) / 65535) >> 8)
+			dstRow[di+2] = uint8(((b * alpha16) / 65535) >> 8)
+			dstRow[di+3] = uint8(((oa * alpha16) / 65535) >> 8)
 		}
 	}
 
@@ -136,14 +193,14 @@ func NewColorKeyMask(colorRange [][2]uint8, colorCount int) *ColorKeyMask {
 
 // IsTransparent returns true if the given color is transparent (within the key range).
 func (m *ColorKeyMask) IsTransparent(color []uint8) bool {
-	if len(color) != m.colorCount {
+	if m == nil || m.colorCount <= 0 || m.colorCount > len(m.colorRange) || len(color) != m.colorCount {
 		return false
 	}
 
 	for i := 0; i < m.colorCount; i++ {
-		min := m.colorRange[i][0]
-		max := m.colorRange[i][1]
-		if color[i] < min || color[i] > max {
+		minVal := m.colorRange[i][0]
+		maxVal := m.colorRange[i][1]
+		if color[i] < minVal || color[i] > maxVal {
 			return false
 		}
 	}
@@ -163,36 +220,126 @@ func ApplyColorKeyMask(img stdimage.Image, mask *ColorKeyMask) (stdimage.Image, 
 
 	bounds := img.Bounds()
 	result := stdimage.NewNRGBA(bounds)
+	w := bounds.Dx()
+	h := bounds.Dy()
+	var compBuf [4]uint8
+
+	switch src := img.(type) {
+	case *stdimage.RGBA:
+		for dy := 0; dy < h; dy++ {
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < w; dx++ {
+				i := dx * 4
+				r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
+				compBuf[0], compBuf[1], compBuf[2] = r, g, b
+				if mask.IsTransparent(compBuf[:3]) {
+					a = 0
+				}
+				dstRow[i] = r
+				dstRow[i+1] = g
+				dstRow[i+2] = b
+				dstRow[i+3] = a
+			}
+		}
+		return result, nil
+	case *stdimage.NRGBA:
+		for dy := 0; dy < h; dy++ {
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < w; dx++ {
+				i := dx * 4
+				r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
+				compBuf[0], compBuf[1], compBuf[2] = r, g, b
+				if mask.IsTransparent(compBuf[:3]) {
+					a = 0
+				}
+				dstRow[i] = r
+				dstRow[i+1] = g
+				dstRow[i+2] = b
+				dstRow[i+3] = a
+			}
+		}
+		return result, nil
+	case *RGBImage:
+		for dy := 0; dy < h; dy++ {
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < w; dx++ {
+				si := dx * 3
+				di := dx * 4
+				r, g, b := srcRow[si], srcRow[si+1], srcRow[si+2]
+				compBuf[0], compBuf[1], compBuf[2] = r, g, b
+				a := uint8(255)
+				if mask.IsTransparent(compBuf[:3]) {
+					a = 0
+				}
+				dstRow[di] = r
+				dstRow[di+1] = g
+				dstRow[di+2] = b
+				dstRow[di+3] = a
+			}
+		}
+		return result, nil
+	case *stdimage.Gray:
+		for dy := 0; dy < h; dy++ {
+			srcRow := src.Pix[dy*src.Stride:]
+			dstRow := result.Pix[dy*result.Stride:]
+			for dx := 0; dx < w; dx++ {
+				v := srcRow[dx]
+				compBuf[0] = v
+				a := uint8(255)
+				if mask.IsTransparent(compBuf[:1]) {
+					a = 0
+				}
+				di := dx * 4
+				dstRow[di] = v
+				dstRow[di+1] = v
+				dstRow[di+2] = v
+				dstRow[di+3] = a
+			}
+		}
+		return result, nil
+	}
 
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		dstRow := result.Pix[(y-bounds.Min.Y)*result.Stride:]
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
 			pixel := img.At(x, y)
 
-			var colorComponents []uint8
+			var comps []uint8
 			var outR, outG, outB, outA uint8
 			switch p := pixel.(type) {
 			case color.Gray:
-				colorComponents = []uint8{p.Y}
+				compBuf[0] = p.Y
+				comps = compBuf[:1]
 				outR, outG, outB, outA = p.Y, p.Y, p.Y, 255
 			case color.RGBA:
-				colorComponents = []uint8{p.R, p.G, p.B}
+				compBuf[0], compBuf[1], compBuf[2] = p.R, p.G, p.B
+				comps = compBuf[:3]
 				outR, outG, outB, outA = p.R, p.G, p.B, p.A
 			case color.NRGBA:
-				colorComponents = []uint8{p.R, p.G, p.B}
+				compBuf[0], compBuf[1], compBuf[2] = p.R, p.G, p.B
+				comps = compBuf[:3]
 				outR, outG, outB, outA = p.R, p.G, p.B, p.A
 			case color.YCbCr:
 				r, g, b := color.YCbCrToRGB(p.Y, p.Cb, p.Cr)
-				colorComponents = []uint8{r, g, b}
+				compBuf[0], compBuf[1], compBuf[2] = r, g, b
+				comps = compBuf[:3]
 				outR, outG, outB, outA = r, g, b, 255
 			default:
 				result.Set(x, y, pixel)
 				continue
 			}
 
-			if mask.IsTransparent(colorComponents) {
-				result.SetNRGBA(x, y, color.NRGBA{R: outR, G: outG, B: outB, A: 0})
+			di := (x - bounds.Min.X) * 4
+			dstRow[di] = outR
+			dstRow[di+1] = outG
+			dstRow[di+2] = outB
+			if mask.IsTransparent(comps) {
+				dstRow[di+3] = 0
 			} else {
-				result.SetNRGBA(x, y, color.NRGBA{R: outR, G: outG, B: outB, A: outA})
+				dstRow[di+3] = outA
 			}
 		}
 	}
@@ -205,36 +352,61 @@ func DecodeMaskData(data []byte, width, height, bitsPerComponent int, inverted b
 	if bitsPerComponent != 1 {
 		return nil, errors.Invalid("mask_bpc", nil)
 	}
+	if width <= 0 || height <= 0 {
+		return nil, errors.Invalid("mask_dimensions", nil)
+	}
 
 	mask := stdimage.NewGray(stdimage.Rect(0, 0, width, height))
 
-	// Decode 1-bit mask data
+	// Decode 1-bit mask data directly into mask.Pix.
 	bytesPerRow := (width + 7) / 8
+	var bitVal [2]uint8
+	var missingVal uint8
+	if inverted {
+		bitVal[0] = 0
+		bitVal[1] = 255
+		missingVal = 0
+	} else {
+		bitVal[0] = 255
+		bitVal[1] = 0
+		missingVal = 255
+	}
 
 	for y := 0; y < height; y++ {
 		rowStart := y * bytesPerRow
-		for x := 0; x < width; x++ {
-			byteIdx := rowStart + x/8
-			bitIdx := 7 - (x % 8)
-
+		dstRow := mask.Pix[y*mask.Stride : y*mask.Stride+width]
+		fullBytes := width >> 3
+		for bx := 0; bx < fullBytes; bx++ {
+			byteIdx := rowStart + bx
+			dx := bx << 3
 			if byteIdx < len(data) {
-				bitSet := (data[byteIdx] >> bitIdx) & 1
-				var value uint8
-				if inverted {
-					value = bitSet * 255
-				} else {
-					value = (1 - bitSet) * 255
-				}
-				mask.SetGray(x, y, color.Gray{Y: value})
+				b := data[byteIdx]
+				dstRow[dx] = bitVal[(b>>7)&1]
+				dstRow[dx+1] = bitVal[(b>>6)&1]
+				dstRow[dx+2] = bitVal[(b>>5)&1]
+				dstRow[dx+3] = bitVal[(b>>4)&1]
+				dstRow[dx+4] = bitVal[(b>>3)&1]
+				dstRow[dx+5] = bitVal[(b>>2)&1]
+				dstRow[dx+6] = bitVal[(b>>1)&1]
+				dstRow[dx+7] = bitVal[b&1]
 			} else {
-				// Default to opaque (no masking)
-				var value uint8
-				if inverted {
-					value = 0
-				} else {
-					value = 255
+				for k := 0; k < 8; k++ {
+					dstRow[dx+k] = missingVal
 				}
-				mask.SetGray(x, y, color.Gray{Y: value})
+			}
+		}
+		if rem := width & 7; rem > 0 {
+			byteIdx := rowStart + fullBytes
+			dx := fullBytes << 3
+			if byteIdx < len(data) {
+				b := data[byteIdx]
+				for k := 0; k < rem; k++ {
+					dstRow[dx+k] = bitVal[(b>>uint(7-k))&1]
+				}
+			} else {
+				for k := 0; k < rem; k++ {
+					dstRow[dx+k] = missingVal
+				}
 			}
 		}
 	}

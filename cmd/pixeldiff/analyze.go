@@ -57,8 +57,8 @@ func analyzeDetailed(popplerPath, oursPath string) {
 
 	// Now look at rows where diffs occur and print a mini-map
 	type rowSummary struct {
-		y      int
-		count  int
+		y       int
+		count   int
 		xRanges [][2]int
 	}
 

@@ -194,7 +194,7 @@ var huffmanTableC = []huffmanTableEntry{
 	{val: 3, prefixLen: 4, rangeLen: 3, prefix: 0x00e},
 	{val: 11, prefixLen: 5, rangeLen: 6, prefix: 0x01e},
 	{val: 0, prefixLen: 6, rangeLen: jbig2HuffmanOOB, prefix: 0x03e},
-	{val: 75, prefixLen: 7, rangeLen: 32, prefix: 0x0fe},
+	{val: 75, prefixLen: 7, rangeLen: 32, prefix: 0x07e},
 	{val: -256, prefixLen: 8, rangeLen: 8, prefix: 0x0fe},
 	{val: -257, prefixLen: 8, rangeLen: jbig2HuffmanLOW, prefix: 0x0ff},
 	{rangeLen: jbig2HuffmanEOT},

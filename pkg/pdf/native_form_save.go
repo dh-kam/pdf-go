@@ -3,6 +3,7 @@ package pdf
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -26,6 +27,7 @@ type nativeSaveContext struct {
 	raw         []byte
 	prevXRef    uint64
 	rootRef     entity.Ref
+	trailer     *entity.Dict
 	objectCount int
 }
 
@@ -78,7 +80,7 @@ func (d *Document) SaveWithNativeFormUpdates(path string) error {
 		return err
 	}
 
-	out, err := writeNativeIncrementalUpdate(ctx.raw, updates, ctx.rootRef, ctx.prevXRef, ctx.objectCount)
+	out, err := writeNativeIncrementalUpdateWithTrailer(ctx.raw, updates, ctx.rootRef, ctx.prevXRef, ctx.objectCount, ctx.trailer)
 	if err != nil {
 		return err
 	}
@@ -92,6 +94,38 @@ func (d *Document) SaveWithNativeFormUpdates(path string) error {
 // SaveWithNativeSessionUpdates writes a new PDF with current session mutations
 // persisted directly as standard PDF objects via incremental updates.
 func (d *Document) SaveWithNativeSessionUpdates(path string) error {
+	formValueOverrides := d.snapshotFormValueOverrides()
+	formOptionOverrides := d.snapshotFormOptionOverrides()
+	outlines, outlinesSet := d.snapshotNativeOutlines()
+	annotationOverrides := d.snapshotAnnotationOverrides()
+	signatureFields := d.snapshotSignatureFields()
+	addedAttachments := d.addedAttachmentSnapshot()
+	deletedAttachments := d.deletedAttachmentSnapshot()
+
+	return d.saveNativeSessionSnapshot(
+		path,
+		formValueOverrides,
+		formOptionOverrides,
+		outlines,
+		outlinesSet,
+		annotationOverrides,
+		signatureFields,
+		addedAttachments,
+		deletedAttachments,
+	)
+}
+
+func (d *Document) saveNativeSessionSnapshot(
+	path string,
+	formValueOverrides map[string][]string,
+	formOptionOverrides map[string][]string,
+	outlines []*Outline,
+	outlinesSet bool,
+	annotationOverrides map[int][]annotationSnapshot,
+	signatureFields map[string]signatureFieldSnapshot,
+	addedAttachments map[string]sessionAttachmentState,
+	deletedAttachments map[string]bool,
+) error {
 	ctx, err := d.resolveNativeSaveContext()
 	if err != nil {
 		return err
@@ -99,8 +133,6 @@ func (d *Document) SaveWithNativeSessionUpdates(path string) error {
 
 	updates := make(map[entity.Ref]entity.Object)
 
-	formValueOverrides := d.snapshotFormValueOverrides()
-	formOptionOverrides := d.snapshotFormOptionOverrides()
 	formUpdates, err := d.collectNativeFormUpdates(formValueOverrides, formOptionOverrides)
 	if err != nil {
 		return err
@@ -108,12 +140,6 @@ func (d *Document) SaveWithNativeSessionUpdates(path string) error {
 	for ref, obj := range formUpdates {
 		updates[ref] = obj
 	}
-
-	outlines, outlinesSet := d.snapshotNativeOutlines()
-	annotationOverrides := d.snapshotAnnotationOverrides()
-	signatureFields := d.snapshotSignatureFields()
-	addedAttachments := d.addedAttachmentSnapshot()
-	deletedAttachments := d.deletedAttachmentSnapshot()
 
 	allocator := newNativeObjectAllocator(ctx.objectCount)
 	allocator.ObserveRef(ctx.rootRef)
@@ -153,7 +179,7 @@ func (d *Document) SaveWithNativeSessionUpdates(path string) error {
 		return fmt.Errorf("no session updates to persist")
 	}
 
-	out, err := writeNativeIncrementalUpdate(ctx.raw, updates, ctx.rootRef, ctx.prevXRef, ctx.objectCount)
+	out, err := writeNativeIncrementalUpdateWithTrailer(ctx.raw, updates, ctx.rootRef, ctx.prevXRef, ctx.objectCount, ctx.trailer)
 	if err != nil {
 		return err
 	}
@@ -194,6 +220,7 @@ func (d *Document) resolveNativeSaveContext() (*nativeSaveContext, error) {
 		raw:         raw,
 		prevXRef:    prevXRef,
 		rootRef:     rootRef,
+		trailer:     trailer,
 		objectCount: x.GetNumObjects(),
 	}, nil
 }
@@ -629,6 +656,17 @@ func (d *Document) buildNativeOutlineSiblings(
 			dict.Set(entity.Name("A"), actionObj)
 		} else if destObj := nativeDestinationObject(item.Dest, item.PageIndex, pageRefs); destObj != nil {
 			dict.Set(entity.Name("Dest"), destObj)
+		}
+
+		if item.Color != 0 && item.Color != defaultBookmarkColor {
+			r := float64((item.Color>>16)&0xFF) / 255.0
+			g := float64((item.Color>>8)&0xFF) / 255.0
+			b := float64(item.Color&0xFF) / 255.0
+			dict.Set(entity.Name("C"), entity.NewArray(
+				entity.NewReal(r),
+				entity.NewReal(g),
+				entity.NewReal(b),
+			))
 		}
 
 		childRefs, childErr := d.buildNativeOutlineSiblings(item.Children, refs[i], pageRefs, allocator, updates, depth+1)
@@ -1556,7 +1594,19 @@ func writeNativeIncrementalUpdate(
 	prevXRef uint64,
 	objectCount int,
 ) ([]byte, error) {
+	return writeNativeIncrementalUpdateWithTrailer(raw, updates, rootRef, prevXRef, objectCount, nil)
+}
+
+func writeNativeIncrementalUpdateWithTrailer(
+	raw []byte,
+	updates map[entity.Ref]entity.Object,
+	rootRef entity.Ref,
+	prevXRef uint64,
+	objectCount int,
+	prevTrailer *entity.Dict,
+) ([]byte, error) {
 	var out bytes.Buffer
+	out.Grow(len(raw) + 4096)
 	out.Write(raw)
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		out.WriteByte('\n')
@@ -1575,14 +1625,11 @@ func writeNativeIncrementalUpdate(
 
 	entries := make([]xrefEntryUpdate, 0, len(refs))
 	for _, ref := range refs {
-		encoded, err := encodePDFObject(updates[ref])
-		if err != nil {
-			return nil, fmt.Errorf("encode object %d %d: %w", ref.Num(), ref.Gen(), err)
-		}
-
 		offset := out.Len()
 		fmt.Fprintf(&out, "%d %d obj\n", ref.Num(), ref.Gen())
-		out.WriteString(encoded)
+		if err := writePDFObject(&out, updates[ref]); err != nil {
+			return nil, fmt.Errorf("encode object %d %d: %w", ref.Num(), ref.Gen(), err)
+		}
 		out.WriteString("\nendobj\n")
 
 		entries = append(entries, xrefEntryUpdate{
@@ -1605,14 +1652,39 @@ func writeNativeIncrementalUpdate(
 
 	fmt.Fprintf(
 		&out,
-		"trailer\n<< /Size %d /Root %d %d R /Prev %d >>\n",
+		"trailer\n<< /Size %d /Root %d %d R /Prev %d",
 		size,
 		rootRef.Num(),
 		rootRef.Gen(),
 		prevXRef,
 	)
+	writePreservedTrailerEntries(&out, prevTrailer)
+	out.WriteString(" >>\n")
 	fmt.Fprintf(&out, "startxref\n%d\n%%%%EOF\n", xrefOffset)
 	return out.Bytes(), nil
+}
+
+func writePreservedTrailerEntries(out *bytes.Buffer, prevTrailer *entity.Dict) {
+	if prevTrailer == nil {
+		return
+	}
+	for _, key := range []entity.Name{"/Info", "/ID", "/Encrypt"} {
+		rawVal := prevTrailer.GetRaw(key)
+		if rawVal == nil {
+			rawVal = prevTrailer.GetRaw(entity.Name(strings.TrimPrefix(string(key), "/")))
+		}
+		if rawVal == nil {
+			continue
+		}
+		var tmp bytes.Buffer
+		if err := writePDFObject(&tmp, rawVal); err != nil {
+			continue
+		}
+		out.WriteByte(' ')
+		out.WriteString(string(key))
+		out.WriteByte(' ')
+		out.Write(tmp.Bytes())
+	}
 }
 
 func writeXRefSubsections(out *bytes.Buffer, entries []xrefEntryUpdate) {
@@ -1636,75 +1708,91 @@ func writeXRefSubsections(out *bytes.Buffer, entries []xrefEntryUpdate) {
 	}
 }
 
-func encodePDFObject(obj entity.Object) (string, error) {
+func writePDFObject(out *bytes.Buffer, obj entity.Object) error {
 	switch v := obj.(type) {
 	case nil:
-		return "null", nil
+		out.WriteString("null")
+		return nil
 	case *entity.Boolean:
 		if v.Value() {
-			return "true", nil
+			out.WriteString("true")
+		} else {
+			out.WriteString("false")
 		}
-		return "false", nil
+		return nil
 	case *entity.Integer:
-		return fmt.Sprintf("%d", v.Value()), nil
+		fmt.Fprintf(out, "%d", v.Value())
+		return nil
 	case *entity.Real:
-		return fmt.Sprintf("%.6f", v.Value()), nil
+		val := v.Value()
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			val = 0
+		}
+		fmt.Fprintf(out, "%.6f", val)
+		return nil
 	case *entity.String:
-		return encodePDFLiteralString(v.Value()), nil
+		out.WriteString(encodePDFLiteralString(v.Value()))
+		return nil
 	case entity.Name:
-		return encodePDFName(v.Value()), nil
+		out.WriteString(encodePDFName(v.Value()))
+		return nil
 	case entity.Ref:
-		return fmt.Sprintf("%d %d R", v.Num(), v.Gen()), nil
+		fmt.Fprintf(out, "%d %d R", v.Num(), v.Gen())
+		return nil
 	case *entity.Null:
-		return "null", nil
+		out.WriteString("null")
+		return nil
 	case *entity.Array:
-		var b strings.Builder
-		b.WriteByte('[')
+		out.WriteByte('[')
 		for i := 0; i < v.Len(); i++ {
 			if i > 0 {
-				b.WriteByte(' ')
+				out.WriteByte(' ')
 			}
-			item, err := encodePDFObject(v.Get(i))
-			if err != nil {
-				return "", err
+			if err := writePDFObject(out, v.Get(i)); err != nil {
+				return err
 			}
-			b.WriteString(item)
 		}
-		b.WriteByte(']')
-		return b.String(), nil
+		out.WriteByte(']')
+		return nil
 	case *entity.Dict:
 		keys := v.Keys()
 		sort.Slice(keys, func(i, j int) bool {
 			return keys[i].Value() < keys[j].Value()
 		})
 
-		var b strings.Builder
-		b.WriteString("<<")
+		out.WriteString("<<")
 		for _, key := range keys {
-			value := v.GetRaw(key)
-			encodedValue, err := encodePDFObject(value)
-			if err != nil {
-				return "", err
+			out.WriteByte(' ')
+			out.WriteString(encodePDFName(key.Value()))
+			out.WriteByte(' ')
+			if err := writePDFObject(out, v.GetRaw(key)); err != nil {
+				return err
 			}
-			b.WriteByte(' ')
-			b.WriteString(encodePDFName(key.Value()))
-			b.WriteByte(' ')
-			b.WriteString(encodedValue)
 		}
 		if len(keys) > 0 {
-			b.WriteByte(' ')
+			out.WriteByte(' ')
 		}
-		b.WriteString(">>")
-		return b.String(), nil
+		out.WriteString(">>")
+		return nil
 	case *entity.Stream:
-		dictEncoded, err := encodePDFObject(v.Dict())
-		if err != nil {
-			return "", err
+		if err := writePDFObject(out, v.Dict()); err != nil {
+			return err
 		}
-		return fmt.Sprintf("%s\nstream\n%s\nendstream", dictEncoded, string(v.RawBytes())), nil
+		out.WriteString("\nstream\n")
+		out.Write(v.RawBytes())
+		out.WriteString("\nendstream")
+		return nil
 	default:
-		return "", fmt.Errorf("unsupported object type: %T", obj)
+		return fmt.Errorf("unsupported object type: %T", obj)
 	}
+}
+
+func encodePDFObject(obj entity.Object) (string, error) {
+	var b bytes.Buffer
+	if err := writePDFObject(&b, obj); err != nil {
+		return "", err
+	}
+	return b.String(), nil
 }
 
 func encodePDFName(value string) string {

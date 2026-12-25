@@ -32,7 +32,7 @@ func (d *LZWDecoder) SetDecodeParams(params *entity.Dict) {
 	if params == nil {
 		return
 	}
-	if value, ok := objectToInt(params.Get(entity.Name("EarlyChange"))); ok {
+	if value, ok := objectToInt(params.Get(streamNameEarlyChange)); ok {
 		if value == 0 {
 			d.earlyChange = 0
 		} else {

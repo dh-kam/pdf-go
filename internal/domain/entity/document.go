@@ -3,6 +3,7 @@ package entity
 
 import (
 	"io"
+	"sync/atomic"
 
 	"github.com/dh-kam/pdf-go/internal/domain/metadata"
 )
@@ -15,6 +16,7 @@ type Document struct {
 	metadataDict   *Dict // Raw metadata stream dictionary
 	parsedMetadata *metadata.Metadata
 	fileSize       int64
+	cacheID        atomic.Uint64
 }
 
 type catalogRecoveryXRef interface {
@@ -36,9 +38,26 @@ type syntheticCatalogXRef interface {
 
 // NewDocument creates a new Document.
 func NewDocument(xref XRef) *Document {
-	return &Document{
+	d := &Document{
 		xref: xref,
 	}
+	d.cacheID.Store(nextUniqueEntityID())
+	return d
+}
+
+// CacheID returns a process-unique monotonic identifier for this Document.
+func (d *Document) CacheID() uint64 {
+	if d == nil {
+		return 0
+	}
+	if id := d.cacheID.Load(); id != 0 {
+		return id
+	}
+	id := nextUniqueEntityID()
+	if d.cacheID.CompareAndSwap(0, id) {
+		return id
+	}
+	return d.cacheID.Load()
 }
 
 // XRef returns the cross-reference table.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"os"
 	"strings"
@@ -25,10 +26,10 @@ import (
 
 // ConcurrentRenderer implements concurrent page rendering.
 type ConcurrentRenderer struct {
-	pageCache       domaincache.PageCache
+	pageCache       atomic.Pointer[cache.PageCache]
 	pageCacheOnce   sync.Once
 	pageCacheConfig domaincache.CacheConfig
-	formCache       domainrenderer.FormOperatorCache
+	formCache       atomic.Pointer[formOperatorCache]
 	formCacheOnce   sync.Once
 	formCacheSize   int
 	formCacheTTL    time.Duration
@@ -78,8 +79,9 @@ func NewConcurrentRenderer(options RendererOptions) *ConcurrentRenderer {
 	}
 
 	pageCacheConfig := domaincache.CacheConfig{
-		MaxSize: options.CacheSize,
-		TTL:     options.CacheTTL,
+		MaxSize:         options.CacheSize,
+		TTL:             options.CacheTTL,
+		CleanupInterval: -1, // Lazy expiration avoids leaking background cleanup tickers.
 	}
 
 	return &ConcurrentRenderer{
@@ -97,14 +99,15 @@ func (r *ConcurrentRenderer) RenderPage(ctx context.Context, page *entity.Page, 
 
 	// Check cache if enabled
 	var pageCache domaincache.PageCache
+	var cacheKey domaincache.CacheKey
 	if options.EnableCache {
 		pageCache = r.getPageCache()
-		cacheKey := renderCacheKey(page, options)
+		cacheKey = renderCacheKey(page, options)
 		cached, ok := pageCache.Get(ctx, cacheKey)
 		if ok {
-			r.cacheHits.Add(1)
-			r.renderCount.Add(1)
 			if img, ok := cached.(image.Image); ok {
+				r.cacheHits.Add(1)
+				r.renderCount.Add(1)
 				return img, nil
 			}
 		}
@@ -125,7 +128,9 @@ func (r *ConcurrentRenderer) RenderPage(ctx context.Context, page *entity.Page, 
 		if pageCache == nil {
 			pageCache = r.getPageCache()
 		}
-		cacheKey := renderCacheKey(page, options)
+		if cacheKey == nil {
+			cacheKey = renderCacheKey(page, options)
+		}
 		if err := pageCache.Set(ctx, cacheKey, img); err != nil {
 			return nil, fmt.Errorf("cache page %d: %w", page.Index(), err)
 		}
@@ -156,6 +161,9 @@ func normalizeRenderOptions(options domainrenderer.RenderOptions) domainrenderer
 }
 
 func (r *ConcurrentRenderer) renderPageCanvas(ctx context.Context, page *entity.Page, options domainrenderer.RenderOptions) (domaincanvas.Canvas, error) {
+	if page == nil {
+		return nil, fmt.Errorf("render page: page is nil")
+	}
 	pageBox := page.CropBox()
 	xMin := math.Min(pageBox[0], pageBox[2])
 	xMax := math.Max(pageBox[0], pageBox[2])
@@ -211,54 +219,78 @@ func releaseTransientCanvasCachesIfSupported(c domaincanvas.Canvas) {
 
 func (r *ConcurrentRenderer) getPageCache() domaincache.PageCache {
 	r.pageCacheOnce.Do(func() {
-		r.pageCache = cache.NewPageCache(r.pageCacheConfig)
+		r.pageCache.Store(cache.NewPageCache(r.pageCacheConfig))
 	})
-	return r.pageCache
+	return r.pageCache.Load()
+}
+
+// Close releases resources held by the renderer's internal caches.
+func (r *ConcurrentRenderer) Close() error {
+	if r == nil {
+		return nil
+	}
+	var firstErr error
+	if pc := r.pageCache.Load(); pc != nil {
+		if err := pc.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if fc := r.formCache.Load(); fc != nil {
+		if err := fc.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	var _ io.Closer = r
+	return firstErr
+}
+
+type renderPageCacheKey struct {
+	ownerKind uint8 // 0=nil, 1=doc, 2=detached page
+	ownerID   uint64
+	pageIndex int
+	dpiBits   uint64
+	scaleBits uint64
+	mode      string
+	hasBg     bool
+	bgR, bgG  uint32
+	bgB, bgA  uint32
+}
+
+func (k renderPageCacheKey) String() string {
+	return fmt.Sprintf("k%d_%d_p%d_%x_%x_%s_%t_%x_%x_%x_%x",
+		k.ownerKind, k.ownerID, k.pageIndex, k.dpiBits, k.scaleBits, k.mode,
+		k.hasBg, k.bgR, k.bgG, k.bgB, k.bgA)
+}
+
+func (k renderPageCacheKey) Equals(other domaincache.CacheKey) bool {
+	if o, ok := other.(renderPageCacheKey); ok {
+		return k == o
+	}
+	return false
 }
 
 func renderCacheKey(page *entity.Page, options domainrenderer.RenderOptions) domaincache.CacheKey {
-	backgroundKey := renderBackgroundCacheKey(options.BackgroundColor)
-	modeKey := strings.TrimSpace(strings.ToLower(options.ImageSamplingMode))
+	key := renderPageCacheKey{
+		dpiBits:   math.Float64bits(math.Round(options.DPI*1000) / 1000),
+		scaleBits: math.Float64bits(math.Round(options.Scale*1000) / 1000),
+		mode:      strings.TrimSpace(strings.ToLower(options.ImageSamplingMode)),
+	}
+	if options.BackgroundColor != nil {
+		key.hasBg = true
+		key.bgR, key.bgG, key.bgB, key.bgA = options.BackgroundColor.RGBA()
+	}
 	if page == nil {
-		return domaincache.StringKey(fmt.Sprintf(
-			"nil_page_%.3f_%.3f_%s_%s",
-			options.DPI,
-			options.Scale,
-			modeKey,
-			backgroundKey,
-		))
+		return key
 	}
-
+	key.pageIndex = page.Index()
 	if doc := page.Document(); doc != nil {
-		return domaincache.StringKey(fmt.Sprintf(
-			"doc_%p_page_%d_%.3f_%.3f_%s_%s",
-			doc,
-			page.Index(),
-			options.DPI,
-			options.Scale,
-			modeKey,
-			backgroundKey,
-		))
+		key.ownerKind = 1
+		key.ownerID = doc.CacheID()
+		return key
 	}
-
-	// Fallback for test pages detached from documents.
-	return domaincache.StringKey(fmt.Sprintf(
-		"page_%p_page_%d_%.3f_%.3f_%s_%s",
-		page,
-		page.Index(),
-		options.DPI,
-		options.Scale,
-		modeKey,
-		backgroundKey,
-	))
-}
-
-func renderBackgroundCacheKey(c color.Color) string {
-	if c == nil {
-		return "nil"
-	}
-	r, g, b, a := c.RGBA()
-	return fmt.Sprintf("%04x%04x%04x%04x", r, g, b, a)
+	key.ownerKind = 2
+	key.ownerID = page.CacheID()
+	return key
 }
 
 func pointsToPixels(points, dpi, scale float64) int {
@@ -560,7 +592,7 @@ func (r *ConcurrentRenderer) RenderToCanvas(ctx context.Context, page *entity.Pa
 // Stats returns rendering statistics.
 func (r *ConcurrentRenderer) Stats() RendererStats {
 	formStats := formOperatorCacheStats{}
-	if fc, ok := r.formCache.(*formOperatorCache); ok {
+	if fc := r.formCache.Load(); fc != nil {
 		formStats = fc.Stats()
 	}
 
@@ -644,9 +676,9 @@ func (r *ConcurrentRenderer) resolveFormCacheForOptions(opts domainrenderer.Rend
 		return nil
 	}
 	r.formCacheOnce.Do(func() {
-		r.formCache = newFormOperatorCache(r.formCacheSize, r.formCacheTTL)
+		r.formCache.Store(newFormOperatorCache(r.formCacheSize, r.formCacheTTL))
 	})
-	return r.formCache
+	return r.formCache.Load()
 }
 
 func defaultFormCacheSize(pageCacheSize int) int {

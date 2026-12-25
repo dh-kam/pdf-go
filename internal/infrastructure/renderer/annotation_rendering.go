@@ -50,11 +50,11 @@ func (r *ConcurrentRenderer) renderPageAnnotations(ctx context.Context, page *en
 			return ctx.Err()
 		default:
 		}
-		if annot == nil || !annotationIsVisible(annot) {
+		if annot == nil {
 			continue
 		}
 		dict := annot.Dict()
-		if dict == nil {
+		if dict == nil || !annotationIsVisible(annot) {
 			continue
 		}
 		annotType := annot.Type().Value()
@@ -110,6 +110,9 @@ func (r *ConcurrentRenderer) renderPageAnnotations(ctx context.Context, page *en
 }
 
 func annotationIsVisible(annot *entity.Annotation) bool {
+	if annot == nil || annot.Dict() == nil {
+		return false
+	}
 	flags := annotationInteger(annot.Dict().Get(entity.Name("F")))
 	return flags&annotationFlagHidden == 0 && flags&annotationFlagNoView == 0
 }
@@ -234,12 +237,21 @@ func renderTextMarkupAnnotation(page *entity.Page, c domaincanvas.Canvas, initia
 		for _, quad := range quads {
 			x1 := quad.x1
 			y3 := quad.y3
+			if math.IsNaN(x1) || math.IsInf(x1, 0) || math.IsNaN(quad.x2) || math.IsInf(quad.x2, 0) ||
+				math.IsNaN(y3) || math.IsInf(y3, 0) || math.IsNaN(quad.y1) || math.IsInf(quad.y1, 0) {
+				continue
+			}
 			h6 := (quad.y1 - y3) / 6.0
 			fmt.Fprintf(&b, "%.2f %.2f m\n", x1, y3+h6)
 			down := false
-			for {
+			const maxSquigglySteps = 10000
+			for step := 0; step < maxSquigglySteps; step++ {
 				down = !down
-				x1 += 2
+				nextX := x1 + 2
+				if nextX == x1 {
+					break
+				}
+				x1 = nextX
 				y := y3 + h6
 				if down {
 					y = y3
@@ -467,6 +479,7 @@ func renderLinkAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]f
 	// lineTo(xMin,yMax), closePath, stroke) without width/2 inset and without
 	// formatting coordinates through a text content stream round-trip.
 	evaluator := domainrenderer.NewEvaluator(page.Document().XRef())
+	evaluator.SetOperatorRecording(false)
 	evaluator.SetCanvas(c)
 	evaluator.SetInitialTransform(initial)
 	evaluator.ExecuteOperators([]domainrenderer.Operator{
@@ -870,7 +883,13 @@ func annotationWidgetTextValue(page *entity.Page, dict *entity.Dict) (string, bo
 }
 
 func annotationInheritedObject(page *entity.Page, dict *entity.Dict, key entity.Name) entity.Object {
-	for current := dict; current != nil; {
+	const maxParentChainDepth = 64
+	visited := make(map[*entity.Dict]struct{}, 4)
+	for current, depth := dict, 0; current != nil && depth < maxParentChainDepth; depth++ {
+		if _, seen := visited[current]; seen {
+			break
+		}
+		visited[current] = struct{}{}
 		if obj := current.GetRaw(key); obj != nil {
 			return resolveAnnotationObject(page, obj)
 		}
@@ -1097,6 +1116,7 @@ func renderAnnotationAppearanceStream(page *entity.Page, c domaincanvas.Canvas, 
 	cloned.SetDict(clonedDict)
 
 	evaluator := domainrenderer.NewEvaluator(page.Document().XRef())
+	evaluator.SetOperatorRecording(false)
 	evaluator.SetCanvas(c)
 	evaluator.SetInitialTransform(initial)
 	if err := evaluator.EvaluateFormXObject(cloned, entity.Name("AnnotAP")); err != nil {

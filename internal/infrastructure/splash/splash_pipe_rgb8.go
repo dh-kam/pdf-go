@@ -185,4 +185,3 @@ func pipeRunAARGB8NoPat(p *pipe) {
 	p.destOff += 3
 	p.x++
 }
-

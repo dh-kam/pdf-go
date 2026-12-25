@@ -62,6 +62,11 @@ func (p *Parser) parseBaseAnnotation(dict map[string]interface{}, rect image.Rec
 	annot := NewBaseAnnotation(annotType, rect)
 
 	// Optional fields
+	p.populateBaseAnnotation(dict, annot)
+	return annot, nil
+}
+
+func (p *Parser) populateBaseAnnotation(dict map[string]interface{}, annot *BaseAnnotation) {
 	if contents, ok := dict["Contents"].(string); ok {
 		annot.SetContents(contents)
 	}
@@ -70,7 +75,7 @@ func (p *Parser) parseBaseAnnotation(dict map[string]interface{}, rect image.Rec
 		annot.SetName(name)
 	}
 
-	if flags, ok := dict["F"].(float64); ok {
+	if flags, ok := numberAsFloat64(dict["F"]); ok {
 		annot.SetFlags(ParseFlags(int(flags)))
 	}
 
@@ -87,26 +92,12 @@ func (p *Parser) parseBaseAnnotation(dict map[string]interface{}, rect image.Rec
 			annot.SetAppearance(appearance)
 		}
 	}
-
-	return annot, nil
 }
 
 // parseLinkAnnotation parses a link annotation.
 func (p *Parser) parseLinkAnnotation(dict map[string]interface{}, rect image.Rectangle) (domainannotation.Annotation, error) {
 	annot := NewLinkAnnotation(rect)
-
-	// Parse base annotation fields
-	baseAnnot, err := p.parseBaseAnnotation(dict, rect, domainannotation.TypeLink)
-	if err != nil {
-		return nil, err
-	}
-
-	// Copy base fields
-	annot.SetContents(baseAnnot.Contents())
-	annot.SetFlags(baseAnnot.Flags())
-	annot.SetName(baseAnnot.Name())
-	annot.SetModified(baseAnnot.Modified())
-	annot.SetAppearance(baseAnnot.Appearance())
+	p.populateBaseAnnotation(dict, annot.BaseAnnotation)
 
 	// Link-specific fields
 	if h, ok := dict["H"].(string); ok {
@@ -131,19 +122,7 @@ func (p *Parser) parseLinkAnnotation(dict map[string]interface{}, rect image.Rec
 // parseTextAnnotation parses a text annotation.
 func (p *Parser) parseTextAnnotation(dict map[string]interface{}, rect image.Rectangle) (domainannotation.Annotation, error) {
 	annot := NewTextAnnotation(rect)
-
-	// Parse base annotation fields
-	baseAnnot, err := p.parseBaseAnnotation(dict, rect, domainannotation.TypeText)
-	if err != nil {
-		return nil, err
-	}
-
-	// Copy base fields
-	annot.SetContents(baseAnnot.Contents())
-	annot.SetFlags(baseAnnot.Flags())
-	annot.SetName(baseAnnot.Name())
-	annot.SetModified(baseAnnot.Modified())
-	annot.SetAppearance(baseAnnot.Appearance())
+	p.populateBaseAnnotation(dict, annot.BaseAnnotation)
 
 	// Text-specific fields
 	if open, ok := dict["Open"].(bool); ok {
@@ -168,19 +147,7 @@ func (p *Parser) parseTextAnnotation(dict map[string]interface{}, rect image.Rec
 // parseWidgetAnnotation parses a widget annotation.
 func (p *Parser) parseWidgetAnnotation(dict map[string]interface{}, rect image.Rectangle) (domainannotation.Annotation, error) {
 	annot := NewWidgetAnnotation(rect)
-
-	// Parse base annotation fields
-	baseAnnot, err := p.parseBaseAnnotation(dict, rect, domainannotation.TypeWidget)
-	if err != nil {
-		return nil, err
-	}
-
-	// Copy base fields
-	annot.SetContents(baseAnnot.Contents())
-	annot.SetFlags(baseAnnot.Flags())
-	annot.SetName(baseAnnot.Name())
-	annot.SetModified(baseAnnot.Modified())
-	annot.SetAppearance(baseAnnot.Appearance())
+	p.populateBaseAnnotation(dict, annot.BaseAnnotation)
 
 	// Widget-specific fields
 	if fieldType, ok := dict["FT"].(string); ok {

@@ -3,7 +3,6 @@
 package canvas
 
 import (
-	"fmt"
 	"image"
 	"image/color"
 
@@ -53,13 +52,28 @@ func (c *ImageCanvas) renderPathEvenOddFromSegments(segments []lineSegment, fill
 	}
 
 	tmpImg := image.NewRGBA(image.Rect(minX, minY, maxX, maxY))
-
+	xs := make([]float64, 0, 16)
 	for y := minY; y < maxY; y++ {
-		py := float64(y) + 0.5
-		for x := minX; x < maxX; x++ {
-			px := float64(x) + 0.5
-			if pointInPathEvenOdd(px, py, segments) {
-				tmpImg.SetRGBA(x, y, fillColor)
+		xs = scanlineEvenOddCrossings(float64(y)+0.5, segments, xs[:0])
+		if len(xs) < 2 {
+			continue
+		}
+		dstRow := tmpImg.Pix[(y-minY)*tmpImg.Stride:]
+		for i := 0; i+1 < len(xs); i += 2 {
+			xStart := int(math.Ceil(xs[i] - 0.5))
+			xEnd := int(math.Ceil(xs[i+1] - 0.5))
+			if xStart < minX {
+				xStart = minX
+			}
+			if xEnd > maxX {
+				xEnd = maxX
+			}
+			for x := xStart; x < xEnd; x++ {
+				di := (x - minX) * 4
+				dstRow[di] = fillColor.R
+				dstRow[di+1] = fillColor.G
+				dstRow[di+2] = fillColor.B
+				dstRow[di+3] = fillColor.A
 			}
 		}
 	}
@@ -79,11 +93,24 @@ func (c *ImageCanvas) createPathMask(commands []graphics.PathCommand, bounds ima
 		}
 
 		mask := image.NewAlpha(bounds)
+		xs := make([]float64, 0, 16)
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			py := float64(y) + 0.5
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if pointInPathEvenOdd(float64(x)+0.5, py, segments) {
-					mask.Set(x, y, color.Alpha{A: 255})
+			xs = scanlineEvenOddCrossings(float64(y)+0.5, segments, xs[:0])
+			if len(xs) < 2 {
+				continue
+			}
+			dstRow := mask.Pix[(y-bounds.Min.Y)*mask.Stride:]
+			for i := 0; i+1 < len(xs); i += 2 {
+				xStart := int(math.Ceil(xs[i] - 0.5))
+				xEnd := int(math.Ceil(xs[i+1] - 0.5))
+				if xStart < bounds.Min.X {
+					xStart = bounds.Min.X
+				}
+				if xEnd > bounds.Max.X {
+					xEnd = bounds.Max.X
+				}
+				for x := xStart; x < xEnd; x++ {
+					dstRow[x-bounds.Min.X] = 255
 				}
 			}
 		}
@@ -99,13 +126,27 @@ func (c *ImageCanvas) createPathMask(commands []graphics.PathCommand, bounds ima
 	return mask
 }
 
-func colorToHex(value color.Color) string {
-	if value == nil {
-		return ""
+func scanlineEvenOddCrossings(py float64, segments []lineSegment, dst []float64) []float64 {
+	for _, seg := range segments {
+		y1 := seg.y1
+		y2 := seg.y2
+		if (y1 > py) == (y2 > py) {
+			continue
+		}
+		xIntersect := seg.x1 + (py-y1)*(seg.x2-seg.x1)/(y2-y1)
+		dst = append(dst, xIntersect)
 	}
-
-	rgba := colorToRGBA(value)
-	return fmt.Sprintf("%02X%02X%02X", rgba.R, rgba.G, rgba.B)
+	// Insertion sort (tiny per-row crossing count)
+	for i := 1; i < len(dst); i++ {
+		v := dst[i]
+		j := i - 1
+		for j >= 0 && dst[j] > v {
+			dst[j+1] = dst[j]
+			j--
+		}
+		dst[j+1] = v
+	}
+	return dst
 }
 
 func (c *ImageCanvas) buildTransformedPathSegmentsWithTolerance(commands []graphics.PathCommand, tolerance float64) []lineSegment {
@@ -195,9 +236,15 @@ func (c *ImageCanvas) buildTransformedPathSegments(commands []graphics.PathComma
 // P0=(x0,y0), P1=(c1x,c1y), P2=(c2x,c2y), P3=(x3,y3) to segs, using
 // recursive midpoint subdivision until the curve is flat enough.
 // tolerance is the maximum allowed pixel deviation from a straight line.
-// depth is used to cap recursion (max ~50 levels handles any practical curve).
+// depth is capped at 16 (max 65,536 segments per curve) to prevent exponential OOM.
 func flattenCubicBezier(segs []lineSegment, x0, y0, c1x, c1y, c2x, c2y, x3, y3, tolerance float64, depth int) []lineSegment {
-	if depth > 50 {
+	if math.IsNaN(x0) || math.IsInf(x0, 0) || math.IsNaN(y0) || math.IsInf(y0, 0) ||
+		math.IsNaN(c1x) || math.IsInf(c1x, 0) || math.IsNaN(c1y) || math.IsInf(c1y, 0) ||
+		math.IsNaN(c2x) || math.IsInf(c2x, 0) || math.IsNaN(c2y) || math.IsInf(c2y, 0) ||
+		math.IsNaN(x3) || math.IsInf(x3, 0) || math.IsNaN(y3) || math.IsInf(y3, 0) {
+		return segs
+	}
+	if depth >= 16 {
 		segs = append(segs, lineSegment{x1: x0, y1: y0, x2: x3, y2: y3})
 		return segs
 	}

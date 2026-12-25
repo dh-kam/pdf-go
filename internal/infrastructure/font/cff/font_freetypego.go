@@ -8,10 +8,23 @@ import (
 	"github.com/dh-kam/pdf-go/internal/infrastructure/font/freetype"
 )
 
+func (f *Font) freeTypeFace() *freetype.FaceHandle {
+	if f == nil || len(f.data) == 0 {
+		return nil
+	}
+	f.ftFaceOnce.Do(func() {
+		f.ftFace = freetype.OpenFace(f.data)
+	})
+	return f.ftFace
+}
+
 // GlyphIDByName maps an Adobe glyph name through the pure Go FreeType adapter when possible.
 func (f *Font) GlyphIDByName(name string) (uint32, bool) {
 	if !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
 		return 0, false
+	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.GlyphIndexByName(name)
 	}
 	return freetype.GetGlyphIndexByName(f.data, name)
 }
@@ -50,7 +63,11 @@ func (f *Font) CharCodeToGlyph(code uint32) (uint32, error) {
 		return code, nil
 	}
 	if freeTypeGoAdapterEnabled() && len(f.data) > 0 && freetype.IsAvailable() {
-		if idx, ok := freetype.GetGlyphIndexByCharCode(f.data, code); ok {
+		if face := f.freeTypeFace(); face != nil {
+			if idx, ok := face.GlyphIndexByCharCode(code); ok {
+				return idx, nil
+			}
+		} else if idx, ok := freetype.GetGlyphIndexByCharCode(f.data, code); ok {
 			return idx, nil
 		}
 	}
@@ -73,6 +90,9 @@ func (f *Font) RenderGlyphBitmap(glyph uint32, sizePt float64, dpi int) ([]byte,
 	if !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("cff: pure Go FreeType adapter not available")
 	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndex(glyph, sizePt, dpi)
+	}
 	return freetype.RenderGlyphBitmapByIndex(f.data, glyph, sizePt, dpi)
 }
 
@@ -80,6 +100,9 @@ func (f *Font) RenderGlyphBitmap(glyph uint32, sizePt float64, dpi int) ([]byte,
 func (f *Font) RenderGlyphBitmapPhased(glyph uint32, sizePt float64, dpi int, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
 	if !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("cff: pure Go FreeType adapter not available for phased rendering")
+	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndexPhased(glyph, sizePt, dpi, phaseX, phaseY)
 	}
 	return freetype.RenderGlyphBitmapByIndexPhased(f.data, glyph, sizePt, dpi, phaseX, phaseY)
 }
@@ -89,6 +112,9 @@ func (f *Font) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, 
 	if !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("cff: pure Go FreeType adapter not available for transformed rendering")
 	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndexTransformedPhased(glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
+	}
 	return freetype.RenderGlyphBitmapByIndexTransformedPhased(f.data, glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
 }
 
@@ -96,6 +122,9 @@ func (f *Font) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, 
 func (f *Font) RenderGlyphBitmapMatrixPhased(glyph uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
 	if !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("cff: pure Go FreeType adapter not available for matrix rendering")
+	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndexMatrixPhased(glyph, sizePt, matrix, phaseX, phaseY)
 	}
 	return freetype.RenderGlyphBitmapByIndexMatrixPhased(f.data, glyph, sizePt, matrix, phaseX, phaseY)
 }

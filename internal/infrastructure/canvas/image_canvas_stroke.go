@@ -562,26 +562,31 @@ func (c *ImageCanvas) applyDashPattern(segments []lineSegment) []lineSegment {
 		}
 	}
 
+	const maxDashedSegments = 1 << 20
 	dashed := make([]lineSegment, 0, len(segments))
 	for _, segment := range segments {
 		length := segment.length()
-		if length <= 1e-9 {
+		if math.IsNaN(length) || math.IsInf(length, 0) || length <= 1e-9 {
 			continue
 		}
 
 		consumed := 0.0
-		for consumed < length-1e-9 {
+		for consumed < length-1e-9 && len(dashed) < maxDashedSegments {
 			if remaining <= 1e-9 {
 				advance()
 				continue
 			}
 			step := math.Min(remaining, length-consumed)
+			nextConsumed := consumed + step
+			if nextConsumed <= consumed {
+				break
+			}
 			if draw && step > 1e-9 {
 				startT := consumed / length
-				endT := (consumed + step) / length
+				endT := nextConsumed / length
 				dashed = append(dashed, segment.slice(startT, endT))
 			}
-			consumed += step
+			consumed = nextConsumed
 			remaining -= step
 			if remaining <= 1e-9 {
 				advance()
@@ -598,14 +603,21 @@ func (c *ImageCanvas) effectiveDashPattern() ([]float64, float64, bool) {
 	}
 
 	scale := c.effectiveStrokeScale()
-	if scale <= 0 {
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
 		scale = 1
 	}
 
 	pattern := make([]float64, 0, len(c.dashPattern)*2)
 	total := 0.0
+	maxEntry := 0.0
 	for _, entry := range c.dashPattern {
+		if math.IsNaN(entry) || math.IsInf(entry, 0) {
+			return nil, 0, false
+		}
 		length := math.Abs(entry) * scale
+		if length > maxEntry {
+			maxEntry = length
+		}
 		pattern = append(pattern, length)
 		total += length
 	}
@@ -614,16 +626,13 @@ func (c *ImageCanvas) effectiveDashPattern() ([]float64, float64, bool) {
 		pattern = append(pattern, dup...)
 		total *= 2
 	}
-	if total <= 1e-9 {
+	if total <= 1e-9 || maxEntry <= 1e-9 || math.IsInf(total, 0) {
 		return nil, 0, false
 	}
 
-	phase := math.Mod(math.Abs(c.dashPhase)*scale, total)
+	phase := 0.0
+	if !math.IsNaN(c.dashPhase) && !math.IsInf(c.dashPhase, 0) {
+		phase = math.Mod(math.Abs(c.dashPhase)*scale, total)
+	}
 	return pattern, phase, true
-}
-
-// snapToHalfInt snaps v to the nearest half-integer (pixel center).
-// E.g. 75.169 → 75.5, 74.3 → 74.5, 75.8 → 75.5 (or 76.5 if > 75.75...)
-func snapToHalfInt(v float64) float64 {
-	return math.Floor(v) + 0.5
 }

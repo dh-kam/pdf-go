@@ -23,19 +23,19 @@ func TestCMapGuardsUint32WraparoundAndRangeOOM(t *testing.T) {
 
 	// 3. Binary Format 12 wraparound bomb (start=0, end=0xFFFFFFFF)
 	f12 := make([]byte, 12+12)
-	binary.BigEndian.PutUint32(f12[0:4], 0)    // reserved
-	binary.BigEndian.PutUint32(f12[4:8], 24)   // length
-	binary.BigEndian.PutUint32(f12[8:12], 0)   // language
+	binary.BigEndian.PutUint32(f12[0:4], 0)  // reserved
+	binary.BigEndian.PutUint32(f12[4:8], 24) // length
+	binary.BigEndian.PutUint32(f12[8:12], 0) // language
 	// Note: parseFormat12 expects pos at reserved after format uint16; build header accordingly:
 	f12 = make([]byte, 12+12)
 	// parseFormat12 reads: skip 4 (2 reserved + 2? no, 4 reserved), length(4), language(4), numGroups(4) -> 16 bytes header + 12 bytes group
 	f12 = make([]byte, 16+12)
-	binary.BigEndian.PutUint32(f12[4:8], 28)   // length
-	binary.BigEndian.PutUint32(f12[8:12], 0)   // language
-	binary.BigEndian.PutUint32(f12[12:16], 1)  // numGroups
-	binary.BigEndian.PutUint32(f12[16:20], 0)  // startCharCode
+	binary.BigEndian.PutUint32(f12[4:8], 28)           // length
+	binary.BigEndian.PutUint32(f12[8:12], 0)           // language
+	binary.BigEndian.PutUint32(f12[12:16], 1)          // numGroups
+	binary.BigEndian.PutUint32(f12[16:20], 0)          // startCharCode
 	binary.BigEndian.PutUint32(f12[20:24], 0xFFFFFFFF) // endCharCode
-	binary.BigEndian.PutUint32(f12[24:28], 1)  // startGlyphID
+	binary.BigEndian.PutUint32(f12[24:28], 1)          // startGlyphID
 
 	bp := NewBinaryParser(f12)
 	cmapObj := &BaseCMap{cidMapping: make(map[uint32]uint32)}

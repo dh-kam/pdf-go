@@ -51,11 +51,19 @@ func (c *splashCanvas) Image() image.Image {
 				_ = alphaRow[w-1]
 				x, si, di := 0, 0, 0
 				for x+8 <= w {
-					if binary.LittleEndian.Uint64(alphaRow[x:x+8]) == 0 {
+					aw := binary.LittleEndian.Uint64(alphaRow[x : x+8])
+					if aw == 0 {
 						binary.LittleEndian.PutUint64(dstRow[di:di+8], white8)
 						binary.LittleEndian.PutUint64(dstRow[di+8:di+16], white8)
 						binary.LittleEndian.PutUint64(dstRow[di+16:di+24], white8)
 						binary.LittleEndian.PutUint64(dstRow[di+24:di+32], white8)
+						x += 8
+						si += 24
+						di += 32
+						continue
+					}
+					if aw == white8 {
+						packRGB8ToOpaqueRGBA8(dstRow[di:di+32], srcRow[si:si+24])
 						x += 8
 						si += 24
 						di += 32
@@ -117,12 +125,19 @@ func (c *splashCanvas) Image() image.Image {
 				dstRow := dst[y*dstStride : y*dstStride+w*4]
 				_ = srcRow[w*3-1]
 				_ = dstRow[w*4-1]
-				si, di := 0, 0
-				for x := 0; x < w; x++ {
+				x, si, di := 0, 0, 0
+				for x+8 <= w {
+					packRGB8ToOpaqueRGBA8(dstRow[di:di+32], srcRow[si:si+24])
+					x += 8
+					si += 24
+					di += 32
+				}
+				for x < w {
 					dstRow[di+0] = srcRow[si+0]
 					dstRow[di+1] = srcRow[si+1]
 					dstRow[di+2] = srcRow[si+2]
 					dstRow[di+3] = 255
+					x++
 					si += 3
 					di += 4
 				}
@@ -366,9 +381,208 @@ func min3Int(a, b, c int) int {
 
 // Reset clears the in-progress path (SplashPath::reset, SplashPath.h).
 func (c *splashCanvas) Reset() {
-	c.path = xpath.NewPath()
+	if c.path != nil {
+		c.path.Reset()
+	} else {
+		c.path = xpath.NewPath()
+	}
 	c.hasCur = false
 }
 
+// packRGB8ToOpaqueRGBA8 expands 8 packed RGB8 pixels (24 bytes) into 8 opaque
+// RGBA pixels (32 bytes) using four 64-bit stores.
+func packRGB8ToOpaqueRGBA8(dst, src []byte) {
+	_ = src[23]
+	_ = dst[31]
+	const alphaMask = uint64(0xFF000000FF000000)
+	w0 := uint64(src[0]) | uint64(src[1])<<8 | uint64(src[2])<<16 |
+		uint64(src[3])<<32 | uint64(src[4])<<40 | uint64(src[5])<<48 | alphaMask
+	w1 := uint64(src[6]) | uint64(src[7])<<8 | uint64(src[8])<<16 |
+		uint64(src[9])<<32 | uint64(src[10])<<40 | uint64(src[11])<<48 | alphaMask
+	w2 := uint64(src[12]) | uint64(src[13])<<8 | uint64(src[14])<<16 |
+		uint64(src[15])<<32 | uint64(src[16])<<40 | uint64(src[17])<<48 | alphaMask
+	w3 := uint64(src[18]) | uint64(src[19])<<8 | uint64(src[20])<<16 |
+		uint64(src[21])<<32 | uint64(src[22])<<40 | uint64(src[23])<<48 | alphaMask
+	binary.LittleEndian.PutUint64(dst[0:8], w0)
+	binary.LittleEndian.PutUint64(dst[8:16], w1)
+	binary.LittleEndian.PutUint64(dst[16:24], w2)
+	binary.LittleEndian.PutUint64(dst[24:32], w3)
+}
+
+// RGB8Scanline copies one composited RGB8 scanline directly into dst without
+// allocating an intermediate *image.RGBA buffer (consumed by pdfrender's
+// streaming canonical PNG encoder).
+func (c *splashCanvas) RGB8Scanline(y int, dst []byte) bool {
+	if c == nil || c.s == nil || c.s.bitmap == nil {
+		return false
+	}
+	bm := c.s.bitmap
+	w := bm.width
+	h := bm.height
+	if y < 0 || y >= h || w <= 0 || len(dst) < w*3 {
+		return false
+	}
+	src := bm.Data()
+	if len(src) == 0 {
+		return false
+	}
+	rs := bm.rowSize
+	if rs == 0 {
+		rs = w * bytesPerPixel(bm.mode)
+	}
+	out := dst[:w*3]
+	switch bm.mode {
+	case ModeRGB8:
+		srcRow := src[y*rs : y*rs+w*3]
+		alpha := bm.Alpha()
+		if !usePopplerTransparentPageAlpha() || len(alpha) < w*h {
+			copy(out, srcRow)
+			return true
+		}
+		alphaRow := alpha[y*w : y*w+w]
+		_ = srcRow[w*3-1]
+		_ = out[w*3-1]
+		_ = alphaRow[w-1]
+		const allOpaque = uint64(0xFFFFFFFFFFFFFFFF)
+		x, off := 0, 0
+		for x+8 <= w {
+			aw := binary.LittleEndian.Uint64(alphaRow[x : x+8])
+			if aw == 0 {
+				binary.LittleEndian.PutUint64(out[off:off+8], allOpaque)
+				binary.LittleEndian.PutUint64(out[off+8:off+16], allOpaque)
+				binary.LittleEndian.PutUint64(out[off+16:off+24], allOpaque)
+				x += 8
+				off += 24
+				continue
+			}
+			if aw == allOpaque {
+				copy(out[off:off+24], srcRow[off:off+24])
+				x += 8
+				off += 24
+				continue
+			}
+			for k := 0; k < 8; k++ {
+				a := alphaRow[x]
+				if a == 0 {
+					out[off+0] = 255
+					out[off+1] = 255
+					out[off+2] = 255
+				} else if a == 255 {
+					out[off+0] = srcRow[off+0]
+					out[off+1] = srcRow[off+1]
+					out[off+2] = srcRow[off+2]
+				} else {
+					ai := int(a)
+					invA255 := (255 - ai) * 255
+					out[off+0] = byte(Div255(invA255 + ai*int(srcRow[off+0])))
+					out[off+1] = byte(Div255(invA255 + ai*int(srcRow[off+1])))
+					out[off+2] = byte(Div255(invA255 + ai*int(srcRow[off+2])))
+				}
+				x++
+				off += 3
+			}
+		}
+		for x < w {
+			a := alphaRow[x]
+			if a == 0 {
+				out[off+0] = 255
+				out[off+1] = 255
+				out[off+2] = 255
+			} else if a == 255 {
+				out[off+0] = srcRow[off+0]
+				out[off+1] = srcRow[off+1]
+				out[off+2] = srcRow[off+2]
+			} else {
+				ai := int(a)
+				invA255 := (255 - ai) * 255
+				out[off+0] = byte(Div255(invA255 + ai*int(srcRow[off+0])))
+				out[off+1] = byte(Div255(invA255 + ai*int(srcRow[off+1])))
+				out[off+2] = byte(Div255(invA255 + ai*int(srcRow[off+2])))
+			}
+			x++
+			off += 3
+		}
+		return true
+	case ModeMono8:
+		srcRow := src[y*rs : y*rs+w]
+		alpha := bm.Alpha()
+		compositePaper := usePopplerTransparentPageAlpha() && len(alpha) >= w*h
+		off := 0
+		if compositePaper {
+			alphaRow := alpha[y*w : y*w+w]
+			for x := 0; x < w; x++ {
+				a := alphaRow[x]
+				var v byte
+				if a == 0 {
+					v = 255
+				} else if a == 255 {
+					v = srcRow[x]
+				} else {
+					ai := int(a)
+					v = byte(Div255((255-ai)*255 + ai*int(srcRow[x])))
+				}
+				out[off+0] = v
+				out[off+1] = v
+				out[off+2] = v
+				off += 3
+			}
+		} else {
+			for x := 0; x < w; x++ {
+				v := srcRow[x]
+				out[off+0] = v
+				out[off+1] = v
+				out[off+2] = v
+				off += 3
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// ReleaseTransientCaches clears per-page caches after evaluation finishes while
+// keeping the rendered bitmap intact for Image() / RGB8Scanline().
+func (c *splashCanvas) ReleaseTransientCaches() {
+	if c == nil {
+		return
+	}
+	if c.glyphCache != nil {
+		releaseGlyphCache(c.glyphCache)
+		c.glyphCache = nil
+	}
+	c.lastFillPathForClip = nil
+	c.textClipPath = nil
+	c.pendingFillTilingPattern = nil
+	c.pendingFillShadingPattern = nil
+	if c.s != nil && c.s.pooledAABuf && c.s.aaBuf != nil {
+		releaseGroupBuf(c.s.aaBuf)
+		c.s.aaBuf = nil
+		c.s.pooledAABuf = false
+	}
+}
+
+// Release returns pooled page bitmap buffers to Splash's bounded buffer pool.
+// Callers must invoke Release only after finishing all Image()/RGB8Scanline() reads.
+func (c *splashCanvas) Release() {
+	if c == nil {
+		return
+	}
+	c.ReleaseTransientCaches()
+	if c.s != nil && c.pooledBitmap && c.s.bitmap != nil {
+		releaseTransientGroupBitmap(c.s.bitmap)
+		c.s.bitmap = nil
+		c.pooledBitmap = false
+	}
+}
+
 // TrimMemoryPools drops released Splash bitmap buffers retained for reuse.
-func TrimMemoryPools() {}
+func TrimMemoryPools() {
+	for i := range transientGroupBufPools {
+		for transientGroupBufPools[i].Get() != nil {
+		}
+	}
+	for glyphCachePool.Get() != nil {
+	}
+	xpath.TrimMemoryPools()
+}

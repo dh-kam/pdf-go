@@ -309,19 +309,14 @@ func parseBookmarkColorString(value string) int {
 	}
 
 	if strings.HasPrefix(colorText, "#") {
-		if len(colorText) == 7 {
-			if parsed, err := strconv.ParseInt(colorText[1:], 16, 32); err == nil {
-				return normalizeBookmarkColor(int(parsed))
-			}
-		}
-		if len(colorText) == 9 {
-			if parsed, err := strconv.ParseInt(colorText[1:], 16, 32); err == nil {
+		if len(colorText) == 7 || len(colorText) == 9 {
+			if parsed, err := strconv.ParseUint(colorText[1:], 16, 64); err == nil {
 				return normalizeBookmarkColor(int(parsed))
 			}
 		}
 	}
 
-	if parsed, err := strconv.ParseInt(colorText, 0, 32); err == nil {
+	if parsed, err := strconv.ParseUint(colorText, 0, 64); err == nil {
 		return normalizeBookmarkColor(int(parsed))
 	}
 

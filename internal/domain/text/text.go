@@ -5,6 +5,7 @@ package text
 
 import (
 	"image"
+	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
@@ -36,11 +37,22 @@ func (l *TextLayer) GetItems() []TextItem {
 
 // Text returns the concatenated text of all items.
 func (l *TextLayer) Text() string {
-	var result string
-	for _, item := range l.Items {
-		result += item.Text
+	if len(l.Items) == 0 {
+		return ""
 	}
-	return result
+	if len(l.Items) == 1 {
+		return l.Items[0].Text
+	}
+	total := 0
+	for _, item := range l.Items {
+		total += len(item.Text)
+	}
+	var sb strings.Builder
+	sb.Grow(total)
+	for _, item := range l.Items {
+		sb.WriteString(item.Text)
+	}
+	return sb.String()
 }
 
 // Extractor extracts text from PDF pages.

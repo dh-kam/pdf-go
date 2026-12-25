@@ -383,25 +383,43 @@ func (l *AnnotationList) GetByType(typ annotation.AnnotationType) []annotation.A
 	return result
 }
 
+func numberAsFloat64(v interface{}) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
 // ParseRect parses a rectangle from an array of 4 numbers.
 func ParseRect(arr []interface{}) (image.Rectangle, error) {
 	if len(arr) < 4 {
 		return image.Rectangle{}, domainerrors.Invalid("annotation_rect", fmt.Errorf("rectangle must have 4 elements"))
 	}
 
-	var x1, y1, x2, y2 float64
-	var ok bool
-
-	if x1, ok = arr[0].(float64); !ok {
+	x1, ok := numberAsFloat64(arr[0])
+	if !ok {
 		return image.Rectangle{}, domainerrors.Invalid("annotation_rect", fmt.Errorf("invalid x1 coordinate"))
 	}
-	if y1, ok = arr[1].(float64); !ok {
+	y1, ok := numberAsFloat64(arr[1])
+	if !ok {
 		return image.Rectangle{}, domainerrors.Invalid("annotation_rect", fmt.Errorf("invalid y1 coordinate"))
 	}
-	if x2, ok = arr[2].(float64); !ok {
+	x2, ok := numberAsFloat64(arr[2])
+	if !ok {
 		return image.Rectangle{}, domainerrors.Invalid("annotation_rect", fmt.Errorf("invalid x2 coordinate"))
 	}
-	if y2, ok = arr[3].(float64); !ok {
+	y2, ok := numberAsFloat64(arr[3])
+	if !ok {
 		return image.Rectangle{}, domainerrors.Invalid("annotation_rect", fmt.Errorf("invalid y2 coordinate"))
 	}
 

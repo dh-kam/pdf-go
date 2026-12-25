@@ -10,14 +10,14 @@ import (
 )
 
 type pixelDiff struct {
-	x, y       int
-	popplerR   uint32
-	popplerG   uint32
-	popplerB   uint32
-	oursR      uint32
-	oursG      uint32
-	oursB      uint32
-	diff       float64
+	x, y     int
+	popplerR uint32
+	popplerG uint32
+	popplerB uint32
+	oursR    uint32
+	oursG    uint32
+	oursB    uint32
+	diff     float64
 }
 
 func main() {
@@ -62,7 +62,7 @@ func main() {
 
 			if pr8 != or8 || pg8 != og8 || pb8 != ob8 {
 				diffPixels++
-				d := math.Sqrt(float64((pr8-or8)*(pr8-or8)+(pg8-og8)*(pg8-og8)+(pb8-ob8)*(pb8-ob8)))
+				d := math.Sqrt(float64((pr8-or8)*(pr8-or8) + (pg8-og8)*(pg8-og8) + (pb8-ob8)*(pb8-ob8)))
 				if len(diffs) < 50 {
 					diffs = append(diffs, pixelDiff{x, y, pr8, pg8, pb8, or8, og8, ob8, d})
 				}

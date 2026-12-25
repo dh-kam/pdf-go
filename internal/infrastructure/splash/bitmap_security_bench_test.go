@@ -58,7 +58,9 @@ func TestClearWithAlphaByteExact(t *testing.T) {
 
 func TestTransientGroupBitmapPoolZeroesOnIsolatedReuse(t *testing.T) {
 	s, err := New(NewBitmap(128, 128, ModeRGB8, true), false)
-	if err != nil { t.Fatalf("New failed: %v", err) }
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
 	// First group: fill with non-zero bytes, then paint (releases bitmap to pool).
 	if err := s.BeginTransparencyGroup([4]float64{0, 0, 128, 128}, true, false, nil); err != nil {
 		t.Fatalf("begin 1 failed: %v", err)
@@ -99,7 +101,9 @@ func BenchmarkTransparencyGroupLifecycle(b *testing.B) {
 	parent := NewBitmap(512, 512, ModeRGB8, true)
 	parent.Clear(Color{255, 255, 255})
 	s, err := New(parent, false)
-	if err != nil { b.Fatal(err) }
+	if err != nil {
+		b.Fatal(err)
+	}
 	bbox := [4]float64{32, 32, 288, 288}
 	b.ReportAllocs()
 	b.ResetTimer()

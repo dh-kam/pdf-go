@@ -9,19 +9,21 @@ const maxStackSize = 100
 
 // Stack represents a PostScript operand stack.
 type Stack struct {
-	stack []float64
+	backing [maxStackSize]float64
+	stack   []float64
 }
 
 // NewStack creates a new PostScript stack.
 func NewStack(initialStack []float64) *Stack {
-	if initialStack == nil {
-		return &Stack{stack: make([]float64, 0, maxStackSize)}
+	s := &Stack{}
+	s.stack = s.backing[:0]
+	if len(initialStack) > 0 {
+		if len(initialStack) > maxStackSize {
+			initialStack = initialStack[:maxStackSize]
+		}
+		s.stack = s.backing[:len(initialStack)]
+		copy(s.stack, initialStack)
 	}
-	if len(initialStack) > maxStackSize {
-		initialStack = initialStack[:maxStackSize]
-	}
-	s := &Stack{stack: make([]float64, len(initialStack), maxStackSize)}
-	copy(s.stack, initialStack)
 	return s
 }
 
@@ -123,20 +125,19 @@ func (s *Stack) Roll(n, p int) error {
 		return nil
 	}
 
-	// Extract the top n elements
-	startIdx := len(s.stack) - n
-	portion := make([]float64, n)
-	copy(portion, s.stack[startIdx:])
-
-	// Rotate: move last p elements to front
-	rotated := make([]float64, n)
-	copy(rotated, portion[n-p:])
-	copy(rotated[p:], portion[:n-p])
-
-	// Put back
-	copy(s.stack[startIdx:], rotated)
+	// Rotate right by p in-place using 3 reversals (zero allocations).
+	slice := s.stack[len(s.stack)-n:]
+	reverseFloat64s(slice)
+	reverseFloat64s(slice[:p])
+	reverseFloat64s(slice[p:])
 
 	return nil
+}
+
+func reverseFloat64s(a []float64) {
+	for i, j := 0, len(a)-1; i < j; i, j = i+1, j-1 {
+		a[i], a[j] = a[j], a[i]
+	}
 }
 
 // Len returns the current stack size.

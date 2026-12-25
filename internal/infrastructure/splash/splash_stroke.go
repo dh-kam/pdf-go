@@ -34,9 +34,15 @@ func (s *Splash) strokeImpl(p *xpath.Path) error {
 	// Flatten cubic Beziers before dashing / stroke-outline generation
 	// (Splash.cc:1899). Poppler keeps emitted endpoints in user space but tests
 	// flatness in device space through the current matrix (Splash.cc:2110-2122).
-	path2 := p.FlattenWithMatrix(s.state.flatness, s.state.matrix)
-	if path2 == nil || path2.IsEmpty() {
-		return ErrEmptyPath
+	path2 := p
+	if p.HasCurves() {
+		flat := xpath.AcquirePathWithCapacity(p.Length() * 2)
+		defer xpath.ReleasePath(flat)
+		p.FlattenWithMatrixInto(flat, s.state.flatness, s.state.matrix)
+		if flat.IsEmpty() {
+			return ErrEmptyPath
+		}
+		path2 = flat
 	}
 
 	// Apply dash conversion if a dash array is set (Splash.cc:1900-1908).
@@ -99,8 +105,9 @@ func (s *Splash) strokeNarrowXPath(xPath *xpath.XPath) error {
 	}
 
 	alpha := uint8(Round(s.state.strokeAlpha * 255))
-	var p pipe
-	s.pipeInit(&p, 0, 0, s.state.strokePattern, nil, alpha, false, false)
+	p := &s.scratchPipe
+	s.pipeInit(p, 0, 0, s.state.strokePattern, nil, alpha, false, false)
+	defer func() { *p = pipe{} }()
 	_, clipYMin, _, clipYMax := s.strokeClipIntBounds()
 	_, clipYMinFP, _, clipYMaxFP := s.strokeClipBounds()
 
@@ -131,9 +138,9 @@ func (s *Splash) strokeNarrowXPath(xPath *xpath.XPath) error {
 
 		if y0 == y1 {
 			if x0 <= x1 {
-				s.drawStrokeSpanPipe(&p, x0, x1, y0, noClip)
+				s.drawStrokeSpanPipe(p, x0, x1, y0, noClip)
 			} else {
-				s.drawStrokeSpanPipe(&p, x1, x0, y0, noClip)
+				s.drawStrokeSpanPipe(p, x1, x0, y0, noClip)
 			}
 			continue
 		}
@@ -171,9 +178,9 @@ func (s *Splash) strokeNarrowXPath(xPath *xpath.XPath) error {
 					xb = x1 + 1 // inclusive last pixel (Splash.cc:1995-1997)
 				}
 				if xa == xb {
-					s.drawStrokeSpanPipe(&p, xa, xa, y, noClip)
+					s.drawStrokeSpanPipe(p, xa, xa, y, noClip)
 				} else {
-					s.drawStrokeSpanPipe(&p, xa, xb-1, y, noClip)
+					s.drawStrokeSpanPipe(p, xa, xb-1, y, noClip)
 				}
 				xa = xb
 			}
@@ -187,9 +194,9 @@ func (s *Splash) strokeNarrowXPath(xPath *xpath.XPath) error {
 					xb = x1 - 1 // inclusive last pixel (Splash.cc:2010-2012)
 				}
 				if xa == xb {
-					s.drawStrokeSpanPipe(&p, xa, xa, y, noClip)
+					s.drawStrokeSpanPipe(p, xa, xa, y, noClip)
 				} else {
-					s.drawStrokeSpanPipe(&p, xb+1, xa, y, noClip)
+					s.drawStrokeSpanPipe(p, xb+1, xa, y, noClip)
 				}
 				xa = xb
 			}
@@ -226,8 +233,14 @@ func (s *Splash) strokeClipBounds() (xMin, yMin, xMax, yMax float64) {
 // stashing+restoring the fill side around the call, then drive non-zero (eo=false)
 // fill semantics per Splash.cc:2042.
 func (s *Splash) strokeWide(p *xpath.Path, w float64, dashedStroke bool) error {
-	outline := s.makeStrokePath(p, w, false, dashedStroke)
-	if outline == nil || outline.IsEmpty() {
+	if p == nil || p.IsEmpty() {
+		return nil
+	}
+	n := p.Length()
+	outline := xpath.AcquirePathWithCapacities(n*4, n)
+	defer xpath.ReleasePath(outline)
+	s.makeStrokePathInto(outline, p, w, dashedStroke)
+	if outline.IsEmpty() {
 		return nil
 	}
 	savedPat := s.state.fillPattern
@@ -251,8 +264,13 @@ func (s *Splash) strokeWide(p *xpath.Path, w float64, dashedStroke bool) error {
 func (s *Splash) makeStrokePath(p *xpath.Path, w float64, flatten bool, dashedStroke bool) *xpath.Path {
 	_ = flatten
 	out := xpath.NewPath()
+	s.makeStrokePathInto(out, p, w, dashedStroke)
+	return out
+}
+
+func (s *Splash) makeStrokePathInto(out *xpath.Path, p *xpath.Path, w float64, dashedStroke bool) {
 	if p == nil || p.IsEmpty() {
-		return out
+		return
 	}
 
 	n := p.Length()
@@ -514,8 +532,6 @@ func (s *Splash) makeStrokePath(p *xpath.Path, w float64, flatten bool, dashedSt
 
 		i0 = subEnd + 1
 	}
-
-	return out
 }
 
 func addZeroLengthRoundCapCircle(out *xpath.Path, x, y, w float64) {

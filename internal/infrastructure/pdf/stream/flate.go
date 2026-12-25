@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	defaultFlateMinBufferSize    = 1024
-	maxFlateInitialGrowBytes     = 16 << 20  // Cap initial Grow hint at 16MB to prevent hint-spoofing OOM
-	defaultMaxDecompressedBytes  = 256 << 20 // 256MB hard cap against decompression bombs
+	defaultFlateMinBufferSize   = 1024
+	maxFlateInitialGrowBytes    = 16 << 20  // Cap initial Grow hint at 16MB to prevent hint-spoofing OOM
+	defaultMaxDecompressedBytes = 256 << 20 // 256MB hard cap against decompression bombs
 )
 
 // ErrDecompressedSizeExceeded is returned when a stream expands beyond the configured safety cap.

@@ -2,7 +2,7 @@ package xpath
 
 import (
 	"math"
-	"sort"
+	"slices"
 )
 
 // MaxCurveSplits is the curve-flattening recursion cap (SplashXPath.h:32).
@@ -426,13 +426,15 @@ func (x *XPath) AAScale() {
 // Sort sorts segments by upper coordinate in y-major order
 // (SplashXPath::sort, SplashXPath.cc:440-443; comparator at :403-425).
 func (x *XPath) Sort() {
-	sort.Slice(x.Segs, func(i, j int) bool {
-		return cmpXPathSegs(&x.Segs[i], &x.Segs[j])
-	})
+	if len(x.Segs) <= 1 {
+		return
+	}
+	slices.SortFunc(x.Segs, cmpXPathSegsOrder)
 }
 
-// cmpXPathSegs is the y-major then x-tiebreaker comparator (SplashXPath.cc:403-425).
-func cmpXPathSegs(a, b *XPathSeg) bool {
+// cmpXPathSegsOrder is the three-way y-major then x-tiebreaker comparator
+// (SplashXPath.cc:403-425).
+func cmpXPathSegsOrder(a, b XPathSeg) int {
 	var x0, y0, x1, y1 float64
 	if a.Flags&XPathFlip != 0 {
 		x0, y0 = a.X1, a.Y1
@@ -444,10 +446,24 @@ func cmpXPathSegs(a, b *XPathSeg) bool {
 	} else {
 		x1, y1 = b.X0, b.Y0
 	}
-	if y0 != y1 {
-		return y0 < y1
+	if y0 < y1 {
+		return -1
 	}
-	return x0 < x1
+	if y0 > y1 {
+		return 1
+	}
+	if x0 < x1 {
+		return -1
+	}
+	if x0 > x1 {
+		return 1
+	}
+	return 0
+}
+
+// cmpXPathSegs is the y-major then x-tiebreaker comparator (SplashXPath.cc:403-425).
+func cmpXPathSegs(a, b *XPathSeg) bool {
+	return cmpXPathSegsOrder(*a, *b) < 0
 }
 
 // Length returns the number of segments (mirrors SplashXPath::length, SplashXPath.h:88).

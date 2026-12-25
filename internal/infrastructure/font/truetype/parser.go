@@ -502,6 +502,11 @@ func (f *FontFile) parseMaxpTable(r io.Reader, entry TableEntry) error {
 	if err := binary.Read(r, binary.BigEndian, &table.NumGlyphs); err != nil {
 		return err
 	}
+	// OpenType CFF/OTTO maxp v0.5 (0x00005000) is only 6 bytes.
+	if table.Version == 0x00005000 {
+		f.Maxp = table
+		return nil
+	}
 	if err := binary.Read(r, binary.BigEndian, &table.MaxPoints); err != nil {
 		return err
 	}
@@ -559,30 +564,28 @@ func (f *FontFile) parseLocaTable(r io.Reader, entry TableEntry) error {
 	if f.Maxp == nil {
 		return errors.Invalid("truetype_loca", nil)
 	}
-	numGlyphs := f.Maxp.NumGlyphs
+	numEntries := int(f.Maxp.NumGlyphs) + 1
 
 	// Read offsets based on IndexToLocFormat
 	if f.Head.IndexToLocFormat == 0 {
 		// Short offsets (16-bit)
-		offsets := make([]uint16, numGlyphs+1)
-		for i := uint16(0); i < numGlyphs+1; i++ {
-			if err := binary.Read(r, binary.BigEndian, &offsets[i]); err != nil {
-				return err
-			}
+		raw := make([]byte, numEntries*2)
+		if _, err := io.ReadFull(r, raw); err != nil {
+			return err
 		}
-
-		// Convert to uint32
-		table.Offsets = make([]uint32, len(offsets))
-		for i, offset := range offsets {
-			table.Offsets[i] = uint32(offset) * 2
+		table.Offsets = make([]uint32, numEntries)
+		for i := 0; i < numEntries; i++ {
+			table.Offsets[i] = uint32(binary.BigEndian.Uint16(raw[i*2:i*2+2])) * 2
 		}
 	} else {
 		// Long offsets (32-bit)
-		table.Offsets = make([]uint32, numGlyphs+1)
-		for i := uint16(0); i < numGlyphs+1; i++ {
-			if err := binary.Read(r, binary.BigEndian, &table.Offsets[i]); err != nil {
-				return err
-			}
+		raw := make([]byte, numEntries*4)
+		if _, err := io.ReadFull(r, raw); err != nil {
+			return err
+		}
+		table.Offsets = make([]uint32, numEntries)
+		for i := 0; i < numEntries; i++ {
+			table.Offsets[i] = binary.BigEndian.Uint32(raw[i*4 : i*4+4])
 		}
 	}
 
@@ -592,18 +595,22 @@ func (f *FontFile) parseLocaTable(r io.Reader, entry TableEntry) error {
 
 // parseGlyfTable parses the glyf table.
 func (f *FontFile) parseGlyfTable(r io.ReadSeeker, entry TableEntry) error {
-	table := &GlyfTable{
-		Glyphs: make([]Glyph, 0),
-	}
-
 	if f.Maxp == nil || f.Loca == nil {
 		return errors.Invalid("truetype_glyf", nil)
 	}
 
-	numGlyphs := f.Maxp.NumGlyphs
+	numGlyphs := int(f.Maxp.NumGlyphs)
+	if len(f.Loca.Offsets) < numGlyphs+1 {
+		return errors.Invalid("truetype_glyf", fmt.Errorf("loca table has %d offsets, need %d", len(f.Loca.Offsets), numGlyphs+1))
+	}
+
+	table := &GlyfTable{
+		Glyphs: make([]Glyph, 0, numGlyphs),
+	}
 
 	// Read each glyph
-	for i := uint16(0); i < numGlyphs; i++ {
+	var hdr [10]byte
+	for i := 0; i < numGlyphs; i++ {
 		offset := f.Loca.Offsets[i]
 		nextOffset := f.Loca.Offsets[i+1]
 
@@ -612,31 +619,37 @@ func (f *FontFile) parseGlyfTable(r io.ReadSeeker, entry TableEntry) error {
 			table.Glyphs = append(table.Glyphs, Glyph{})
 			continue
 		}
+		if nextOffset < offset || (entry.Length > 0 && nextOffset > entry.Length) {
+			return errors.Invalid("truetype_glyf", fmt.Errorf("invalid glyf range [%d..%d] for glyph %d", offset, nextOffset, i))
+		}
+		span := nextOffset - offset
+		if span < 10 {
+			table.Glyphs = append(table.Glyphs, Glyph{})
+			continue
+		}
 
 		// Seek to glyph position
-		if _, err := r.Seek(int64(entry.Offset+offset), io.SeekStart); err != nil {
+		if _, err := r.Seek(int64(entry.Offset)+int64(offset), io.SeekStart); err != nil {
 			return err
 		}
 
-		glyph := Glyph{}
-		if err := binary.Read(r, binary.BigEndian, &glyph.NumberOfContours); err != nil {
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 			return err
 		}
-		if err := binary.Read(r, binary.BigEndian, &glyph.XMin); err != nil {
-			return err
+		glyph := Glyph{
+			NumberOfContours: int16(binary.BigEndian.Uint16(hdr[0:2])),
+			XMin:             int16(binary.BigEndian.Uint16(hdr[2:4])),
+			YMin:             int16(binary.BigEndian.Uint16(hdr[4:6])),
+			XMax:             int16(binary.BigEndian.Uint16(hdr[6:8])),
+			YMax:             int16(binary.BigEndian.Uint16(hdr[8:10])),
 		}
-		if err := binary.Read(r, binary.BigEndian, &glyph.YMin); err != nil {
-			return err
-		}
-		if err := binary.Read(r, binary.BigEndian, &glyph.XMax); err != nil {
-			return err
-		}
-		if err := binary.Read(r, binary.BigEndian, &glyph.YMax); err != nil {
-			return err
-		}
-		// Read instructions if present
-		glyphDataSize := nextOffset - offset - 10 // 10 = header size
+		// Read remaining glyph body (instructions + contours/components)
+		glyphDataSize := span - 10
 		if glyphDataSize > 0 {
+			const maxGlyphBytes = 32 << 20
+			if glyphDataSize > maxGlyphBytes {
+				return errors.Invalid("truetype_glyf", fmt.Errorf("glyph %d size %d exceeds limit", i, glyphDataSize))
+			}
 			glyph.Instructions = make([]byte, glyphDataSize)
 			if _, err := io.ReadFull(r, glyph.Instructions); err != nil {
 				return err
@@ -1025,21 +1038,11 @@ func (f *FontFile) parsePostTable(r io.ReadSeeker, entry TableEntry) error {
 		return err
 	}
 	if format == 0x00020000 {
-		// Format 2: contains glyph names
+		// Format 2: glyph names are not consumed yet; validate count header only.
 		var numGlyphs uint16
 		if err := binary.Read(r, binary.BigEndian, &numGlyphs); err != nil {
 			return err
 		}
-		// Read glyph name indices
-		indices := make([]uint16, numGlyphs)
-		for i := uint16(0); i < numGlyphs; i++ {
-			if err := binary.Read(r, binary.BigEndian, &indices[i]); err != nil {
-				return err
-			}
-		}
-
-		// For now, we don't parse the actual glyph names
-		// A full implementation would read the string data
 	}
 
 	f.Post = table
@@ -1177,8 +1180,19 @@ func (f *FontFile) parseOS2Table(r io.Reader, entry TableEntry) error {
 }
 
 func readTablePayload(r io.Reader, length uint32) ([]byte, error) {
+	const maxTablePayloadBytes = 64 << 20
 	if length == 0 {
-		return io.ReadAll(r)
+		data, err := io.ReadAll(io.LimitReader(r, maxTablePayloadBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxTablePayloadBytes {
+			return nil, fmt.Errorf("table payload exceeds safety limit (%d bytes)", maxTablePayloadBytes)
+		}
+		return data, nil
+	}
+	if length > maxTablePayloadBytes {
+		return nil, fmt.Errorf("table payload length %d exceeds safety limit", length)
 	}
 	buf := make([]byte, length)
 	_, err := io.ReadFull(r, buf)

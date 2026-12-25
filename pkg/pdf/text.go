@@ -45,7 +45,11 @@ type textLineBuilder struct {
 
 // Text extracts plain text from a page (0-based index).
 func (d *Document) Text(pageIndex int) (string, error) {
-	page, err := d.doc.GetPage(pageIndex)
+	sourceIndex, err := d.resolveSourcePageIndex(pageIndex)
+	if err != nil {
+		return "", err
+	}
+	page, err := d.doc.GetPage(sourceIndex)
 	if err != nil {
 		return "", fmt.Errorf("get page %d: %w", pageIndex, err)
 	}
@@ -194,7 +198,11 @@ func (d *Document) TextParagraphs(pageIndex int) ([]TextParagraph, error) {
 }
 
 func (d *Document) extractTextLayer(pageIndex int) (*domaintext.TextLayer, error) {
-	page, err := d.doc.GetPage(pageIndex)
+	sourceIndex, err := d.resolveSourcePageIndex(pageIndex)
+	if err != nil {
+		return nil, err
+	}
+	page, err := d.doc.GetPage(sourceIndex)
 	if err != nil {
 		return nil, fmt.Errorf("get page %d: %w", pageIndex, err)
 	}

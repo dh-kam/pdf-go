@@ -366,7 +366,7 @@ func ParseGPOSTable(data []byte) (*GPOSTable, error) {
 	lookupListOffset := binary.BigEndian.Uint16(data[8:10])
 	featureVariationsOffset := uint32(0)
 
-	if gpos.Version >= 0x00010000 {
+	if gpos.Version >= 0x00010001 {
 		if len(data) >= 14 {
 			featureVariationsOffset = binary.BigEndian.Uint32(data[10:14])
 		}
@@ -484,7 +484,7 @@ func parseScript(data []byte) (*Script, error) {
 	script.LangSysRecords = make([]LangSysRecord, script.LangSysCount)
 
 	for i := uint16(0); i < script.LangSysCount; i++ {
-		if offset+4 > len(data) {
+		if offset+6 > len(data) {
 			return nil, fmt.Errorf("lang sys record truncated")
 		}
 
@@ -650,27 +650,27 @@ func parseLookup(data []byte, isGPOS bool) (*Lookup, error) {
 	lookup.LookupFlag = binary.BigEndian.Uint16(data[2:4])
 	lookup.SubTableCount = binary.BigEndian.Uint16(data[4:6])
 
-	// Skip subTableOffsets (we'll parse sequentially)
-	offset := 8 + uint32(lookup.SubTableCount)*2
-
-	// Parse subtables based on lookup type
+	// Parse subtable offset array (starting at byte 6 of the Lookup table).
 	for i := uint16(0); i < lookup.SubTableCount; i++ {
+		offPos := 6 + uint32(i)*2
+		if uint64(offPos)+2 > uint64(len(data)) {
+			return nil, fmt.Errorf("lookup subtable offset truncated")
+		}
+		subOffset := uint32(binary.BigEndian.Uint16(data[offPos : offPos+2]))
+
 		var subTable LookupSubTable
 		var err error
 
 		if isGPOS {
-			subTable, err = parseGPOSSubTable(data, offset, lookup.GetLookupType())
+			subTable, err = parseGPOSSubTable(data, subOffset, lookup.GetLookupType())
 		} else {
-			subTable, err = parseGSUBSubTable(data, offset, lookup.GetLookupType())
+			subTable, err = parseGSUBSubTable(data, subOffset, lookup.GetLookupType())
 		}
 
 		if err != nil {
 			return nil, err
 		}
 		lookup.SubTables = append(lookup.SubTables, subTable)
-
-		// Move to next subtable (simplified - in reality we'd need to get actual offset)
-		offset += 100 // Placeholder - actual offset varies by subtable type
 	}
 
 	return lookup, nil
@@ -678,7 +678,7 @@ func parseLookup(data []byte, isGPOS bool) (*Lookup, error) {
 
 // parseGPOSSubTable parses a GPOS subtable.
 func parseGPOSSubTable(data []byte, offset uint32, lookupType uint16) (LookupSubTable, error) {
-	if offset >= uint32(len(data)) {
+	if uint64(offset)+2 > uint64(len(data)) {
 		return nil, fmt.Errorf("subtable offset out of bounds")
 	}
 
@@ -751,21 +751,33 @@ func parseValueRecord(data []byte, offset uint32, valueFormat uint16) (ValueReco
 	bytesRead := 0
 
 	if valueFormat&0x01 != 0 {
+		if uint64(offset)+2 > uint64(len(data)) {
+			return record, bytesRead
+		}
 		record.XPlacement = int16(binary.BigEndian.Uint16(data[offset : offset+2]))
 		offset += 2
 		bytesRead += 2
 	}
 	if valueFormat&0x02 != 0 {
+		if uint64(offset)+2 > uint64(len(data)) {
+			return record, bytesRead
+		}
 		record.YPlacement = int16(binary.BigEndian.Uint16(data[offset : offset+2]))
 		offset += 2
 		bytesRead += 2
 	}
 	if valueFormat&0x04 != 0 {
+		if uint64(offset)+2 > uint64(len(data)) {
+			return record, bytesRead
+		}
 		record.XAdvance = int16(binary.BigEndian.Uint16(data[offset : offset+2]))
 		offset += 2
 		bytesRead += 2
 	}
 	if valueFormat&0x08 != 0 {
+		if uint64(offset)+2 > uint64(len(data)) {
+			return record, bytesRead
+		}
 		record.YAdvance = int16(binary.BigEndian.Uint16(data[offset : offset+2]))
 		bytesRead += 2
 	}
@@ -867,7 +879,7 @@ func (c *CursiveAttachFormat1) LookupType() uint16 {
 
 // parseAnchor parses an anchor table.
 func parseAnchor(data []byte, offset uint32) (Anchor, int) {
-	if offset >= uint32(len(data)) {
+	if uint64(offset)+2 > uint64(len(data)) {
 		return Anchor{}, 0
 	}
 

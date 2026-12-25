@@ -72,7 +72,7 @@ func (d *Document) GetPageHeight100(pageIndex int) (int, error) {
 
 // GetSinglePageWidth returns rounded page width at the given zoom scale.
 func (d *Document) GetSinglePageWidth(pageIndex int, zoom float64) (int, error) {
-	if zoom <= 0 {
+	if math.IsNaN(zoom) || math.IsInf(zoom, 0) || zoom <= 0 {
 		return 0, ErrInvalidZoom
 	}
 
@@ -85,7 +85,7 @@ func (d *Document) GetSinglePageWidth(pageIndex int, zoom float64) (int, error) 
 
 // GetSinglePageHeight returns rounded page height at the given zoom scale.
 func (d *Document) GetSinglePageHeight(pageIndex int, zoom float64) (int, error) {
-	if zoom <= 0 {
+	if math.IsNaN(zoom) || math.IsInf(zoom, 0) || zoom <= 0 {
 		return 0, ErrInvalidZoom
 	}
 

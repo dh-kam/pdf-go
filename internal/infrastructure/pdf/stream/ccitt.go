@@ -67,19 +67,19 @@ func (d *CCITTFaxDecoder) SetDecodeParams(params *entity.Dict) {
 		return
 	}
 
-	if value, ok := objectToInt(params.Get(entity.Name("K"))); ok {
+	if value, ok := objectToInt(params.Get(streamNameK)); ok {
 		d.k = value
 	}
-	if value, ok := objectToInt(params.Get(entity.Name("Columns"))); ok {
+	if value, ok := objectToInt(params.Get(streamNameColumns)); ok {
 		d.columns = value
 	}
-	if value, ok := objectToInt(params.Get(entity.Name("Rows"))); ok {
+	if value, ok := objectToInt(params.Get(streamNameRows)); ok {
 		d.rows = value
 	}
-	if value, ok := objectToBool(params.Get(entity.Name("BlackIs1"))); ok {
+	if value, ok := objectToBool(params.Get(streamNameBlackIs1)); ok {
 		d.blackIs1 = value
 	}
-	if value, ok := objectToBool(params.Get(entity.Name("EncodedByteAlign"))); ok {
+	if value, ok := objectToBool(params.Get(streamNameEncodedByteAlign)); ok {
 		d.encodedByteAlign = value
 	}
 }

@@ -277,9 +277,13 @@ func processPDF(filePath string, pages []int, opts options) error {
 		return fmt.Errorf("create output directory: %w", err)
 	}
 
-	pageEstimates, maxEstimatedPixels, err := estimatePagePixelsForSelection(doc, pagesToRender, opts.dpi, opts.scale)
-	if err != nil {
-		return fmt.Errorf("estimate page pixels: %w", err)
+	var pageEstimates map[int]pagePixelEstimate
+	var maxEstimatedPixels int64
+	if opts.maxPagePixels > 0 || opts.maxInflightPix > 0 {
+		pageEstimates, maxEstimatedPixels, err = estimatePagePixelsForSelection(doc, pagesToRender, opts.dpi, opts.scale)
+		if err != nil {
+			return fmt.Errorf("estimate page pixels: %w", err)
+		}
 	}
 
 	effectiveWorkers := resolveWorkerCount(opts.workers, opts.maxInflightPix, maxEstimatedPixels)
@@ -308,6 +312,9 @@ func processPDF(filePath string, pages []int, opts options) error {
 	}
 
 	r := renderer.NewConcurrentRenderer(rendererOptions)
+	defer func() {
+		_ = r.Close()
+	}()
 
 	ctx := context.Background()
 	stats := renderStats{
@@ -575,10 +582,10 @@ func estimatePagePixels(page *entity.Page, dpi float64, scale float64) (int, int
 	if page == nil {
 		return 0, 0, 0, fmt.Errorf("nil page")
 	}
-	if dpi <= 0 {
+	if math.IsNaN(dpi) || math.IsInf(dpi, 0) || dpi <= 0 {
 		dpi = 72.0
 	}
-	if scale <= 0 {
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
 		scale = 1.0
 	}
 
@@ -600,11 +607,11 @@ func estimatePagePixels(page *entity.Page, dpi float64, scale float64) (int, int
 		return 0, 0, 0, fmt.Errorf("invalid image size: %dx%d", width, height)
 	}
 
-	if width > math.MaxInt64/height {
+	if int64(width) > math.MaxInt64/int64(height) {
 		return 0, 0, 0, fmt.Errorf("pixel count overflow: %dx%d", width, height)
 	}
 
-	return width, height, int64(width * height), nil
+	return width, height, int64(width) * int64(height), nil
 }
 
 func pointsToPixels(points, dpi, scale float64) int {
@@ -612,6 +619,9 @@ func pointsToPixels(points, dpi, scale float64) int {
 		points = -points
 	}
 	pixels := points * (dpi / 72.0) * scale
+	if math.IsNaN(pixels) || math.IsInf(pixels, 0) || pixels > float64(math.MaxInt32) {
+		return 0
+	}
 	roundedUp := int(math.Ceil(pixels - 1e-9))
 	if roundedUp < 1 {
 		return 1
@@ -788,6 +798,10 @@ func parsePageSpec(spec string) ([]int, error) {
 			if start > end {
 				return nil, fmt.Errorf("start page must be <= end page in range %s", part)
 			}
+			const maxPageSpecEntries = 100000
+			if end-start+1 > maxPageSpecEntries || len(pages)+(end-start+1) > maxPageSpecEntries {
+				return nil, fmt.Errorf("page range %s exceeds safety limit (%d pages)", part, maxPageSpecEntries)
+			}
 
 			for i := start; i <= end; i++ {
 				pages = append(pages, i)
@@ -830,7 +844,8 @@ func startProfiling(opts options) (func(), func(), error) {
 	if opts.memProfile != "" {
 		memFile, err := os.Create(opts.memProfile)
 		if err != nil {
-			return stopCPUProfile, nil, fmt.Errorf("create memory profile: %w", err)
+			stopCPUProfile()
+			return nil, nil, fmt.Errorf("create memory profile: %w", err)
 		}
 		writeMemProfile = func() {
 			trimRendererMemoryPools()

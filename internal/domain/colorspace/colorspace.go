@@ -415,6 +415,15 @@ type IndexedColorSpace struct {
 
 // NewIndexedColorSpace creates a new Indexed color space.
 func NewIndexedColorSpace(base ColorSpace, hival int, lookup []byte) *IndexedColorSpace {
+	if base == nil {
+		base = NewDeviceRGB()
+	}
+	if hival < 0 {
+		hival = 0
+	}
+	if hival > 255 {
+		hival = 255
+	}
 	// Calculate color count based on base color space
 	baseComps := base.GetNumComponents()
 	colorCount := (hival + 1) * baseComps
@@ -455,8 +464,14 @@ func (cs *IndexedColorSpace) ConvertToRGBA(values []float64) color.RGBA {
 		return color.RGBA{0, 0, 0, 255}
 	}
 
-	// Convert lookup table values to float64 [0, 1]
-	colorValues := make([]float64, baseComps)
+	// Convert lookup table values to float64 [0, 1] using stack scratch for <=4 comps.
+	var scratch [4]float64
+	var colorValues []float64
+	if baseComps <= len(scratch) {
+		colorValues = scratch[:baseComps]
+	} else {
+		colorValues = make([]float64, baseComps)
+	}
 	for i := 0; i < baseComps; i++ {
 		colorValues[i] = float64(cs.lookup[offset+i]) / 255.0
 	}
@@ -533,7 +548,9 @@ func (cs *SeparationColorSpace) ConvertImageTintToRGBA(tint float64) color.RGBA 
 		return color.RGBA{0, 0, 0, 255}
 	}
 
-	colorValues, err := cs.tintFunction.Evaluate([]float64{tint})
+	var tintBuf [1]float64
+	tintBuf[0] = tint
+	colorValues, err := cs.tintFunction.Evaluate(tintBuf[:])
 	if err != nil || colorValues == nil {
 		if cs.alternate != nil {
 			return cs.alternate.ConvertToRGBA([]float64{0})
@@ -587,7 +604,13 @@ func (cs *DeviceNColorSpace) ConvertToRGBA(values []float64) color.RGBA {
 	if cs.tintFunction == nil {
 		return cs.alternate.ConvertToRGBA(nil)
 	}
-	in := make([]float64, len(cs.names))
+	var inScratch [4]float64
+	var in []float64
+	if len(cs.names) <= len(inScratch) {
+		in = inScratch[:len(cs.names)]
+	} else {
+		in = make([]float64, len(cs.names))
+	}
 	for i := range in {
 		if i < len(values) {
 			in[i] = popplerDblToColToDbl(values[i])
@@ -638,10 +661,22 @@ func (r *Registry) Get(name string) (ColorSpace, bool) {
 	return cs, ok
 }
 
+const (
+	maxColorSpaceParseDepth = 16
+	maxFunctionParseDepth   = 16
+)
+
 // ParseColorSpace parses a color space from a PDF object.
 func (r *Registry) ParseColorSpace(obj entity.Object) (ColorSpace, error) {
+	return r.parseColorSpaceWithDepth(obj, 0)
+}
+
+func (r *Registry) parseColorSpaceWithDepth(obj entity.Object, depth int) (ColorSpace, error) {
 	if obj == nil {
 		return nil, fmt.Errorf("nil color space object")
+	}
+	if depth >= maxColorSpaceParseDepth {
+		return nil, fmt.Errorf("color space nesting depth exceeded")
 	}
 
 	// Handle named color spaces
@@ -667,11 +702,11 @@ func (r *Registry) ParseColorSpace(obj entity.Object) (ColorSpace, error) {
 
 		switch typeName.Value() {
 		case "Pattern":
-			return r.parsePatternColorSpace(arr)
+			return r.parsePatternColorSpace(arr, depth+1)
 		case "ICCBased":
-			return r.parseICCBasedColorSpace(arr)
+			return r.parseICCBasedColorSpace(arr, depth+1)
 		case "Indexed":
-			return r.parseIndexedColorSpace(arr)
+			return r.parseIndexedColorSpace(arr, depth+1)
 		case "Separation":
 			return r.parseSeparationColorSpace(arr)
 		case "DeviceN":
@@ -691,14 +726,14 @@ func (r *Registry) ParseColorSpace(obj entity.Object) (ColorSpace, error) {
 }
 
 // parsePatternColorSpace parses a Pattern color space.
-func (r *Registry) parsePatternColorSpace(arr *entity.Array) (ColorSpace, error) {
+func (r *Registry) parsePatternColorSpace(arr *entity.Array, depth int) (ColorSpace, error) {
 	var base ColorSpace
 	uncolored := false
 
 	if arr.Len() > 1 {
 		baseObj := arr.Get(1)
 		if baseObj != nil {
-			baseCS, err := r.ParseColorSpace(baseObj)
+			baseCS, err := r.parseColorSpaceWithDepth(baseObj, depth)
 			if err == nil {
 				base = baseCS
 				uncolored = true
@@ -710,7 +745,7 @@ func (r *Registry) parsePatternColorSpace(arr *entity.Array) (ColorSpace, error)
 }
 
 // parseICCBasedColorSpace parses an ICCBased color space.
-func (r *Registry) parseICCBasedColorSpace(arr *entity.Array) (ColorSpace, error) {
+func (r *Registry) parseICCBasedColorSpace(arr *entity.Array, depth int) (ColorSpace, error) {
 	if arr.Len() < 2 {
 		return nil, fmt.Errorf("iccbased color space requires stream object")
 	}
@@ -730,7 +765,7 @@ func (r *Registry) parseICCBasedColorSpace(arr *entity.Array) (ColorSpace, error
 
 	altObj := stream.Dict().Get(entity.NewName("Alternate"))
 	if altObj != nil {
-		altCS, err := r.ParseColorSpace(altObj)
+		altCS, err := r.parseColorSpaceWithDepth(altObj, depth)
 		if err == nil {
 			alternate = altCS
 		}
@@ -762,14 +797,14 @@ func defaultICCBasedAlternate(n int) ColorSpace {
 }
 
 // parseIndexedColorSpace parses an Indexed color space.
-func (r *Registry) parseIndexedColorSpace(arr *entity.Array) (ColorSpace, error) {
+func (r *Registry) parseIndexedColorSpace(arr *entity.Array, depth int) (ColorSpace, error) {
 	if arr.Len() < 4 {
 		return nil, fmt.Errorf("indexed color space requires base, hival, and lookup table")
 	}
 
 	// Parse base color space
 	baseObj := arr.Get(1)
-	base, err := r.ParseColorSpace(baseObj)
+	base, err := r.parseColorSpaceWithDepth(baseObj, depth)
 	if err != nil {
 		return nil, fmt.Errorf("invalid base color space: %w", err)
 	}
@@ -782,6 +817,9 @@ func (r *Registry) parseIndexedColorSpace(arr *entity.Array) (ColorSpace, error)
 		hival = int(obj.Value())
 	default:
 		return nil, fmt.Errorf("hival must be an integer")
+	}
+	if hival < 0 || hival > 255 {
+		return nil, fmt.Errorf("invalid indexed hival: %d", hival)
 	}
 
 	// Parse lookup table
@@ -978,8 +1016,15 @@ func (r *Registry) parseLabColorSpace(arr *entity.Array) (ColorSpace, error) {
 
 // parseFunctionFromObject parses a function from a PDF object.
 func parseFunctionFromObject(obj entity.Object) (entity.Function, error) {
+	return parseFunctionFromObjectWithDepth(obj, 0)
+}
+
+func parseFunctionFromObjectWithDepth(obj entity.Object, depth int) (entity.Function, error) {
 	if obj == nil {
 		return nil, fmt.Errorf("nil function object")
+	}
+	if depth >= maxFunctionParseDepth {
+		return nil, fmt.Errorf("function nesting depth exceeded")
 	}
 
 	var dict *entity.Dict
@@ -990,6 +1035,9 @@ func parseFunctionFromObject(obj entity.Object) (entity.Function, error) {
 		dict = o.Dict()
 	default:
 		return nil, fmt.Errorf("function must be a dictionary or stream")
+	}
+	if dict == nil {
+		return nil, fmt.Errorf("nil function dictionary")
 	}
 
 	// Get function type
@@ -1010,7 +1058,7 @@ func parseFunctionFromObject(obj entity.Object) (entity.Function, error) {
 	case 2:
 		return parseExponentialFunction(dict), nil
 	case 3:
-		return parseStitchingFunction(dict), nil
+		return parseStitchingFunctionWithDepth(dict, depth+1), nil
 	case 0:
 		fn := parseSampledFunction(dict, obj)
 		return fn, nil
@@ -1110,6 +1158,10 @@ func parseExponentialFunction(dict *entity.Dict) entity.Function {
 
 // parseStitchingFunction parses a stitching function.
 func parseStitchingFunction(dict *entity.Dict) entity.Function {
+	return parseStitchingFunctionWithDepth(dict, 1)
+}
+
+func parseStitchingFunctionWithDepth(dict *entity.Dict, depth int) entity.Function {
 	fn := &entity.StitchingFunction{
 		Functions: make([]entity.Function, 0),
 		Bounds:    make([]float64, 0),
@@ -1122,7 +1174,7 @@ func parseStitchingFunction(dict *entity.Dict) entity.Function {
 		if arr, ok := funcsObj.(*entity.Array); ok {
 			for i := 0; i < arr.Len(); i++ {
 				if item := arr.Get(i); item != nil {
-					if f, err := parseFunctionFromObject(item); err == nil {
+					if f, err := parseFunctionFromObjectWithDepth(item, depth); err == nil {
 						fn.Functions = append(fn.Functions, f)
 					}
 				}
@@ -1294,12 +1346,16 @@ func sampledFunctionSampleCount(fn *entity.SampledFunction) int {
 	if fn == nil || len(fn.Size) == 0 {
 		return 0
 	}
-	points := 1
+	const maxSampleCount = 1 << 24 // 16M samples safety ceiling
+	points := int64(1)
 	for _, dim := range fn.Size {
 		if dim <= 0 {
 			return 0
 		}
-		points *= dim
+		if points > maxSampleCount/int64(dim) {
+			return maxSampleCount
+		}
+		points *= int64(dim)
 	}
 	outputs := len(fn.RangeVal)
 	if outputs == 0 {
@@ -1308,69 +1364,17 @@ func sampledFunctionSampleCount(fn *entity.SampledFunction) int {
 	if outputs == 0 {
 		outputs = 1
 	}
-	return points * outputs
+	if points > maxSampleCount/int64(outputs) {
+		return maxSampleCount
+	}
+	return int(points) * outputs
 }
 
 // parsePostScriptFunction parses a PostScript calculator function (type 4).
 func parsePostScriptFunction(dict *entity.Dict, obj entity.Object) entity.Function {
-	fn := &entity.PostScriptFunction{}
-
-	// Parse Domain
-	domainObj := dict.Get(entity.NewName("Domain"))
-	if domainObj != nil {
-		if arr, ok := domainObj.(*entity.Array); ok {
-			domain := make([][2]float64, 0, arr.Len()/2)
-			for i := 0; i+1 < arr.Len(); i += 2 {
-				var d0, d1 float64
-				if item0 := arr.Get(i); item0 != nil {
-					switch v := item0.(type) {
-					case *entity.Real:
-						d0 = v.Value()
-					case *entity.Integer:
-						d0 = float64(v.Value())
-					}
-				}
-				if item1 := arr.Get(i + 1); item1 != nil {
-					switch v := item1.(type) {
-					case *entity.Real:
-						d1 = v.Value()
-					case *entity.Integer:
-						d1 = float64(v.Value())
-					}
-				}
-				domain = append(domain, [2]float64{d0, d1})
-			}
-			fn.Domain = domain
-		}
-	}
-
-	// Parse Range
-	rangeObj := dict.Get(entity.NewName("Range"))
-	if rangeObj != nil {
-		if arr, ok := rangeObj.(*entity.Array); ok {
-			rng := make([][2]float64, 0, arr.Len()/2)
-			for i := 0; i+1 < arr.Len(); i += 2 {
-				var r0, r1 float64
-				if item0 := arr.Get(i); item0 != nil {
-					switch v := item0.(type) {
-					case *entity.Real:
-						r0 = v.Value()
-					case *entity.Integer:
-						r0 = float64(v.Value())
-					}
-				}
-				if item1 := arr.Get(i + 1); item1 != nil {
-					switch v := item1.(type) {
-					case *entity.Real:
-						r1 = v.Value()
-					case *entity.Integer:
-						r1 = float64(v.Value())
-					}
-				}
-				rng = append(rng, [2]float64{r0, r1})
-			}
-			fn.RangeVal = rng
-		}
+	fn := &entity.PostScriptFunction{
+		Domain:   parseFunctionNumberPairs(dict.Get(entity.NewName("Domain"))),
+		RangeVal: parseFunctionNumberPairs(dict.Get(entity.NewName("Range"))),
 	}
 
 	// Parse PostScript program from stream data.
@@ -1396,8 +1400,9 @@ func parseSampleValuesWithBits(data []byte, bitsPerSample, sampleCount int) []fl
 	if maxValue == 0 {
 		return nil
 	}
-	if sampleCount <= 0 {
-		sampleCount = len(data) * 8 / bitsPerSample
+	available := len(data) * 8 / bitsPerSample
+	if sampleCount <= 0 || sampleCount > available {
+		sampleCount = available
 	}
 	values := make([]float64, 0, sampleCount)
 	var buf uint64

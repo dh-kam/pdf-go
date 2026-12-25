@@ -13,7 +13,7 @@ func (e *Evaluator) resourceFramesForLookup() []*entity.Dict {
 }
 
 func (e *Evaluator) hasResourceFrames() bool {
-	return len(e.resourceFramesForLookup()) > 0
+	return len(e.resourceStack) > 0 || e.resources != nil
 }
 
 func (e *Evaluator) replaceResourceStack(frames []*entity.Dict) {
@@ -53,6 +53,32 @@ func (e *Evaluator) useResourceStack(frames []*entity.Dict) func() {
 		e.resourceStack = previousStack
 		e.resources = previousResources
 	}
+}
+
+func (e *Evaluator) lookupResourceEntryNoFrames(category entity.Name, name entity.Name) entity.Object {
+	if len(e.resourceStack) > 0 {
+		for _, resources := range e.resourceStack {
+			if resourceObj := e.lookupResourceCategoryEntry(resources, category, name); resourceObj != nil {
+				return resourceObj
+			}
+		}
+		for _, resources := range e.resourceStack {
+			if resources == nil {
+				continue
+			}
+			if resourceObj := e.resolveResourceEntryObject(resources.Get(name), 0); resourceObj != nil {
+				return resourceObj
+			}
+		}
+		return nil
+	}
+	if e.resources == nil {
+		return nil
+	}
+	if resourceObj := e.lookupResourceCategoryEntry(e.resources, category, name); resourceObj != nil {
+		return resourceObj
+	}
+	return e.resolveResourceEntryObject(e.resources.Get(name), 0)
 }
 
 func (e *Evaluator) getResourceEntryWithFrames(category entity.Name, name entity.Name) (entity.Object, []*entity.Dict) {

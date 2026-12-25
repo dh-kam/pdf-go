@@ -295,6 +295,9 @@ func (d *Document) extractActionNames(obj entity.Object, depth int) []string {
 		}
 		return nil
 	case entity.Ref:
+		if d == nil || d.doc == nil || d.doc.XRef() == nil {
+			return nil
+		}
 		fetched, err := d.doc.XRef().Fetch(v)
 		if err != nil {
 			return nil
@@ -454,6 +457,9 @@ func (d *Document) asDict(obj entity.Object) (*entity.Dict, error) {
 	case *entity.Dict:
 		return v, nil
 	case entity.Ref:
+		if d == nil || d.doc == nil || d.doc.XRef() == nil {
+			return nil, fmt.Errorf("fetch dict ref: xref is unavailable")
+		}
 		fetched, err := d.doc.XRef().Fetch(v)
 		if err != nil {
 			return nil, fmt.Errorf("fetch dict ref: %w", err)
@@ -477,6 +483,9 @@ func (d *Document) resolveDestinationPageIndex(dest entity.Object, pageRefToInde
 	case entity.Ref:
 		if idx, ok := pageRefToIndex[v]; ok {
 			return idx
+		}
+		if d == nil || d.doc == nil || d.doc.XRef() == nil {
+			return -1
 		}
 		fetched, err := d.doc.XRef().Fetch(v)
 		if err == nil {
@@ -537,13 +546,17 @@ func (d *Document) lookupNamedDestination(name string) entity.Object {
 		return nil
 	}
 
-	return d.findDestinationInNameTree(destsTree, name, 0)
+	return d.findDestinationInNameTree(destsTree, name, 0, map[*entity.Dict]struct{}{})
 }
 
-func (d *Document) findDestinationInNameTree(node *entity.Dict, name string, depth int) entity.Object {
+func (d *Document) findDestinationInNameTree(node *entity.Dict, name string, depth int, visited map[*entity.Dict]struct{}) entity.Object {
 	if node == nil || depth > 32 {
 		return nil
 	}
+	if _, seen := visited[node]; seen {
+		return nil
+	}
+	visited[node] = struct{}{}
 
 	if namesObj := node.Get(entity.Name("Names")); namesObj != nil {
 		if namesArr, ok := namesObj.(*entity.Array); ok {
@@ -564,7 +577,7 @@ func (d *Document) findDestinationInNameTree(node *entity.Dict, name string, dep
 				if err != nil {
 					continue
 				}
-				if found := d.findDestinationInNameTree(kidDict, name, depth+1); found != nil {
+				if found := d.findDestinationInNameTree(kidDict, name, depth+1, visited); found != nil {
 					return found
 				}
 			}
@@ -642,7 +655,7 @@ func extractActionJavaScript(actionDict *entity.Dict) string {
 	case *entity.Stream:
 		decoded, err := pdfstream.NewFromEntity(v).Decode()
 		if err == nil {
-			return string(decoded)
+			return decodePDFTextString(string(decoded))
 		}
 	}
 

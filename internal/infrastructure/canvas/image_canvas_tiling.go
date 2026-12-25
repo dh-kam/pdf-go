@@ -27,35 +27,6 @@ func normalizePatternSpan(primary, fallback float64) (float64, error) {
 	return 0, fmt.Errorf("invalid pattern span primary=%v fallback=%v", primary, fallback)
 }
 
-func patternCellBounds(bbox [4]float64, xStep, yStep float64) (image.Rectangle, error) {
-	width, err := normalizePatternSpan(bbox[2]-bbox[0], xStep)
-	if err != nil {
-		return image.Rectangle{}, err
-	}
-	height, err := normalizePatternSpan(bbox[3]-bbox[1], yStep)
-	if err != nil {
-		return image.Rectangle{}, err
-	}
-
-	pixelWidth := int(math.Ceil(width))
-	if pixelWidth < 1 {
-		pixelWidth = 1
-	}
-	pixelHeight := int(math.Ceil(height))
-	if pixelHeight < 1 {
-		pixelHeight = 1
-	}
-
-	if pixelWidth > maxPatternCellSize || pixelHeight > maxPatternCellSize {
-		return image.Rectangle{}, fmt.Errorf("pattern cell too large: %dx%d", pixelWidth, pixelHeight)
-	}
-	if pixelWidth > 0 && pixelHeight > maxPatternCellPixels/pixelWidth {
-		return image.Rectangle{}, fmt.Errorf("pattern cell exceeds pixel budget: %dx%d", pixelWidth, pixelHeight)
-	}
-
-	return image.Rect(0, 0, pixelWidth, pixelHeight), nil
-}
-
 // DrawTilingPattern draws a tiling pattern to fill the specified bounding box.
 func (c *ImageCanvas) DrawTilingPattern(pattern *entity.TilingPattern, bbox [4]float64) error {
 	patternBBox := pattern.GetBBox()
@@ -153,23 +124,31 @@ func (c *ImageCanvas) DrawTilingPattern(pattern *entity.TilingPattern, bbox [4]f
 	bboxX2Px := patternBBox[2] * scaleX
 	bboxY1Px := patternBBox[1] * scaleY // PDF Y-up: bottom of bbox
 	bboxY3Px := patternBBox[3] * scaleY // PDF Y-up: top of bbox
-	startI := int(math.Floor((fillXMin-bboxX2Px-originX)/xStepPx)) - 1
-	endI := int(math.Ceil((fillXMax-bboxX0Px-originX)/xStepPx)) + 1
-	startJ := int(math.Floor((fillYDevMin-bboxY3Px-originYDev)/yStepPx)) - 1
-	endJ := int(math.Ceil((fillYDevMax-bboxY1Px-originYDev)/yStepPx)) + 1
+	startIF := math.Floor((fillXMin-bboxX2Px-originX)/xStepPx) - 1
+	endIF := math.Ceil((fillXMax-bboxX0Px-originX)/xStepPx) + 1
+	startJF := math.Floor((fillYDevMin-bboxY3Px-originYDev)/yStepPx) - 1
+	endJF := math.Ceil((fillYDevMax-bboxY1Px-originYDev)/yStepPx) + 1
 
-	numX := endI - startI + 1
-	numY := endJ - startJ + 1
-	if numX <= 0 || numY <= 0 {
+	const maxTiles = 16384
+	numXF := endIF - startIF + 1
+	numYF := endJF - startJF + 1
+	if math.IsNaN(numXF) || math.IsInf(numXF, 0) || math.IsNaN(numYF) || math.IsInf(numYF, 0) {
+		return fmt.Errorf("invalid pattern tile range")
+	}
+	if numXF <= 0 || numYF <= 0 {
 		return nil
 	}
-	const maxTiles = 16384
-	if numX > maxTiles || numY > maxTiles || numX*numY > maxTiles*4 {
-		return fmt.Errorf("too many pattern tiles: %dx%d", numX, numY)
+	if numXF > maxTiles || numYF > maxTiles || numXF*numYF > maxTiles*4 {
+		return fmt.Errorf("too many pattern tiles: %.0fx%.0f", numXF, numYF)
 	}
+	startI := int(startIF)
+	endI := int(endIF)
+	startJ := int(startJF)
+	endJ := int(endJF)
 
 	if len(content) > 0 {
-		parserEval := renderer.NewEvaluator(&patternXRef{})
+		parserEval := renderer.NewEvaluator(patternCellXRef(pattern))
+		parserEval.SetOperatorRecording(false)
 		ops, err := parserEval.ParseContentOperators(content)
 		if err != nil {
 			return fmt.Errorf("parse tiling pattern tile content: %w", err)
@@ -210,14 +189,12 @@ func (c *ImageCanvas) DrawTilingPattern(pattern *entity.TilingPattern, bbox [4]f
 		cellTX := -patternBBox[0] * cellScaleX
 		cellTY := -patternBBox[1] * cellScaleY
 
-		cellImg := image.NewRGBA(image.Rect(0, 0, cellW_int, cellH_int))
 		cellCanvas := NewImageCanvas(image.Rect(0, 0, cellW_int, cellH_int)).(*ImageCanvas)
-		cellCanvas.img = cellImg
-		cellCanvas.height = cellH_int
-		cellCanvas.width = cellW_int
+		cellImg := cellCanvas.img
 		cellCanvas.SetPageYOriginPx(cellHPx) // Use float cell height for precise glyph rendering
 
-		cellEval := renderer.NewEvaluator(&patternXRef{})
+		cellEval := renderer.NewEvaluator(patternCellXRef(pattern))
+		cellEval.SetOperatorRecording(false)
 		cellEval.SetCanvas(cellCanvas)
 		setTilingPatternEvaluatorResources(cellEval, pattern, resources)
 		if pattern.IsUncolored() {
@@ -318,6 +295,7 @@ func (c *ImageCanvas) drawTilingPatternByTileReplay(
 			tileCanvas.pageYOriginPx = yOrigin
 
 			tileEval := renderer.NewEvaluator(patternCellXRef(pattern))
+			tileEval.SetOperatorRecording(false)
 			tileEval.SetCanvas(tileCanvas)
 			setTilingPatternEvaluatorResources(tileEval, pattern, resources)
 			if pattern.IsUncolored() {

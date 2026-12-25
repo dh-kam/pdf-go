@@ -4,7 +4,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -29,6 +28,8 @@ const (
 )
 
 type wasmDocument struct {
+	mu       sync.RWMutex
+	closed   bool
 	doc      *pdf.Document
 	renderer *pdf.Renderer
 	backend  string
@@ -89,7 +90,15 @@ func openDocument(_ js.Value, args []js.Value) (any, error) {
 		return nil, fmt.Errorf("openDocument received an empty PDF payload")
 	}
 
-	data := make([]byte, dataValue.Get("byteLength").Int())
+	byteLenVal := dataValue.Get("byteLength")
+	if byteLenVal.Type() != js.TypeNumber {
+		return nil, fmt.Errorf("openDocument payload missing numeric byteLength")
+	}
+	byteLen := byteLenVal.Int()
+	if byteLen <= 0 {
+		return nil, fmt.Errorf("openDocument received invalid payload byteLength %d", byteLen)
+	}
+	data := make([]byte, byteLen)
 	if copied := js.CopyBytesToGo(data, dataValue); copied != len(data) {
 		return nil, fmt.Errorf("copied %d of %d PDF bytes", copied, len(data))
 	}
@@ -152,7 +161,18 @@ func closeDocument(_ js.Value, args []js.Value) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("document id %d not found", id)
 	}
-	if err := entry.doc.Close(); err != nil {
+	entry.mu.Lock()
+	if entry.closed {
+		entry.mu.Unlock()
+		return map[string]any{"id": id, "closed": true}, nil
+	}
+	entry.closed = true
+	if entry.renderer != nil {
+		_ = entry.renderer.Close()
+	}
+	err := entry.doc.Close()
+	entry.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	log.Printf("pdfwasm: closeDocument done id=%d", id)
@@ -166,6 +186,11 @@ func pageInfo(_ js.Value, args []js.Value) (any, error) {
 	entry, err := lookupDocument(args[0].Int())
 	if err != nil {
 		return nil, err
+	}
+	entry.mu.RLock()
+	defer entry.mu.RUnlock()
+	if entry.closed {
+		return nil, fmt.Errorf("document id %d is closed", args[0].Int())
 	}
 	page, err := entry.doc.Page(args[1].Int())
 	if err != nil {
@@ -182,6 +207,11 @@ func renderPage(_ js.Value, args []js.Value) (any, error) {
 	entry, err := lookupDocument(args[0].Int())
 	if err != nil {
 		return nil, err
+	}
+	entry.mu.RLock()
+	defer entry.mu.RUnlock()
+	if entry.closed {
+		return nil, fmt.Errorf("document id %d is closed", args[0].Int())
 	}
 	pageIndex := args[1].Int()
 	page, err := entry.doc.Page(pageIndex)
@@ -200,14 +230,17 @@ func renderPage(_ js.Value, args []js.Value) (any, error) {
 	startedAt := time.Now()
 	log.Printf("pdfwasm: renderPage start id=%d page=%d dpi=%.2f scale=%.2f backend=%s timeout=%s maxPagePixels=%d cache=%t sampling=%s", args[0].Int(), pageIndex, dpi, scale, entry.backend, timeout, maxPagePixels, enableCache, imageSamplingMode)
 
-	if dpi <= 0 {
-		return nil, fmt.Errorf("dpi must be positive")
+	if math.IsNaN(dpi) || math.IsInf(dpi, 0) || dpi <= 0 {
+		return nil, fmt.Errorf("dpi must be a finite positive number")
 	}
-	if scale <= 0 {
-		return nil, fmt.Errorf("scale must be positive")
+	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale <= 0 {
+		return nil, fmt.Errorf("scale must be a finite positive number")
 	}
 	if maxPagePixels > 0 {
-		estimatedPixels := estimatePagePixels(page, dpi, scale)
+		estimatedPixels, estErr := estimatePagePixels(page, dpi, scale)
+		if estErr != nil {
+			return nil, estErr
+		}
 		log.Printf("pdfwasm: renderPage estimate id=%d page=%d pixels=%d", args[0].Int(), pageIndex, estimatedPixels)
 		if estimatedPixels > maxPagePixels {
 			return nil, fmt.Errorf("estimated page size %d pixels exceeds maxPagePixels %d", estimatedPixels, maxPagePixels)
@@ -260,11 +293,10 @@ func apiVersion(_ js.Value, _ []js.Value) (any, error) {
 }
 
 func openPDF(data []byte, password string) (*pdf.Document, error) {
-	reader := bytes.NewReader(data)
 	if password != "" {
-		return pdf.OpenReaderWithPassword(reader, password)
+		return pdf.OpenBytesWithPassword(data, password)
 	}
-	return pdf.OpenReader(reader)
+	return pdf.OpenBytes(data)
 }
 
 func lookupDocument(id int) (*wasmDocument, error) {
@@ -290,7 +322,7 @@ func pageInfoResult(page *pdf.Page) map[string]any {
 	}
 }
 
-func estimatePagePixels(page *pdf.Page, dpi, scale float64) int64 {
+func estimatePagePixels(page *pdf.Page, dpi, scale float64) (int64, error) {
 	box := page.CropBox()
 	width := math.Abs(box[2] - box[0])
 	height := math.Abs(box[3] - box[1])
@@ -298,18 +330,30 @@ func estimatePagePixels(page *pdf.Page, dpi, scale float64) int64 {
 	if rotation == 90 || rotation == 270 {
 		width, height = height, width
 	}
-	pixelWidth := pointsToPixels(width, dpi, scale)
-	pixelHeight := pointsToPixels(height, dpi, scale)
-	return int64(pixelWidth) * int64(pixelHeight)
+	pixelWidth, err := pointsToPixels(width, dpi, scale)
+	if err != nil {
+		return 0, err
+	}
+	pixelHeight, err := pointsToPixels(height, dpi, scale)
+	if err != nil {
+		return 0, err
+	}
+	if pixelWidth > 0 && int64(pixelHeight) > math.MaxInt64/int64(pixelWidth) {
+		return 0, fmt.Errorf("estimated page size %dx%d overflows pixel count", pixelWidth, pixelHeight)
+	}
+	return int64(pixelWidth) * int64(pixelHeight), nil
 }
 
-func pointsToPixels(points, dpi, scale float64) int {
+func pointsToPixels(points, dpi, scale float64) (int, error) {
 	pixels := math.Abs(points) * (dpi / 72.0) * scale
+	if math.IsNaN(pixels) || math.IsInf(pixels, 0) || pixels > float64(math.MaxInt32) {
+		return 0, fmt.Errorf("computed page dimension %v out of range", pixels)
+	}
 	roundedUp := int(math.Ceil(pixels - 1e-9))
 	if roundedUp < 1 {
-		return 1
+		return 1, nil
 	}
-	return roundedUp
+	return roundedUp, nil
 }
 
 func normalizeRotation(rotation int) int {
@@ -329,16 +373,21 @@ func imageToRGBABytes(img image.Image) []byte {
 	bounds := img.Bounds()
 	width := bounds.Dx()
 	height := bounds.Dy()
+	if rgba, ok := img.(*image.RGBA); ok {
+		if rgba.Rect.Min.X == 0 && rgba.Rect.Min.Y == 0 && rgba.Stride == width*4 && len(rgba.Pix) == width*height*4 {
+			return rgba.Pix
+		}
+		pixels := make([]byte, width*height*4)
+		rowBytes := width * 4
+		for y := 0; y < height; y++ {
+			srcStart := rgba.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			copy(pixels[y*rowBytes:(y+1)*rowBytes], rgba.Pix[srcStart:srcStart+rowBytes])
+		}
+		return pixels
+	}
 	rgba := image.NewRGBA(image.Rect(0, 0, width, height))
 	draw.Draw(rgba, rgba.Bounds(), img, bounds.Min, draw.Src)
-
-	pixels := make([]byte, width*height*4)
-	rowBytes := width * 4
-	for y := 0; y < height; y++ {
-		srcStart := y * rgba.Stride
-		copy(pixels[y*rowBytes:(y+1)*rowBytes], rgba.Pix[srcStart:srcStart+rowBytes])
-	}
-	return pixels
+	return rgba.Pix
 }
 
 func optionalObject(args []js.Value, index int) js.Value {
@@ -354,7 +403,7 @@ func optionalObject(args []js.Value, index int) js.Value {
 
 func numberOption(options js.Value, name string, fallback float64) float64 {
 	value := optionValue(options, name)
-	if value.IsUndefined() {
+	if value.IsUndefined() || value.Type() != js.TypeNumber {
 		return fallback
 	}
 	return value.Float()
@@ -362,7 +411,7 @@ func numberOption(options js.Value, name string, fallback float64) float64 {
 
 func intOption(options js.Value, name string, fallback int) int {
 	value := optionValue(options, name)
-	if value.IsUndefined() {
+	if value.IsUndefined() || value.Type() != js.TypeNumber {
 		return fallback
 	}
 	return value.Int()
@@ -370,15 +419,19 @@ func intOption(options js.Value, name string, fallback int) int {
 
 func int64Option(options js.Value, name string, fallback int64) int64 {
 	value := optionValue(options, name)
-	if value.IsUndefined() {
+	if value.IsUndefined() || value.Type() != js.TypeNumber {
 		return fallback
 	}
-	return int64(value.Int())
+	f := value.Float()
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fallback
+	}
+	return int64(f)
 }
 
 func boolOption(options js.Value, name string, fallback bool) bool {
 	value := optionValue(options, name)
-	if value.IsUndefined() {
+	if value.IsUndefined() || value.Type() != js.TypeBoolean {
 		return fallback
 	}
 	return value.Bool()
@@ -386,7 +439,7 @@ func boolOption(options js.Value, name string, fallback bool) bool {
 
 func stringOption(options js.Value, name string, fallback string) string {
 	value := optionValue(options, name)
-	if value.IsUndefined() {
+	if value.IsUndefined() || value.Type() != js.TypeString {
 		return fallback
 	}
 	return value.String()
@@ -394,7 +447,7 @@ func stringOption(options js.Value, name string, fallback string) string {
 
 func durationOption(options js.Value, name string, fallback time.Duration) time.Duration {
 	value := optionValue(options, name)
-	if value.IsUndefined() {
+	if value.IsUndefined() || value.Type() != js.TypeNumber {
 		return fallback
 	}
 	ms := value.Int()

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -425,8 +426,11 @@ func (t *TrueTypeSubsetter) getGlyphData(glyphID uint32) ([]byte, error) {
 	offset := t.locaTable[glyphID]
 	nextOffset := t.locaTable[glyphID+1]
 
-	if offset >= uint32(len(t.glyfTable)) || nextOffset > uint32(len(t.glyfTable)) {
+	if nextOffset < offset || uint64(offset) > uint64(len(t.glyfTable)) || uint64(nextOffset) > uint64(len(t.glyfTable)) {
 		return nil, fmt.Errorf("invalid glyph offset for glyph %d", glyphID)
+	}
+	if offset == nextOffset {
+		return nil, nil
 	}
 
 	return t.glyfTable[offset:nextOffset], nil
@@ -462,6 +466,10 @@ func (t *TrueTypeSubsetter) parseRequiredTables() error {
 	return nil
 }
 
+func tableRangeValid(entry tableEntry, dataLen int) bool {
+	return uint64(entry.offset) <= uint64(dataLen) && uint64(entry.length) <= uint64(dataLen)-uint64(entry.offset)
+}
+
 // parseHeadTable parses the head table to get indexToLocFormat.
 func (t *TrueTypeSubsetter) parseHeadTable() error {
 	entry, ok := t.tables["head"]
@@ -469,7 +477,7 @@ func (t *TrueTypeSubsetter) parseHeadTable() error {
 		return fmt.Errorf("head table not found")
 	}
 
-	if entry.offset+54 > uint32(len(t.data)) {
+	if uint64(entry.offset)+54 > uint64(len(t.data)) {
 		return fmt.Errorf("head table truncated")
 	}
 
@@ -486,7 +494,7 @@ func (t *TrueTypeSubsetter) parseMaxpTable() error {
 		return fmt.Errorf("maxp table not found")
 	}
 
-	if entry.offset+6 > uint32(len(t.data)) {
+	if uint64(entry.offset)+6 > uint64(len(t.data)) {
 		return fmt.Errorf("maxp table truncated")
 	}
 
@@ -508,7 +516,7 @@ func (t *TrueTypeSubsetter) parseLocaTable() error {
 
 	if t.indexToLocFormat == 0 {
 		// Short format (16-bit offsets)
-		if entry.offset+uint32(numEntries*2) > uint32(len(t.data)) {
+		if uint64(entry.offset)+uint64(numEntries)*2 > uint64(len(t.data)) {
 			return fmt.Errorf("loca table truncated")
 		}
 
@@ -519,7 +527,7 @@ func (t *TrueTypeSubsetter) parseLocaTable() error {
 		}
 	} else {
 		// Long format (32-bit offsets)
-		if entry.offset+uint32(numEntries*4) > uint32(len(t.data)) {
+		if uint64(entry.offset)+uint64(numEntries)*4 > uint64(len(t.data)) {
 			return fmt.Errorf("loca table truncated")
 		}
 
@@ -539,7 +547,7 @@ func (t *TrueTypeSubsetter) parseGlyfTable() error {
 		return fmt.Errorf("glyf table not found")
 	}
 
-	if entry.offset+entry.length > uint32(len(t.data)) {
+	if !tableRangeValid(entry, len(t.data)) {
 		return fmt.Errorf("glyf table truncated")
 	}
 
@@ -554,16 +562,19 @@ func (t *TrueTypeSubsetter) parseHmtxTable() error {
 		return fmt.Errorf("hmtx table not found")
 	}
 
-	if entry.offset+entry.length > uint32(len(t.data)) {
+	if !tableRangeValid(entry, len(t.data)) {
 		return fmt.Errorf("hmtx table truncated")
 	}
 
 	data := t.data[entry.offset : entry.offset+entry.length]
 
-	// Get numberOfHMetrics from head table (hhea table actually)
+	// Get numberOfHMetrics from hhea table
 	numHMetrics, err := t.getNumberOfHMetrics()
 	if err != nil {
 		return fmt.Errorf("get number of HMetrics: %w", err)
+	}
+	if numHMetrics == 0 {
+		return fmt.Errorf("invalid numberOfHMetrics: 0")
 	}
 
 	// Parse hmtx table
@@ -581,6 +592,9 @@ func (t *TrueTypeSubsetter) parseHmtxTable() error {
 
 	// Remaining glyphs share the last advanceWidth
 	remainingGlyphs := int(t.numGlyphs) - int(numHMetrics)
+	if remainingGlyphs < 0 {
+		remainingGlyphs = 0
+	}
 	t.lsbTable = make([]int16, remainingGlyphs)
 
 	for i := 0; i < remainingGlyphs && pos+2 <= len(data); i++ {
@@ -598,7 +612,7 @@ func (t *TrueTypeSubsetter) getNumberOfHMetrics() (uint16, error) {
 		return 0, fmt.Errorf("hhea table not found")
 	}
 
-	if entry.offset+36 > uint32(len(t.data)) {
+	if uint64(entry.offset)+36 > uint64(len(t.data)) {
 		return 0, fmt.Errorf("hhea table truncated")
 	}
 
@@ -631,9 +645,13 @@ func (t *TrueTypeSubsetter) subsetGlyfTable() ([]byte, []byte, error) {
 
 		locaEntries = append(locaEntries, currentOffset)
 
-		// Write glyph data
+		// Write glyph data (pad odd lengths to 2-byte boundary for format-0 loca).
 		glyfData.Write(glyphData)
 		currentOffset += uint32(len(glyphData))
+		if t.indexToLocFormat == 0 && len(glyphData)%2 != 0 {
+			glyfData.WriteByte(0)
+			currentOffset++
+		}
 	}
 
 	// Add final loca entry
@@ -674,16 +692,22 @@ func (t *TrueTypeSubsetter) subsetHmtxTable() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if numHMetrics == 0 || len(t.longHorMetric) == 0 {
+		return nil, fmt.Errorf("invalid numberOfHMetrics: %d", numHMetrics)
+	}
 
 	for _, oldGlyphID := range t.glyphOrder {
 		var metric horMetricEntry
 
-		if oldGlyphID < uint32(numHMetrics) {
+		if oldGlyphID < uint32(len(t.longHorMetric)) {
 			metric = t.longHorMetric[oldGlyphID]
 		} else {
 			// Use last advanceWidth
-			metric.advanceWidth = t.longHorMetric[numHMetrics-1].advanceWidth
-			metric.lsb = t.lsbTable[oldGlyphID-uint32(numHMetrics)]
+			metric.advanceWidth = t.longHorMetric[len(t.longHorMetric)-1].advanceWidth
+			lsbIdx := int(oldGlyphID) - int(numHMetrics)
+			if lsbIdx >= 0 && lsbIdx < len(t.lsbTable) {
+				metric.lsb = t.lsbTable[lsbIdx]
+			}
 		}
 
 		if err := binary.Write(&hmtxData, binary.BigEndian, metric.advanceWidth); err != nil {
@@ -700,16 +724,12 @@ func (t *TrueTypeSubsetter) subsetHmtxTable() ([]byte, error) {
 // subsetMaxpTable creates subsetted maxp table.
 func (t *TrueTypeSubsetter) subsetMaxpTable() []byte {
 	entry, ok := t.tables["maxp"]
-	if !ok {
-		// Return basic maxp table if original doesn't exist
+	if !ok || !tableRangeValid(entry, len(t.data)) || entry.length < 6 {
+		// Return basic maxp table if original doesn't exist or is invalid
 		data := make([]byte, 32)
 		binary.BigEndian.PutUint32(data[0:4], 0x00010000)                // Version 1.0
 		binary.BigEndian.PutUint16(data[4:6], uint16(len(t.glyphOrder))) // numGlyphs
 		return data
-	}
-
-	if entry.offset+6 > uint32(len(t.data)) {
-		return make([]byte, 32)
 	}
 
 	// Copy original maxp table
@@ -797,12 +817,18 @@ func (t *TrueTypeSubsetter) buildSubsetFont(glyf, loca, hmtx, maxp, cmap []byte)
 	requiredTables := []string{"head", "hhea", "name", "post", "OS/2"}
 	for _, tag := range requiredTables {
 		if entry, ok := t.tables[tag]; ok {
-			if entry.offset+entry.length <= uint32(len(t.data)) {
+			if tableRangeValid(entry, len(t.data)) {
 				data := make([]byte, entry.length)
 				copy(data, t.data[entry.offset:entry.offset+entry.length])
 				newTables[tag] = PadTable(data)
 			}
 		}
+	}
+
+	// Update hhea numberOfHMetrics to match subsetted hmtx (1 longHorMetric per subset glyph).
+	if hheaData, ok := newTables["hhea"]; ok && len(hheaData) >= 36 {
+		binary.BigEndian.PutUint16(hheaData[34:36], uint16(len(t.glyphOrder)))
+		newTables["hhea"] = hheaData
 	}
 
 	// Update head table checksum adjustment
@@ -817,15 +843,9 @@ func (t *TrueTypeSubsetter) buildSubsetFont(glyf, loca, hmtx, maxp, cmap []byte)
 	for tag := range newTables {
 		tags = append(tags, tag)
 	}
-	for i := 0; i < len(tags); i++ {
-		for j := i + 1; j < len(tags); j++ {
-			if tags[i] > tags[j] {
-				tags[i], tags[j] = tags[j], tags[i]
-			}
-		}
-	}
+	slices.Sort(tags)
 
-	// Write SFNT header
+	// Write SFNT header (12 bytes: sfntVersion(4), numTables(2), searchRange(2), entrySelector(2), rangeShift(2))
 	numTables := uint16(len(newTables))
 	if err := binary.Write(&result, binary.BigEndian, uint32(0x00010000)); err != nil { // SFNT version
 		return nil, err
@@ -834,16 +854,12 @@ func (t *TrueTypeSubsetter) buildSubsetFont(glyf, loca, hmtx, maxp, cmap []byte)
 		return nil, err
 	}
 
-	// Calculate search range
-	searchRange := uint16(16)
-	for (1 << (searchRange / 16)) < numTables {
-		searchRange *= 2
-	}
 	entrySelector := uint16(0)
-	for (1 << (entrySelector + 1)) <= numTables {
+	for (uint32(1) << (entrySelector + 1)) <= uint32(numTables) {
 		entrySelector++
 	}
-	rangeShift := uint32(numTables)*16 - uint32(searchRange)
+	searchRange := uint16(1<<entrySelector) * 16
+	rangeShift := numTables*16 - searchRange
 
 	if err := binary.Write(&result, binary.BigEndian, searchRange); err != nil {
 		return nil, err
@@ -858,11 +874,17 @@ func (t *TrueTypeSubsetter) buildSubsetFont(glyf, loca, hmtx, maxp, cmap []byte)
 	// Calculate table offset (after SFNT header and table directory)
 	tableOffset := uint32(12 + len(newTables)*16)
 
-	// Write table directory entries
+	// Write table directory entries and record head table offset.
 	currentOffset := tableOffset
+	headTableOffset := uint32(0)
+	hasHead := false
 	for _, tag := range tags {
 		data := newTables[tag]
 		checksum := CalculateChecksum(data)
+		if tag == "head" {
+			headTableOffset = currentOffset
+			hasHead = true
+		}
 
 		if _, err := result.WriteString(tag); err != nil {
 			return nil, err
@@ -877,7 +899,7 @@ func (t *TrueTypeSubsetter) buildSubsetFont(glyf, loca, hmtx, maxp, cmap []byte)
 			return nil, err
 		}
 
-		currentOffset += uint32(len(PadTable(data)))
+		currentOffset += uint32(len(data))
 	}
 
 	// Write table data
@@ -890,26 +912,10 @@ func (t *TrueTypeSubsetter) buildSubsetFont(glyf, loca, hmtx, maxp, cmap []byte)
 	// Calculate and set head table checksum adjustment
 	fontData := result.Bytes()
 	checksumAdjustment := 0xB1B0AFBA - CalculateChecksum(fontData)
-
-	// Find head table and update checksum adjustment
-	for _, tag := range tags {
-		if tag == "head" {
-			// Skip to checksum adjustment field in head data
-			for j, tag2 := range tags {
-				if tag2 == "head" {
-					dataOffset := uint32(12 + len(newTables)*16)
-					for k := 0; k < j; k++ {
-						dataOffset += uint32(len(PadTable(newTables[tags[k]])))
-					}
-					// checksum adjustment is at offset 8 in head table
-					headOffset := dataOffset + 8
-					if headOffset+4 <= uint32(len(fontData)) {
-						binary.BigEndian.PutUint32(fontData[headOffset:headOffset+4], checksumAdjustment)
-					}
-					break
-				}
-			}
-			break
+	if hasHead {
+		headOffset := headTableOffset + 8
+		if headOffset+4 <= uint32(len(fontData)) {
+			binary.BigEndian.PutUint32(fontData[headOffset:headOffset+4], checksumAdjustment)
 		}
 	}
 

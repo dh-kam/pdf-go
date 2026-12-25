@@ -96,22 +96,25 @@ func (e *Extractor) Extract(page *entity.Page) (*domainText.TextLayer, error) {
 	}
 
 	layer := textEval.GetTextLayer()
-	fontMappings := buildFontMappings(resources, xref)
 	if len(decodedContents) > 0 {
-		// Fallback parser for text-showing operators (Tj/TJ/'/") with font-aware decoding.
-		fallbackText := extractTextFallback(decodedContents, fontMappings)
 		currentText := strings.TrimSpace(layer.Text())
-		if fallbackText != "" && (currentText == "" || isLikelyGarbledText(currentText)) {
-			layer = &domainText.TextLayer{}
-			layer.AddItem(domainText.TextItem{
-				Text:        fallbackText,
-				Unicode:     fallbackText,
-				WritingMode: domainText.WritingModeHorizontal,
-			})
+		if currentText == "" || isLikelyGarbledText(currentText) {
+			// Fallback parser for text-showing operators (Tj/TJ/'/") with font-aware decoding.
+			fontMappings := buildFontMappings(resources, xref)
+			fallbackText := extractTextFallback(decodedContents, fontMappings)
+			if fallbackText != "" {
+				layer = &domainText.TextLayer{}
+				layer.AddItem(domainText.TextItem{
+					Text:        fallbackText,
+					Unicode:     fallbackText,
+					WritingMode: domainText.WritingModeHorizontal,
+				})
+			}
 		}
 	}
 	if len(layer.GetItems()) == 0 {
 		renderEval := domainrenderer.NewEvaluator(xref)
+		renderEval.SetOperatorRecording(false)
 		if resources != nil {
 			renderEval.SetResources(resources)
 		}
@@ -147,12 +150,14 @@ func ExtractFromStream(stream entity.Object, xref entity.XRef) (string, error) {
 
 	// Process the content stream
 	var err error
+	var decodedData []byte
 	if streamObj, ok := stream.(*entity.Stream); ok {
 		infraStream := pdfstream.NewFromEntity(streamObj)
 		data, decodeErr := infraStream.Decode()
 		if decodeErr != nil {
 			return "", errors.Invalid("text_extraction", decodeErr)
 		}
+		decodedData = data
 		err = textEval.ProcessBytes(data)
 	} else {
 		err = textEval.ProcessObject(stream)
@@ -162,16 +167,10 @@ func ExtractFromStream(stream entity.Object, xref entity.XRef) (string, error) {
 	}
 
 	layer := textEval.GetTextLayer()
-	if len(layer.GetItems()) == 0 {
-		if streamObj, ok := stream.(*entity.Stream); ok {
-			infraStream := pdfstream.NewFromEntity(streamObj)
-			data, decodeErr := infraStream.Decode()
-			if decodeErr == nil {
-				text := extractTextFallback([][]byte{data}, nil)
-				if text != "" {
-					return text, nil
-				}
-			}
+	if len(layer.GetItems()) == 0 && len(decodedData) > 0 {
+		text := extractTextFallback([][]byte{decodedData}, nil)
+		if text != "" {
+			return text, nil
 		}
 	}
 
@@ -252,29 +251,32 @@ func extractTextFromBytes(data []byte, fontMappings map[string]*fontTextMapping)
 			break
 		}
 
-		if token.Type == parser.TokenKeyword && isTextOperatorKeyword(token.Value) {
+		isPDFName := token.Pos >= 0 && token.Pos < len(data) && data[token.Pos] == '/'
+		if token.Type == parser.TokenKeyword && !isPDFName && token.Value != "true" && token.Value != "false" && token.Value != "null" && token.Value != "R" {
 			if _, err := lexer.NextToken(); err != nil {
 				break
 			}
-			switch token.Value {
-			case "Tj":
-				appendTextOperand(&out, operands, 1, fontMappings, currentFont)
-			case "T*":
-				ensureLineBreak(&out)
-			case "'":
-				ensureLineBreak(&out)
-				appendTextOperand(&out, operands, 1, fontMappings, currentFont)
-			case "\"":
-				ensureLineBreak(&out)
-				appendTextOperand(&out, operands, 3, fontMappings, currentFont)
-			case "TJ":
-				appendTextArrayOperand(&out, operands, fontMappings, currentFont)
-			case "ET":
-				if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
-					out.WriteByte('\n')
+			if isTextOperatorKeyword(token.Value) {
+				switch token.Value {
+				case "Tj":
+					appendTextOperand(&out, operands, 1, fontMappings, currentFont)
+				case "T*":
+					ensureLineBreak(&out)
+				case "'":
+					ensureLineBreak(&out)
+					appendTextOperand(&out, operands, 1, fontMappings, currentFont)
+				case "\"":
+					ensureLineBreak(&out)
+					appendTextOperand(&out, operands, 3, fontMappings, currentFont)
+				case "TJ":
+					appendTextArrayOperand(&out, operands, fontMappings, currentFont)
+				case "ET":
+					if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+						out.WriteByte('\n')
+					}
+				case "Tf":
+					currentFont = extractCurrentFontAlias(operands)
 				}
-			case "Tf":
-				currentFont = extractCurrentFontAlias(operands)
 			}
 			operands = operands[:0]
 			continue
@@ -661,14 +663,19 @@ func parseBFRange(tokens []string, start int, codeToUnicode map[string]string, c
 			return len(tokens) - 1
 		}
 
+		const maxBFRangeSpan = 65536
 		switch {
 		case tokens[i] == "[":
 			i++
-			code := low
-			for i < len(tokens) && tokens[i] != "]" && code <= high {
+			code := uint64(low)
+			high64 := uint64(high)
+			for i < len(tokens) && tokens[i] != "]" && code <= high64 {
+				if code-uint64(low) >= maxBFRangeSpan {
+					break
+				}
 				if isHexToken(tokens[i]) {
 					if dst, ok := parseHexToken(tokens[i]); ok {
-						codeToUnicode[string(uint32ToFixedBytes(code, codeLen))] = decodeUnicodeHex(dst)
+						codeToUnicode[string(uint32ToFixedBytes(uint32(code), codeLen))] = decodeUnicodeHex(dst)
 						code++
 					}
 				}
@@ -677,14 +684,25 @@ func parseBFRange(tokens []string, start int, codeToUnicode map[string]string, c
 			for i < len(tokens) && tokens[i] != "]" {
 				i++
 			}
+			if i < len(tokens) && tokens[i] == "]" {
+				i++
+			}
 		case isHexToken(tokens[i]):
 			baseDst, ok := parseHexToken(tokens[i])
+			i++
 			if ok {
-				for code := low; code <= high; code++ {
-					delta := code - low
-					codeToUnicode[string(uint32ToFixedBytes(code, codeLen))] = incrementUnicodeHex(baseDst, delta)
+				span := uint64(high) - uint64(low)
+				if span > maxBFRangeSpan {
+					span = maxBFRangeSpan
+				}
+				limit := uint64(low) + span
+				for code := uint64(low); code <= limit; code++ {
+					delta := uint32(code - uint64(low))
+					codeToUnicode[string(uint32ToFixedBytes(uint32(code), codeLen))] = incrementUnicodeHex(baseDst, delta)
 				}
 			}
+		default:
+			i++
 		}
 	}
 	return i

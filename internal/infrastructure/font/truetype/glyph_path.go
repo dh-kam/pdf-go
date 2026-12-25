@@ -120,8 +120,17 @@ func (p *GlyphPath) AddOffCurvePoint(x, y float64) {
 	})
 }
 
+const maxCompositeGlyphDepth = 32
+
 // parseGlyphOutline parses the glyph outline data from the glyf table.
 func (f *Font) parseGlyphOutline(glyphData []byte, numberOfContours int16) (*GlyphPath, error) {
+	return f.parseGlyphOutlineWithDepth(glyphData, numberOfContours, 0)
+}
+
+func (f *Font) parseGlyphOutlineWithDepth(glyphData []byte, numberOfContours int16, depth int) (*GlyphPath, error) {
+	if depth > maxCompositeGlyphDepth {
+		return nil, fmt.Errorf("composite glyph recursion depth exceeded")
+	}
 	path := NewGlyphPath()
 
 	if numberOfContours == 0 {
@@ -135,11 +144,15 @@ func (f *Font) parseGlyphOutline(glyphData []byte, numberOfContours int16) (*Gly
 	}
 
 	// Composite glyph
-	return f.parseCompositeGlyph(glyphData)
+	return f.parseCompositeGlyphWithDepth(glyphData, depth)
 }
 
 // parseCompositeGlyph parses a composite glyph made of multiple component glyphs.
 func (f *Font) parseCompositeGlyph(data []byte) (*GlyphPath, error) {
+	return f.parseCompositeGlyphWithDepth(data, 0)
+}
+
+func (f *Font) parseCompositeGlyphWithDepth(data []byte, depth int) (*GlyphPath, error) {
 	r := bytes.NewReader(data)
 	path := NewGlyphPath()
 
@@ -260,7 +273,7 @@ func (f *Font) parseCompositeGlyph(data []byte) (*GlyphPath, error) {
 		}
 
 		// Parse the component glyph recursively
-		componentPath, err := f.parseGlyphOutline(componentGlyphData.Instructions, componentGlyphData.NumberOfContours)
+		componentPath, err := f.parseGlyphOutlineWithDepth(componentGlyphData.Instructions, componentGlyphData.NumberOfContours, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse component glyph %d: %w", glyphIndex, err)
 		}
@@ -324,118 +337,118 @@ func (f *Font) transformAndAddPath(mainPath, componentPath *GlyphPath, transform
 
 // parseSimpleGlyph parses a simple (non-composite) glyph.
 func (f *Font) parseSimpleGlyph(data []byte, numContours int16) (*GlyphPath, error) {
-	r := bytes.NewReader(data)
 	path := NewGlyphPath()
+	pos := 0
 
-	// Read end points of contours
+	// Read end points of contours and validate monotonic ordering.
+	endPtsLen := int(numContours) * 2
+	if endPtsLen > len(data) {
+		return nil, fmt.Errorf("failed to read endpoint: truncated glyf data")
+	}
 	endPts := make([]uint16, numContours)
 	for i := int16(0); i < numContours; i++ {
-		if err := binary.Read(r, binary.BigEndian, &endPts[i]); err != nil {
-			return nil, fmt.Errorf("failed to read endpoint: %w", err)
+		ep := binary.BigEndian.Uint16(data[pos : pos+2])
+		pos += 2
+		if i > 0 && ep < endPts[i-1] {
+			return nil, fmt.Errorf("invalid non-monotonic contour endpoint %d < %d", ep, endPts[i-1])
 		}
+		endPts[i] = ep
 	}
 
 	// Skip instruction length and instructions
-	var instLen uint16
-	if err := binary.Read(r, binary.BigEndian, &instLen); err != nil {
-		return nil, fmt.Errorf("failed to read instruction length: %w", err)
+	if pos+2 > len(data) {
+		return nil, fmt.Errorf("failed to read instruction length: truncated glyf data")
 	}
-	if instLen > 0 {
-		if _, err := r.Seek(int64(instLen), io.SeekCurrent); err != nil {
-			return nil, fmt.Errorf("failed to skip instructions: %w", err)
-		}
+	instLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+	pos += 2
+	if pos+instLen > len(data) {
+		return nil, fmt.Errorf("failed to skip instructions: truncated glyf data")
 	}
+	pos += instLen
 
 	// Read flags
-	var flags []byte
 	totalPoints := int(endPts[numContours-1]) + 1
-	for i := 0; i < totalPoints; {
-		flag := byte(0)
-		if err := binary.Read(r, binary.BigEndian, &flag); err != nil {
-			return nil, fmt.Errorf("failed to read flag: %w", err)
+	flags := make([]byte, 0, totalPoints)
+	for len(flags) < totalPoints {
+		if pos >= len(data) {
+			return nil, fmt.Errorf("failed to read flag: truncated glyf data")
 		}
+		flag := data[pos]
+		pos++
 		flags = append(flags, flag)
-		i++
 
 		// Repeat flag if bit 3 is set
 		if flag&0x8 != 0 {
-			var repeatCount byte
-			if err := binary.Read(r, binary.BigEndian, &repeatCount); err != nil {
-				return nil, fmt.Errorf("failed to read repeat count: %w", err)
+			if pos >= len(data) {
+				return nil, fmt.Errorf("failed to read repeat count: truncated glyf data")
 			}
-			for j := byte(0); j < repeatCount; j++ {
+			repeatCount := int(data[pos])
+			pos++
+			if len(flags)+repeatCount > totalPoints {
+				repeatCount = totalPoints - len(flags)
+			}
+			for j := 0; j < repeatCount; j++ {
 				flags = append(flags, flag)
-				i++
 			}
 		}
 	}
 
 	// Read X coordinates (delta-encoded; first point is relative to 0)
 	xCoords := make([]int16, totalPoints)
+	var prevX int16
 	for i := 0; i < totalPoints; i++ {
 		flag := flags[i]
-		var prevX int16
-		if i > 0 {
-			prevX = xCoords[i-1]
-		}
 		switch {
 		case flag&0x2 != 0:
-			// 1-byte delta
-			var dx uint8
-			if err := binary.Read(r, binary.BigEndian, &dx); err != nil {
-				return nil, fmt.Errorf("failed to read x delta: %w", err)
+			if pos >= len(data) {
+				return nil, fmt.Errorf("failed to read x delta: truncated glyf data")
 			}
+			dx := int16(data[pos])
+			pos++
 			if flag&0x10 != 0 {
-				// Positive
-				xCoords[i] = prevX + int16(dx)
+				prevX += dx
 			} else {
-				xCoords[i] = prevX - int16(dx)
+				prevX -= dx
 			}
 		case flag&0x10 != 0:
 			// Same as previous
-			xCoords[i] = prevX
 		default:
-			// 2-byte delta
-			var dx int16
-			if err := binary.Read(r, binary.BigEndian, &dx); err != nil {
-				return nil, fmt.Errorf("failed to read x delta: %w", err)
+			if pos+2 > len(data) {
+				return nil, fmt.Errorf("failed to read x delta: truncated glyf data")
 			}
-			xCoords[i] = prevX + dx
+			prevX += int16(binary.BigEndian.Uint16(data[pos : pos+2]))
+			pos += 2
 		}
+		xCoords[i] = prevX
 	}
 
 	// Read Y coordinates (delta-encoded; first point is relative to 0)
 	yCoords := make([]int16, totalPoints)
+	var prevY int16
 	for i := 0; i < totalPoints; i++ {
 		flag := flags[i]
-		var prevY int16
-		if i > 0 {
-			prevY = yCoords[i-1]
-		}
 		switch {
 		case flag&0x4 != 0:
-			// 1-byte delta
-			var dy uint8
-			if err := binary.Read(r, binary.BigEndian, &dy); err != nil {
-				return nil, fmt.Errorf("failed to read y delta: %w", err)
+			if pos >= len(data) {
+				return nil, fmt.Errorf("failed to read y delta: truncated glyf data")
 			}
+			dy := int16(data[pos])
+			pos++
 			if flag&0x20 != 0 {
-				// Positive
-				yCoords[i] = prevY + int16(dy)
+				prevY += dy
 			} else {
-				yCoords[i] = prevY - int16(dy)
+				prevY -= dy
 			}
 		case flag&0x20 != 0:
 			// Same as previous
-			yCoords[i] = prevY
 		default:
-			// 2-byte delta
-			var dy int16
-			if err := binary.Read(r, binary.BigEndian, &dy); err != nil {
-				return nil, fmt.Errorf("failed to read y delta: %w", err)
+			if pos+2 > len(data) {
+				return nil, fmt.Errorf("failed to read y delta: truncated glyf data")
 			}
-			yCoords[i] = prevY + dy
+			prevY += int16(binary.BigEndian.Uint16(data[pos : pos+2]))
+			pos += 2
 		}
+		yCoords[i] = prevY
 	}
 
 	// Convert points to path using TrueType quadratic spline rules.
@@ -443,9 +456,13 @@ func (f *Font) parseSimpleGlyph(data []byte, numContours int16) (*GlyphPath, err
 	// midpoint between them (TrueType spec section 2).
 	contourStart := 0
 	for _, endPt := range endPts {
-		n := int(endPt) - contourStart + 1
+		endIdx := int(endPt)
+		if endIdx < contourStart || endIdx >= totalPoints {
+			return nil, fmt.Errorf("invalid contour range [%d..%d] (total=%d)", contourStart, endIdx, totalPoints)
+		}
+		n := endIdx - contourStart + 1
 		if n == 0 {
-			contourStart = int(endPt) + 1
+			contourStart = endIdx + 1
 			continue
 		}
 

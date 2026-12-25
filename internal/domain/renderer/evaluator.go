@@ -7,6 +7,7 @@ package renderer
 import (
 	"fmt"
 	stdimage "image"
+	"image/color"
 	"strings"
 	"sync"
 
@@ -93,7 +94,9 @@ type textCodeUnit struct {
 }
 
 type embeddedFontCacheKey struct {
-	sum  [32]byte
+	hash uint64
+	head [8]byte
+	tail [8]byte
 	size int
 }
 
@@ -224,7 +227,10 @@ type ColorSpace struct {
 
 // Color represents a color value.
 type Color struct {
-	Hex string // e.g., "FF0000" for red
+	Hex         string // e.g., "FF0000" for red
+	opaqueColor color.Color
+	r, g, b     uint8
+	hasRGB      bool
 }
 
 // Operator represents a PDF graphics operator.

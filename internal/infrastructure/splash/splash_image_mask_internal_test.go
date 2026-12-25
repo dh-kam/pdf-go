@@ -70,7 +70,7 @@ func TestMaskScaleHalfDown(t *testing.T) {
 }
 
 func TestMaskScalePrimeRatio(t *testing.T) {
-	src := makeMaskSrc(7, 5, func(x, y int) byte { return byte(x + y) % 2 })
+	src := makeMaskSrc(7, 5, func(x, y int) byte { return byte(x+y) % 2 })
 	s := newMaskRGBSplash(16, 16)
 	mat := [6]float64{11, 0, 0, 13, 0, 0}
 	if err := s.FillImageMask(src, 7, 5, mat, false); err != nil {

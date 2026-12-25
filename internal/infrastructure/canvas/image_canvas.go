@@ -472,8 +472,8 @@ func (c *ImageCanvas) updateClipMask(previousClipPath *graphics.Path) {
 				continue
 			}
 
-			// Create temporary mask for this subpath
-			subMask := image.NewAlpha(image.Rect(0, 0, c.width, c.height))
+			// Size temporary mask to subBounds (not full page) and XOR directly via Pix.
+			subMask := image.NewAlpha(subBounds)
 
 			// Rasterize this subpath
 			ras := vector.NewRasterizer(subBounds.Dx(), subBounds.Dy())
@@ -487,19 +487,21 @@ func (c *ImageCanvas) updateClipMask(previousClipPath *graphics.Path) {
 				"updateClipMask (subpath)",
 			)
 
-			// XOR with main clip mask (this implements even-odd rule)
-			maskBounds := nextMask.Bounds()
-			for y := maskBounds.Min.Y; y < maskBounds.Max.Y; y++ {
-				for x := maskBounds.Min.X; x < maskBounds.Max.X; x++ {
-					currentAlpha := nextMask.AlphaAt(x, y).A
-					subAlpha := subMask.AlphaAt(x, y).A
-
-					// XOR: flip if this pixel is set in submask
-					if subAlpha > 128 {
-						if currentAlpha > 0 {
-							nextMask.SetAlpha(x, y, color.Alpha{A: 0})
+			// XOR with main clip mask over the intersection region.
+			overlap := subBounds.Intersect(nextMask.Bounds())
+			if overlap.Empty() {
+				continue
+			}
+			w := overlap.Dx()
+			for y := overlap.Min.Y; y < overlap.Max.Y; y++ {
+				dstRow := nextMask.Pix[(y-nextMask.Rect.Min.Y)*nextMask.Stride+(overlap.Min.X-nextMask.Rect.Min.X):]
+				srcRow := subMask.Pix[(y-subMask.Rect.Min.Y)*subMask.Stride+(overlap.Min.X-subMask.Rect.Min.X):]
+				for x := 0; x < w; x++ {
+					if srcRow[x] > 128 {
+						if dstRow[x] > 0 {
+							dstRow[x] = 0
 						} else {
-							nextMask.SetAlpha(x, y, color.Alpha{A: 255})
+							dstRow[x] = 255
 						}
 					}
 				}
@@ -522,11 +524,18 @@ func (c *ImageCanvas) updateClipMask(previousClipPath *graphics.Path) {
 	// PDF clipping path semantics intersect the new clip with the existing clip.
 	if previousMask != nil {
 		maskBounds := nextMask.Bounds()
-		for y := maskBounds.Min.Y; y < maskBounds.Max.Y; y++ {
-			for x := maskBounds.Min.X; x < maskBounds.Max.X; x++ {
-				nextAlpha := nextMask.AlphaAt(x, y).A
-				prevAlpha := previousMask.AlphaAt(x, y).A
-				nextMask.SetAlpha(x, y, color.Alpha{A: intersectClipMaskAlpha(prevAlpha, nextAlpha)})
+		prevBounds := previousMask.Bounds()
+		if maskBounds == prevBounds && nextMask.Stride == previousMask.Stride {
+			for i, nextAlpha := range nextMask.Pix {
+				nextMask.Pix[i] = intersectClipMaskAlpha(previousMask.Pix[i], nextAlpha)
+			}
+		} else {
+			for y := maskBounds.Min.Y; y < maskBounds.Max.Y; y++ {
+				dstRow := nextMask.Pix[(y-maskBounds.Min.Y)*nextMask.Stride:]
+				for x := maskBounds.Min.X; x < maskBounds.Max.X; x++ {
+					prevAlpha := previousMask.AlphaAt(x, y).A
+					dstRow[x-maskBounds.Min.X] = intersectClipMaskAlpha(prevAlpha, dstRow[x-maskBounds.Min.X])
+				}
 			}
 		}
 	}
@@ -548,11 +557,30 @@ func clipPathsEqual(left, right *graphics.Path) bool {
 		return false
 	}
 	for i := range leftCommands {
-		if !reflect.DeepEqual(leftCommands[i], rightCommands[i]) {
+		if !pathCommandsEqual(leftCommands[i], rightCommands[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func pathCommandsEqual(a, b graphics.PathCommand) bool {
+	switch ca := a.(type) {
+	case *graphics.MoveTo:
+		cb, ok := b.(*graphics.MoveTo)
+		return ok && ca != nil && cb != nil && *ca == *cb
+	case *graphics.LineTo:
+		cb, ok := b.(*graphics.LineTo)
+		return ok && ca != nil && cb != nil && *ca == *cb
+	case *graphics.CurveTo:
+		cb, ok := b.(*graphics.CurveTo)
+		return ok && ca != nil && cb != nil && *ca == *cb
+	case *graphics.ClosePath:
+		_, ok := b.(*graphics.ClosePath)
+		return ok
+	default:
+		return reflect.DeepEqual(a, b)
+	}
 }
 
 func intersectClipMaskAlpha(previousAlpha, nextAlpha uint8) uint8 {

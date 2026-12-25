@@ -224,9 +224,9 @@ func (c *splashCanvas) fillPendingTilingPatternPoppler(evenOdd bool) bool {
 	// Transform device clip bbox into pattern space (Gfx.cc:2118-2179).
 	pXMin, pYMin, pXMax, pYMax := transformedBBoxBounds([4]float64{cxMin, cyMin, cxMax, cyMax}, invCTM)
 	x0 := int(math.Ceil((pXMin - bbox[2]) / xStep))
-	x1 := int(math.Floor((pXMax - bbox[0]) / xStep)) + 1
+	x1 := int(math.Floor((pXMax-bbox[0])/xStep)) + 1
 	y0 := int(math.Ceil((pYMin - bbox[3]) / yStep))
-	y1 := int(math.Floor((pYMax - bbox[1]) / yStep)) + 1
+	y1 := int(math.Floor((pYMax-bbox[1])/yStep)) + 1
 	if x1 <= x0 || y1 <= y0 {
 		_ = c.s.RestoreState()
 		return true

@@ -344,11 +344,41 @@ func expandPageBitmap(page *stdimage.Gray, newHeight int, defaultPixel bool) (*s
 	if err := validateJBIG2Dimensions(width, newHeight); err != nil {
 		return nil, errors.Invalid("jbig2_page_dimensions", err)
 	}
-	expanded := stdimage.NewGray(stdimage.Rect(0, 0, width, newHeight))
 	fill := uint8(0xff)
 	if defaultPixel {
 		fill = 0x00
 	}
+	if page.Stride == width && page.Rect.Min.X == 0 && page.Rect.Min.Y == 0 {
+		needed := newHeight * width
+		if cap(page.Pix) >= needed {
+			page.Pix = page.Pix[:needed]
+			tail := page.Pix[oldHeight*width : needed]
+			for i := range tail {
+				tail[i] = fill
+			}
+			page.Rect.Max.Y = newHeight
+			return page, nil
+		}
+		capHeight := newHeight
+		if oldHeight > 0 && oldHeight*2 > capHeight {
+			capHeight = oldHeight * 2
+		}
+		if validateJBIG2Dimensions(width, capHeight) != nil {
+			capHeight = newHeight
+		}
+		pix := make([]uint8, needed, capHeight*width)
+		copy(pix, page.Pix[:oldHeight*width])
+		tail := pix[oldHeight*width : needed]
+		for i := range tail {
+			tail[i] = fill
+		}
+		return &stdimage.Gray{
+			Pix:    pix,
+			Stride: width,
+			Rect:   stdimage.Rect(0, 0, width, newHeight),
+		}, nil
+	}
+	expanded := stdimage.NewGray(stdimage.Rect(0, 0, width, newHeight))
 	for y := 0; y < oldHeight; y++ {
 		copy(expanded.Pix[y*expanded.Stride:y*expanded.Stride+width], page.Pix[y*page.Stride:y*page.Stride+width])
 	}

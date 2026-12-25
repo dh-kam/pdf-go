@@ -249,7 +249,7 @@ func ParseGSUBTable(data []byte) (*GSUBTable, error) {
 	lookupListOffset := binary.BigEndian.Uint16(data[8:10])
 	featureVariationsOffset := uint32(0)
 
-	if gsub.Version >= 0x00010000 {
+	if gsub.Version >= 0x00010001 {
 		if len(data) >= 14 {
 			featureVariationsOffset = binary.BigEndian.Uint32(data[10:14])
 		}
@@ -302,7 +302,7 @@ func ParseGSUBTable(data []byte) (*GSUBTable, error) {
 
 // parseGSUBSubTable parses a GSUB subtable.
 func parseGSUBSubTable(data []byte, offset uint32, lookupType uint16) (LookupSubTable, error) {
-	if offset >= uint32(len(data)) {
+	if uint64(offset)+2 > uint64(len(data)) {
 		return nil, fmt.Errorf("subtable offset out of bounds")
 	}
 
@@ -338,7 +338,7 @@ func parseGSUBSubTable(data []byte, offset uint32, lookupType uint16) (LookupSub
 // parseSingleSubstSubTable parses a single substitution subtable.
 func parseSingleSubstSubTable(data []byte, offset uint32, format uint16) (LookupSubTable, error) {
 	if format == 1 {
-		if offset+6 > uint32(len(data)) {
+		if uint64(offset)+8 > uint64(len(data)) {
 			return nil, fmt.Errorf("single subst format 1 truncated")
 		}
 
@@ -404,7 +404,7 @@ func parseMultipleSubstSubTable(data []byte, offset uint32, format uint16) (Look
 		return nil, fmt.Errorf("unsupported multiple subst format: %d", format)
 	}
 
-	if offset+6 > uint32(len(data)) {
+	if uint64(offset)+8 > uint64(len(data)) {
 		return nil, fmt.Errorf("multiple subst format 1 truncated")
 	}
 
@@ -430,7 +430,7 @@ func parseMultipleSubstSubTable(data []byte, offset uint32, format uint16) (Look
 	// Parse sequence offsets
 	sequenceOffsets := make([]uint16, subTable.SequenceCount)
 	for i := uint16(0); i < subTable.SequenceCount; i++ {
-		if offset+2 > uint32(len(data)) {
+		if uint64(offset)+2 > uint64(len(data)) {
 			return nil, fmt.Errorf("sequence offset truncated")
 		}
 		sequenceOffsets[i] = binary.BigEndian.Uint16(data[offset : offset+2])
@@ -441,7 +441,7 @@ func parseMultipleSubstSubTable(data []byte, offset uint32, format uint16) (Look
 	subTable.Sequences = make([]Sequence, subTable.SequenceCount)
 	for i, seqOffset := range sequenceOffsets {
 		seqData := getTableData(data, offset+uint32(seqOffset))
-		if seqData == nil {
+		if len(seqData) < 2 {
 			continue
 		}
 
@@ -452,11 +452,12 @@ func parseMultipleSubstSubTable(data []byte, offset uint32, format uint16) (Look
 
 		// Parse substitute glyphs
 		substitutes := make([]uint16, glyphCount)
-		for j := uint16(0); j < glyphCount; j++ {
-			if uint32(2+j*2) > uint32(len(seqData)) {
+		for j := uint32(0); j < uint32(glyphCount); j++ {
+			pos := 2 + j*2
+			if pos+2 > uint32(len(seqData)) {
 				break
 			}
-			substitutes[j] = binary.BigEndian.Uint16(seqData[2+j*2 : 2+j*2+2])
+			substitutes[j] = binary.BigEndian.Uint16(seqData[pos : pos+2])
 		}
 		subTable.Sequences[i].Substitutes = substitutes
 	}
@@ -470,7 +471,7 @@ func parseAlternateSubstSubTable(data []byte, offset uint32, format uint16) (Loo
 		return nil, fmt.Errorf("unsupported alternate subst format: %d", format)
 	}
 
-	if offset+6 > uint32(len(data)) {
+	if uint64(offset)+8 > uint64(len(data)) {
 		return nil, fmt.Errorf("alternate subst format 1 truncated")
 	}
 
@@ -496,7 +497,7 @@ func parseAlternateSubstSubTable(data []byte, offset uint32, format uint16) (Loo
 	// Parse alternate set offsets
 	alternateSetOffsets := make([]uint16, alternateSetCount)
 	for i := uint16(0); i < alternateSetCount; i++ {
-		if offset+2 > uint32(len(data)) {
+		if uint64(offset)+2 > uint64(len(data)) {
 			return nil, fmt.Errorf("alternate set offset truncated")
 		}
 		alternateSetOffsets[i] = binary.BigEndian.Uint16(data[offset : offset+2])
@@ -507,7 +508,7 @@ func parseAlternateSubstSubTable(data []byte, offset uint32, format uint16) (Loo
 	subTable.AlternateSet = make([]AlternateSet, alternateSetCount)
 	for i, setOffset := range alternateSetOffsets {
 		setData := getTableData(data, offset+uint32(setOffset))
-		if setData == nil {
+		if len(setData) < 2 {
 			continue
 		}
 
@@ -518,11 +519,12 @@ func parseAlternateSubstSubTable(data []byte, offset uint32, format uint16) (Loo
 
 		// Parse alternates
 		alternates := make([]uint16, alternateCount)
-		for j := uint16(0); j < alternateCount; j++ {
-			if uint32(2+j*2) > uint32(len(setData)) {
+		for j := uint32(0); j < uint32(alternateCount); j++ {
+			pos := 2 + j*2
+			if pos+2 > uint32(len(setData)) {
 				break
 			}
-			alternates[j] = binary.BigEndian.Uint16(setData[2+j*2 : 2+j*2+2])
+			alternates[j] = binary.BigEndian.Uint16(setData[pos : pos+2])
 		}
 		subTable.AlternateSet[i].Alternates = alternates
 	}
@@ -536,7 +538,7 @@ func parseLigatureSubstSubTable(data []byte, offset uint32, format uint16) (Look
 		return nil, fmt.Errorf("unsupported ligature subst format: %d", format)
 	}
 
-	if offset+6 > uint32(len(data)) {
+	if uint64(offset)+8 > uint64(len(data)) {
 		return nil, fmt.Errorf("ligature subst format 1 truncated")
 	}
 
@@ -562,7 +564,7 @@ func parseLigatureSubstSubTable(data []byte, offset uint32, format uint16) (Look
 	// Parse ligature set offsets
 	ligSetOffsets := make([]uint16, subTable.LigSetCount)
 	for i := uint16(0); i < subTable.LigSetCount; i++ {
-		if offset+2 > uint32(len(data)) {
+		if uint64(offset)+2 > uint64(len(data)) {
 			return nil, fmt.Errorf("ligature set offset truncated")
 		}
 		ligSetOffsets[i] = binary.BigEndian.Uint16(data[offset : offset+2])
@@ -573,7 +575,7 @@ func parseLigatureSubstSubTable(data []byte, offset uint32, format uint16) (Look
 	subTable.LigatureSets = make([]LigatureSet, subTable.LigSetCount)
 	for i, setOffset := range ligSetOffsets {
 		setData := getTableData(data, offset+uint32(setOffset))
-		if setData == nil {
+		if len(setData) < 2 {
 			continue
 		}
 
@@ -582,22 +584,22 @@ func parseLigatureSubstSubTable(data []byte, offset uint32, format uint16) (Look
 			LigatureCount: ligCount,
 		}
 
-		// Parse ligature offsets
+		// Parse ligature offsets relative to setData start.
 		ligOffsets := make([]uint16, ligCount)
-		setOffset += 2
+		pos := uint32(2)
 		for j := uint16(0); j < ligCount; j++ {
-			if uint32(setOffset)+2 > uint32(len(setData)) {
+			if pos+2 > uint32(len(setData)) {
 				break
 			}
-			ligOffsets[j] = binary.BigEndian.Uint16(setData[setOffset : setOffset+2])
-			setOffset += 2
+			ligOffsets[j] = binary.BigEndian.Uint16(setData[pos : pos+2])
+			pos += 2
 		}
 
 		// Parse ligatures
 		ligatures := make([]Ligature, ligCount)
 		for j, ligOffset := range ligOffsets {
 			ligData := getTableData(setData, uint32(ligOffset))
-			if ligData == nil || len(ligData) < 6 {
+			if len(ligData) < 4 {
 				continue
 			}
 
@@ -609,13 +611,18 @@ func parseLigatureSubstSubTable(data []byte, offset uint32, format uint16) (Look
 				CompCount: compCount,
 			}
 
+			if compCount <= 1 {
+				continue
+			}
 			// Parse components
-			components := make([]uint16, compCount-1)
-			for k := uint16(0); k < compCount-1; k++ {
-				if uint32(4+k*2) > uint32(len(ligData)) {
+			numComps := uint32(compCount - 1)
+			components := make([]uint16, numComps)
+			for k := uint32(0); k < numComps; k++ {
+				compPos := 4 + k*2
+				if compPos+2 > uint32(len(ligData)) {
 					break
 				}
-				components[k] = binary.BigEndian.Uint16(ligData[4+k*2 : 4+k*2+2])
+				components[k] = binary.BigEndian.Uint16(ligData[compPos : compPos+2])
 			}
 			ligatures[j].Components = components
 		}
@@ -631,7 +638,7 @@ func parseContextSubstSubTable(data []byte, offset uint32, format uint16) (Looku
 		return nil, fmt.Errorf("unsupported context subst format: %d", format)
 	}
 
-	if offset+6 > uint32(len(data)) {
+	if uint64(offset)+10 > uint64(len(data)) {
 		return nil, fmt.Errorf("context subst format 1 truncated")
 	}
 
@@ -771,6 +778,9 @@ func parseChainContextSubstFormat1(data []byte, offset uint32) (LookupSubTable, 
 	}
 
 	// Parse subst count and records
+	if uint64(offset)+2 > uint64(len(data)) {
+		return nil, fmt.Errorf("chain context subst count truncated")
+	}
 	substCount := binary.BigEndian.Uint16(data[offset : offset+2])
 	offset += 2
 
@@ -838,6 +848,9 @@ func parseChainContextSubstFormat2(data []byte, offset uint32) (LookupSubTable, 
 	}
 
 	offset += 10
+	if uint64(offset)+2 > uint64(len(data)) {
+		return nil, fmt.Errorf("chain context subst format 2 count truncated")
+	}
 	substCount := binary.BigEndian.Uint16(data[offset : offset+2])
 	offset += 2
 
@@ -945,7 +958,7 @@ func parseReverseChainSubstSubTable(data []byte, offset uint32, format uint16) (
 
 // parseCoverage parses a coverage table.
 func parseCoverage(data []byte) (Coverage, error) {
-	if len(data) < 2 {
+	if len(data) < 4 {
 		return Coverage{}, fmt.Errorf("coverage table too short")
 	}
 
@@ -987,7 +1000,7 @@ func parseCoverage(data []byte) (Coverage, error) {
 
 // parseClassDef parses a class definition table.
 func parseClassDef(data []byte) (*ClassDef, error) {
-	if len(data) < 2 {
+	if len(data) < 4 {
 		return nil, fmt.Errorf("class def table too short")
 	}
 
@@ -996,39 +1009,20 @@ func parseClassDef(data []byte) (*ClassDef, error) {
 	classDef.ClassFormat = classFormat
 	classDef.Classes = make(map[uint16]uint16)
 
-	if classFormat == 1 {
-		// Format 1: Class ranges
+	if classFormat == 1 || classFormat == 2 {
 		classRangeCount := binary.BigEndian.Uint16(data[2:4])
 
-		offset := 4
+		offset := uint32(4)
 		for i := uint16(0); i < classRangeCount; i++ {
-			if uint32(offset+6) > uint32(len(data)) {
-				break
-			}
-			startGlyph := binary.BigEndian.Uint16(data[offset : offset+2])
-			endGlyph := binary.BigEndian.Uint16(data[offset+2 : offset+4])
-			class := binary.BigEndian.Uint16(data[offset+4 : offset+6])
-
-			for glyphID := startGlyph; glyphID <= endGlyph; glyphID++ {
-				classDef.Classes[glyphID] = class
-			}
-			offset += 6
-		}
-	} else if classFormat == 2 {
-		// Format 2: Class ranges (more efficient)
-		classRangeCount := binary.BigEndian.Uint16(data[2:4])
-
-		offset := 4
-		for i := uint16(0); i < classRangeCount; i++ {
-			if uint32(offset+6) > uint32(len(data)) {
+			if uint64(offset)+6 > uint64(len(data)) {
 				break
 			}
 			start := binary.BigEndian.Uint16(data[offset : offset+2])
 			end := binary.BigEndian.Uint16(data[offset+2 : offset+4])
 			class := binary.BigEndian.Uint16(data[offset+4 : offset+6])
 
-			for glyphID := start; glyphID <= end; glyphID++ {
-				classDef.Classes[glyphID] = class
+			for glyphID := uint32(start); glyphID <= uint32(end); glyphID++ {
+				classDef.Classes[uint16(glyphID)] = class
 			}
 			offset += 6
 		}

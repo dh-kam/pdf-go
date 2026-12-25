@@ -20,10 +20,23 @@ func (f *Font) RenderGlyph(glyph uint32, size float64) (result *entity.GlyphPath
 	return f.renderGlyphGoParser(glyph, size)
 }
 
+func (f *Font) freeTypeFace() *ftcgo.FaceHandle {
+	if f == nil || len(f.data) == 0 {
+		return nil
+	}
+	f.ftFaceOnce.Do(func() {
+		f.ftFace = ftcgo.OpenFace(f.data)
+	})
+	return f.ftFace
+}
+
 // RenderGlyphBitmap renders the glyph as a grayscale bitmap through the pure Go FreeType adapter.
 func (f *Font) RenderGlyphBitmap(glyph uint32, sizePt float64, dpi int) ([]byte, int, int, int, int, error) {
 	if !freeTypeGoBitmapAdapterEnabled() || len(f.data) == 0 || !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("truetype: pure Go FreeType adapter not available")
+	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndex(glyph, sizePt, dpi)
 	}
 	return ftcgo.RenderGlyphBitmapByIndex(f.data, glyph, sizePt, dpi)
 }
@@ -33,6 +46,9 @@ func (f *Font) RenderGlyphBitmapPhased(glyph uint32, sizePt float64, dpi int, ph
 	if !freeTypeGoBitmapAdapterEnabled() || len(f.data) == 0 || !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("truetype: pure Go FreeType adapter not available for phased rendering")
 	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndexPhased(glyph, sizePt, dpi, phaseX, phaseY)
+	}
 	return ftcgo.RenderGlyphBitmapByIndexPhased(f.data, glyph, sizePt, dpi, phaseX, phaseY)
 }
 
@@ -41,6 +57,9 @@ func (f *Font) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, 
 	if !freeTypeGoBitmapAdapterEnabled() || len(f.data) == 0 || !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("truetype: pure Go FreeType adapter not available for transformed rendering")
 	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndexTransformedPhased(glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
+	}
 	return ftcgo.RenderGlyphBitmapByIndexTransformedPhased(f.data, glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
 }
 
@@ -48,6 +67,9 @@ func (f *Font) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, 
 func (f *Font) RenderGlyphBitmapMatrixPhased(glyph uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
 	if !freeTypeGoBitmapAdapterEnabled() || len(f.data) == 0 || !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("truetype: pure Go FreeType adapter not available for matrix rendering")
+	}
+	if face := f.freeTypeFace(); face != nil {
+		return face.RenderGlyphBitmapByIndexMatrixPhased(glyph, sizePt, matrix, phaseX, phaseY)
 	}
 	return ftcgo.RenderGlyphBitmapByIndexMatrixPhased(f.data, glyph, sizePt, matrix, phaseX, phaseY)
 }

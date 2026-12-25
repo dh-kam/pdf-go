@@ -62,26 +62,10 @@ func (d *Document) ExportPages(path string, startPage, endPage int, includeAnnot
 		}
 	}
 
-	oldPageOrder := d.PageOrder()
-	oldAnnots := d.snapshotAnnotationOverrides()
-	oldFormValues := d.snapshotFormValueOverrides()
-	oldFormOptions := d.snapshotFormOptionOverrides()
-
-	restore := func() {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-
-		d.pageOrder = append([]int(nil), oldPageOrder...)
-		d.annotationOverrides = oldAnnots
-		d.formValues = oldFormValues
-		d.formOptions = oldFormOptions
-	}
-	defer restore()
-
-	d.mu.Lock()
-	d.pageOrder = append([]int(nil), selected...)
+	// Build isolated snapshot maps without mutating live Document state (race-free).
+	annots := d.snapshotAnnotationOverrides()
 	for _, sourceIndex := range selected {
-		current, ok := d.annotationOverrides[sourceIndex]
+		current, ok := annots[sourceIndex]
 		if !ok {
 			current = baseSnapshots[sourceIndex]
 		}
@@ -95,15 +79,34 @@ func (d *Document) ExportPages(path string, startPage, endPage int, includeAnnot
 			next = []annotationSnapshot{}
 		}
 
-		d.annotationOverrides[sourceIndex] = cloneAnnotationSnapshots(next)
+		annots[sourceIndex] = cloneAnnotationSnapshots(next)
 	}
-	if !includeForms {
-		d.formValues = map[string][]string{}
-		d.formOptions = map[string][]string{}
-	}
-	d.mu.Unlock()
 
-	return d.SaveWithNativeSessionUpdates(path)
+	var formValues map[string][]string
+	var formOptions map[string][]string
+	if includeForms {
+		formValues = d.snapshotFormValueOverrides()
+		formOptions = d.snapshotFormOptionOverrides()
+	} else {
+		formValues = map[string][]string{}
+		formOptions = map[string][]string{}
+	}
+	outlines, outlinesSet := d.snapshotNativeOutlines()
+	signatureFields := d.snapshotSignatureFields()
+	addedAttachments := d.addedAttachmentSnapshot()
+	deletedAttachments := d.deletedAttachmentSnapshot()
+
+	return d.saveNativeSessionSnapshot(
+		path,
+		formValues,
+		formOptions,
+		outlines,
+		outlinesSet,
+		annots,
+		signatureFields,
+		addedAttachments,
+		deletedAttachments,
+	)
 }
 
 func (d *Document) rawPDFData() ([]byte, error) {

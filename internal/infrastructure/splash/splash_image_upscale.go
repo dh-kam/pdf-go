@@ -697,6 +697,7 @@ type expandRowPlan struct {
 	scaledWidth int
 	srcIndex    []int
 	frac        []float64
+	weight0     []float64
 }
 
 func newExpandRowPlan(srcWidth, scaledWidth int) expandRowPlan {
@@ -721,6 +722,7 @@ func newExpandRowPlanWithStart(srcWidth, scaledWidth int, xSrc float64) expandRo
 		scaledWidth: scaledWidth,
 		srcIndex:    make([]int, scaledWidth),
 		frac:        make([]float64, scaledWidth),
+		weight0:     make([]float64, scaledWidth),
 	}
 	for x := 0; x < scaledWidth; x++ {
 		xSrcClamped := xSrc
@@ -730,6 +732,7 @@ func newExpandRowPlanWithStart(srcWidth, scaledWidth int, xSrc float64) expandRo
 		xInt, xFrac := math.Modf(xSrcClamped)
 		plan.srcIndex[x] = int(xInt)
 		plan.frac[x] = xFrac
+		plan.weight0[x] = 1.0 - xFrac
 		xSrc += xStep
 	}
 	return plan
@@ -745,34 +748,41 @@ func expandRowWithPlan(srcBuf, dstBuf []byte, nComps int, plan expandRowPlan) {
 	for i := 0; i < nComps; i++ {
 		srcBuf[srcWidth*nComps+i] = srcBuf[(srcWidth-1)*nComps+i]
 	}
-	for x := 0; x < scaledWidth; x++ {
-		xFrac := plan.frac[x]
-		xWeight0 := 1.0 - xFrac
-		p := plan.srcIndex[x]
-		srcOff := nComps * p
-		dstOff := nComps * x
-		switch nComps {
-		case 1:
-			a := float64(srcBuf[srcOff])
-			b := float64(srcBuf[srcOff+1])
-			dstBuf[dstOff] = byte(a*xWeight0 + b*xFrac)
-		case 3:
+	srcIndex := plan.srcIndex[:scaledWidth]
+	frac := plan.frac[:scaledWidth]
+	weight0 := plan.weight0[:scaledWidth]
+	switch nComps {
+	case 1:
+		dst := dstBuf[:scaledWidth]
+		for x := 0; x < scaledWidth; x++ {
+			p := srcIndex[x]
+			xFrac := frac[x]
+			xWeight0 := weight0[x]
+			dst[x] = byte(float64(srcBuf[p])*xWeight0 + float64(srcBuf[p+1])*xFrac)
+		}
+	case 3:
+		dst := dstBuf[:scaledWidth*3]
+		_ = dst[scaledWidth*3-1]
+		dstOff := 0
+		for x := 0; x < scaledWidth; x++ {
+			xFrac := frac[x]
+			xWeight0 := weight0[x]
+			srcOff := srcIndex[x] * 3
 			nextOff := srcOff + 3
-			a := float64(srcBuf[srcOff])
-			b := float64(srcBuf[nextOff])
-			dstBuf[dstOff] = byte(a*xWeight0 + b*xFrac)
-			a = float64(srcBuf[srcOff+1])
-			b = float64(srcBuf[nextOff+1])
-			dstBuf[dstOff+1] = byte(a*xWeight0 + b*xFrac)
-			a = float64(srcBuf[srcOff+2])
-			b = float64(srcBuf[nextOff+2])
-			dstBuf[dstOff+2] = byte(a*xWeight0 + b*xFrac)
-		default:
+			dst[dstOff] = byte(float64(srcBuf[srcOff])*xWeight0 + float64(srcBuf[nextOff])*xFrac)
+			dst[dstOff+1] = byte(float64(srcBuf[srcOff+1])*xWeight0 + float64(srcBuf[nextOff+1])*xFrac)
+			dst[dstOff+2] = byte(float64(srcBuf[srcOff+2])*xWeight0 + float64(srcBuf[nextOff+2])*xFrac)
+			dstOff += 3
+		}
+	default:
+		for x := 0; x < scaledWidth; x++ {
+			xFrac := frac[x]
+			xWeight0 := weight0[x]
+			srcOff := nComps * srcIndex[x]
+			dstOff := nComps * x
 			nextOff := srcOff + nComps
 			for c := 0; c < nComps; c++ {
-				a := float64(srcBuf[srcOff+c])
-				b := float64(srcBuf[nextOff+c])
-				dstBuf[dstOff+c] = byte(a*xWeight0 + b*xFrac)
+				dstBuf[dstOff+c] = byte(float64(srcBuf[srcOff+c])*xWeight0 + float64(srcBuf[nextOff+c])*xFrac)
 			}
 		}
 	}
@@ -796,14 +806,20 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 	hasAlpha := dest.alpha != nil
 	bpp := bytesPerPixel(dest.mode)
 
-	srcBuf := make([]byte, (srcW+1)*nComps)
-	lineBuf1 := make([]byte, dstW*nComps)
-	lineBuf2 := make([]byte, dstW*nComps)
+	srcBuf := acquireGroupBuf((srcW+1)*nComps, false)
+	defer releaseGroupBuf(srcBuf)
+	lineBuf1 := acquireGroupBuf(dstW*nComps, false)
+	defer releaseGroupBuf(lineBuf1)
+	lineBuf2 := acquireGroupBuf(dstW*nComps, false)
+	defer releaseGroupBuf(lineBuf2)
 	var alphaSrcBuf, alphaLineBuf1, alphaLineBuf2 []byte
 	if hasAlpha {
-		alphaSrcBuf = make([]byte, srcW+1)
-		alphaLineBuf1 = make([]byte, dstW)
-		alphaLineBuf2 = make([]byte, dstW)
+		alphaSrcBuf = acquireGroupBuf(srcW+1, false)
+		defer releaseGroupBuf(alphaSrcBuf)
+		alphaLineBuf1 = acquireGroupBuf(dstW, false)
+		defer releaseGroupBuf(alphaLineBuf1)
+		alphaLineBuf2 = acquireGroupBuf(dstW, false)
+		defer releaseGroupBuf(alphaLineBuf2)
 	}
 	// Poppler's scaleImageYupXupBilinear uses origin phase (Splash.cc:4700/4747:
 	// xSrc=0, ySrc=0). Center phase (0.5*step-0.5) diverges for non-trivial
@@ -855,18 +871,40 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 
 		yWeight0 := 1.0 - yFrac
 		if dest.mode == ModeRGB8 {
-			dstOff := y * dstW * 3
-			for x := 0; x < dstW; x++ {
-				srcOff := x * 3
-				dest.data[dstOff] = byte(float64(lineBuf1[srcOff])*yWeight0 + float64(lineBuf2[srcOff])*yFrac)
-				dest.data[dstOff+1] = byte(float64(lineBuf1[srcOff+1])*yWeight0 + float64(lineBuf2[srcOff+1])*yFrac)
-				dest.data[dstOff+2] = byte(float64(lineBuf1[srcOff+2])*yWeight0 + float64(lineBuf2[srcOff+2])*yFrac)
+			rowBytes := dstW * 3
+			dstRow := dest.data[y*rowBytes : y*rowBytes+rowBytes]
+			if yFrac == 0 {
+				copy(dstRow, lineBuf1[:rowBytes])
 				if hasAlpha {
-					a := float64(alphaLineBuf1[x])
-					b := float64(alphaLineBuf2[x])
-					dest.alpha[y*dstW+x] = byte(a*yWeight0 + b*yFrac)
+					copy(dest.alpha[y*dstW:y*dstW+dstW], alphaLineBuf1[:dstW])
 				}
-				dstOff += 3
+			} else if !hasAlpha {
+				l1 := lineBuf1[:rowBytes]
+				l2 := lineBuf2[:rowBytes]
+				_ = l1[rowBytes-1]
+				_ = l2[rowBytes-1]
+				_ = dstRow[rowBytes-1]
+				for off := 0; off < rowBytes; off += 3 {
+					dstRow[off] = byte(float64(l1[off])*yWeight0 + float64(l2[off])*yFrac)
+					dstRow[off+1] = byte(float64(l1[off+1])*yWeight0 + float64(l2[off+1])*yFrac)
+					dstRow[off+2] = byte(float64(l1[off+2])*yWeight0 + float64(l2[off+2])*yFrac)
+				}
+			} else {
+				l1 := lineBuf1[:rowBytes]
+				l2 := lineBuf2[:rowBytes]
+				aDst := dest.alpha[y*dstW : y*dstW+dstW]
+				_ = l1[rowBytes-1]
+				_ = l2[rowBytes-1]
+				_ = dstRow[rowBytes-1]
+				_ = aDst[dstW-1]
+				off := 0
+				for x := 0; x < dstW; x++ {
+					dstRow[off] = byte(float64(l1[off])*yWeight0 + float64(l2[off])*yFrac)
+					dstRow[off+1] = byte(float64(l1[off+1])*yWeight0 + float64(l2[off+1])*yFrac)
+					dstRow[off+2] = byte(float64(l1[off+2])*yWeight0 + float64(l2[off+2])*yFrac)
+					aDst[x] = byte(float64(alphaLineBuf1[x])*yWeight0 + float64(alphaLineBuf2[x])*yFrac)
+					off += 3
+				}
 			}
 		} else {
 			for x := 0; x < dstW; x++ {

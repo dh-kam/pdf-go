@@ -6,16 +6,20 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
+	ftcgo "github.com/dh-kam/pdf-go/internal/infrastructure/font/freetype"
 )
 
 // Font represents a TrueType/OpenType font.
 type Font struct {
-	file *FontFile
-	name string
-	data []byte
+	file       *FontFile
+	name       string
+	data       []byte
+	ftFaceOnce sync.Once
+	ftFace     *ftcgo.FaceHandle
 }
 
 // NewFont creates a new TrueType font from a file path.

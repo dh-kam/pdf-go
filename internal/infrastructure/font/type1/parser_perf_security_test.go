@@ -76,9 +76,9 @@ func TestParseType1SubrsAdversarialOOMGuards(t *testing.T) {
 
 func TestCharStringCountCommandsParityWithDecode(t *testing.T) {
 	samples := [][]byte{
-		{139, 248, 136, 13, 14},                           // hsbw + endchar
+		{139, 248, 136, 13, 14},                            // hsbw + endchar
 		{139, 149, 21, 149, 139, 5, 139, 6, 149, 7, 9, 14}, // rmoveto, rlineto, hlineto, vlineto, closepath, endchar
-		{139, 149, 159, 169, 179, 189, 8, 14},             // rrcurveto + endchar
+		{139, 149, 159, 169, 179, 189, 8, 14},              // rrcurveto + endchar
 		{12},                                               // truncated escape -> error (0)
 		{247},                                              // truncated int -> error (0)
 	}

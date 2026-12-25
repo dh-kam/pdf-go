@@ -32,7 +32,12 @@ func NewStitchedFunction(domain, rng []float64, functions []function.Function, b
 		return nil, fmt.Errorf("encode length %d must be 2 * functions length (%d)", len(encode), len(functions)*2)
 	}
 
-	// Verify all sub-functions have same input/output size
+	// Verify all sub-functions are non-nil and have same input/output size
+	for i, fn := range functions {
+		if fn == nil {
+			return nil, fmt.Errorf("function %d cannot be nil", i)
+		}
+	}
 	if len(functions) > 0 {
 		expectedInputSize := functions[0].InputSize()
 		expectedOutputSize := functions[0].OutputSize()
@@ -105,6 +110,9 @@ func (f *StitchedFunction) Evaluate(input []float64) ([]float64, error) {
 	// Apply range clipping if specified
 	if f.rng != nil {
 		for j := range output {
+			if 2*j+1 >= len(f.rng) {
+				break
+			}
 			output[j] = clamp(output[j], f.rng[2*j], f.rng[2*j+1])
 		}
 	}

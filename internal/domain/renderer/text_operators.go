@@ -22,7 +22,14 @@ func (e *Evaluator) renderTextString(text string) error {
 	}
 
 	fontSize := state.GetFontSize()
-	codeUnits := splitTextCodeUnits(text, font)
+	// Type3 CharProcs re-enter the evaluator and could overwrite textCodeUnitScratch,
+	// so keep an owned slice for Type3 fonts and reuse scratch for all other fonts.
+	var codeUnits []textCodeUnit
+	if unwrapType3Font(font) != nil {
+		codeUnits = splitTextCodeUnits(text, font)
+	} else {
+		codeUnits = e.splitTextCodeUnitsScratch(text, font)
+	}
 	if len(codeUnits) == 0 {
 		return nil
 	}
@@ -35,6 +42,16 @@ func (e *Evaluator) renderTextString(text string) error {
 
 // renderTextCharByChar renders text character by character as fallback.
 func (e *Evaluator) renderTextCharByChar(text string, font entity.Font, fontSize float64) error {
+	var codeUnits []textCodeUnit
+	if unwrapType3Font(font) != nil {
+		codeUnits = splitTextCodeUnits(text, font)
+	} else {
+		codeUnits = e.splitTextCodeUnitsScratch(text, font)
+	}
+	return e.renderTextCharByCharWithUnits(font, fontSize, codeUnits)
+}
+
+func (e *Evaluator) renderTextCharByCharWithUnits(font entity.Font, fontSize float64, codeUnits []textCodeUnit) error {
 	if e.canvas != nil {
 		e.syncCanvasColors()
 		e.syncCanvasGlyphTransform()
@@ -43,7 +60,7 @@ func (e *Evaluator) renderTextCharByChar(text string, font entity.Font, fontSize
 	// Check if this is a Type3 font — use content stream evaluation instead of DrawText.
 	type3Font := unwrapType3Font(font)
 
-	for _, codeUnit := range splitTextCodeUnits(text, font) {
+	for _, codeUnit := range codeUnits {
 		x, y := e.textPlacement.CurrentPosition(e)
 
 		if e.textPolicy.ShouldSkipTextCode(e.graphics.fontDebugName, font, codeUnit.code) {
@@ -59,7 +76,7 @@ func (e *Evaluator) renderTextCharByChar(text string, font entity.Font, fontSize
 					continue
 				}
 			} else {
-				rawText := string(codeUnit.raw)
+				rawText := codeUnit.raw
 				if drawer, ok := e.canvas.(userSpaceTextDrawer); ok {
 					userX, userY := e.currentTextUserPosition()
 					if err := drawer.DrawTextUserSpace(rawText, userX, userY, e.graphics.transform, font, fontSize); err != nil {

@@ -23,17 +23,6 @@ type popplerRGBICCTransform struct {
 	skiaSRGBLine bool
 }
 
-func newPopplerPostScaleICCRGBImage(img *stdimage.RGBA, data *domainimage.ImageData) stdimage.Image {
-	transform, ok := newPopplerRGBICCTransform(data)
-	if !ok {
-		return img
-	}
-	return &postScaleICCRGBImage{
-		RGBA:      img,
-		transform: transform,
-	}
-}
-
 func newPopplerRGBICCTransform(data *domainimage.ImageData) (*popplerRGBICCTransform, bool) {
 	if data == nil ||
 		data.ColorSpace != domainimage.ColorSpaceDeviceRGB ||

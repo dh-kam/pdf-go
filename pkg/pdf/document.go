@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"sync"
 	"time"
@@ -142,6 +143,24 @@ func OpenReaderWithPassword(r io.Reader, password string) (*Document, error) {
 	d := newDocument(doc)
 	d.openFrom = "Stream"
 	d.streamingForOpen = true
+	return d, nil
+}
+
+// OpenBytes opens a PDF document directly from an in-memory byte slice without copying.
+func OpenBytes(data []byte) (*Document, error) {
+	return OpenBytesWithPassword(data, "")
+}
+
+// OpenBytesWithPassword opens a PDF document directly from an in-memory byte slice with a password.
+func OpenBytesWithPassword(data []byte, password string) (*Document, error) {
+	doc, err := pdfluence.OpenBytesWithPassword(data, password)
+	if err != nil {
+		return nil, err
+	}
+
+	d := newDocument(doc)
+	d.openFrom = "Memory"
+	d.streamingForOpen = false
 	return d, nil
 }
 
@@ -579,14 +598,30 @@ func DefaultRenderOptions() RenderOptions {
 	}
 }
 
-// RenderPage renders a single page to an image.
-func (r *Renderer) RenderPage(ctx context.Context, page *Page, options RenderOptions) (image.Image, error) {
+func toDomainRenderOptions(options RenderOptions) domainrenderer.RenderOptions {
 	opts := domainrenderer.RenderOptions{
 		DPI:               options.DPI,
 		Scale:             options.Scale,
 		EnableCache:       options.EnableCache,
 		ImageSamplingMode: options.ImageSamplingMode,
 	}
+	if bg, ok := options.BackgroundColor.(color.Color); ok {
+		opts.BackgroundColor = bg
+	}
+	return opts
+}
+
+// Close releases internal cache resources held by the renderer.
+func (r *Renderer) Close() error {
+	if r == nil || r.renderer == nil {
+		return nil
+	}
+	return r.renderer.Close()
+}
+
+// RenderPage renders a single page to an image.
+func (r *Renderer) RenderPage(ctx context.Context, page *Page, options RenderOptions) (image.Image, error) {
+	opts := toDomainRenderOptions(options)
 
 	return r.renderer.RenderPage(ctx, page.page, opts)
 }
@@ -600,21 +635,39 @@ type RenderResult struct {
 
 // RenderPages renders multiple pages concurrently.
 func (r *Renderer) RenderPages(ctx context.Context, doc *Document, pageNumbers []int, options RenderOptions) <-chan RenderResult {
-	opts := domainrenderer.RenderOptions{
-		DPI:               options.DPI,
-		Scale:             options.Scale,
-		EnableCache:       options.EnableCache,
-		ImageSamplingMode: options.ImageSamplingMode,
+	opts := toDomainRenderOptions(options)
+
+	// Map logical page numbers through Document.pageOrder when reordered/mutated.
+	sourcePages := make([]int, len(pageNumbers))
+	sourceToLogical := make(map[int][]int, len(pageNumbers))
+	hasMapping := false
+	for i, logical := range pageNumbers {
+		src, err := doc.resolveSourcePageIndex(logical)
+		if err != nil {
+			src = logical
+		}
+		if src != logical {
+			hasMapping = true
+		}
+		sourcePages[i] = src
+		sourceToLogical[src] = append(sourceToLogical[src], logical)
 	}
 
-	resultChan := r.renderer.RenderPages(ctx, doc.doc, pageNumbers, opts)
+	resultChan := r.renderer.RenderPages(ctx, doc.doc, sourcePages, opts)
 
 	// Convert to public RenderResult
 	outChan := make(chan RenderResult, cap(resultChan))
 	go func() {
 		for result := range resultChan {
+			pageNum := result.PageNum
+			if hasMapping {
+				if queue := sourceToLogical[result.PageNum]; len(queue) > 0 {
+					pageNum = queue[0]
+					sourceToLogical[result.PageNum] = queue[1:]
+				}
+			}
 			outChan <- RenderResult{
-				PageNum: result.PageNum,
+				PageNum: pageNum,
 				Image:   result.Image,
 				Error:   result.Error,
 			}
@@ -627,13 +680,16 @@ func (r *Renderer) RenderPages(ctx context.Context, doc *Document, pageNumbers [
 
 // RenderAllPages renders all pages in the document concurrently.
 func (r *Renderer) RenderAllPages(ctx context.Context, doc *Document, options RenderOptions) <-chan RenderResult {
-	opts := domainrenderer.RenderOptions{
-		DPI:               options.DPI,
-		Scale:             options.Scale,
-		EnableCache:       options.EnableCache,
-		ImageSamplingMode: options.ImageSamplingMode,
+	order := doc.PageOrder()
+	if len(order) > 0 {
+		logicalPages := make([]int, len(order))
+		for i := range logicalPages {
+			logicalPages[i] = i
+		}
+		return r.RenderPages(ctx, doc, logicalPages, options)
 	}
 
+	opts := toDomainRenderOptions(options)
 	resultChan := r.renderer.RenderAllPages(ctx, doc.doc, opts)
 
 	// Convert to public RenderResult

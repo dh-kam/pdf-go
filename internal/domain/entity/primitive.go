@@ -5,7 +5,14 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
+
+var nextEntityCacheID atomic.Uint64
+
+func nextUniqueEntityID() uint64 {
+	return nextEntityCacheID.Add(1)
+}
 
 // ObjectType represents the type of a PDF object.
 type ObjectType int
@@ -76,9 +83,17 @@ type Boolean struct {
 	value bool
 }
 
+var (
+	cachedBoolTrue  = &Boolean{value: true}
+	cachedBoolFalse = &Boolean{value: false}
+)
+
 // NewBoolean creates a new Boolean object.
 func NewBoolean(value bool) *Boolean {
-	return &Boolean{value: value}
+	if value {
+		return cachedBoolTrue
+	}
+	return cachedBoolFalse
 }
 
 // Type returns TypeBoolean.
@@ -96,7 +111,7 @@ func (b *Boolean) String() string {
 
 // Clone creates a copy of this Boolean.
 func (b *Boolean) Clone() Object {
-	return NewBoolean(b.value)
+	return &Boolean{value: b.value}
 }
 
 // Value returns the boolean value.
@@ -693,8 +708,9 @@ func (d *Dict) promoteInline(capacity int) {
 
 // Stream represents a PDF stream object (dictionary + data).
 type Stream struct {
-	dict *Dict
-	data []byte
+	dict    *Dict
+	data    []byte
+	cacheID atomic.Uint64
 }
 
 var (
@@ -711,10 +727,27 @@ func RegisterStreamDecoder(decoder func(dict *Dict, data []byte) ([]byte, error)
 
 // NewStream creates a new Stream object.
 func NewStream(dict *Dict, data []byte) *Stream {
-	return &Stream{
+	s := &Stream{
 		dict: dict,
 		data: data,
 	}
+	s.cacheID.Store(nextUniqueEntityID())
+	return s
+}
+
+// CacheID returns a process-unique monotonic identifier for this Stream.
+func (s *Stream) CacheID() uint64 {
+	if s == nil {
+		return 0
+	}
+	if id := s.cacheID.Load(); id != 0 {
+		return id
+	}
+	id := nextUniqueEntityID()
+	if s.cacheID.CompareAndSwap(0, id) {
+		return id
+	}
+	return s.cacheID.Load()
 }
 
 // Type returns TypeStream.

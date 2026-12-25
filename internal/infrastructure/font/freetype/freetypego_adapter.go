@@ -69,6 +69,17 @@ func renderGlyphBitmapByIndexFreeTypeGo(fontData []byte, glyphIndex uint32, size
 	if !useFreeTypeGoAdapter() {
 		return nil, 0, 0, 0, 0, false, nil
 	}
+	entry, err := acquireFreeTypeGoFace(fontData)
+	if err != nil {
+		return nil, 0, 0, 0, 0, false, nil
+	}
+	return renderGlyphBitmapByIndexFreeTypeGoEntry(entry, glyphIndex, sizePt, matrix, phaseX, phaseY, dpi, normalizeMatrix, floorPhase)
+}
+
+func renderGlyphBitmapByIndexFreeTypeGoEntry(entry *freeTypeGoFaceEntry, glyphIndex uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64, dpi int, normalizeMatrix bool, floorPhase bool) ([]byte, int, int, int, int, bool, error) {
+	if entry == nil {
+		return nil, 0, 0, 0, 0, false, nil
+	}
 	ppem, rasterMatrix := legacySFNTBitmapMatrix(sizePt, matrix, dpi)
 	if normalizeMatrix {
 		ppem, rasterMatrix = popplerSFNTBitmapMatrix(sizePt, matrix, dpi)
@@ -76,10 +87,6 @@ func renderGlyphBitmapByIndexFreeTypeGo(fontData []byte, glyphIndex uint32, size
 	sizePx := int(ppem >> 6)
 	if sizePx <= 0 {
 		return nil, 0, 0, 0, 0, true, fmt.Errorf("invalid glyph ppem")
-	}
-	entry, err := acquireFreeTypeGoFace(fontData)
-	if err != nil {
-		return nil, 0, 0, 0, 0, false, nil
 	}
 
 	bmpKey := freeTypeGoGlyphBitmapCacheKey{
@@ -317,6 +324,13 @@ func getGlyphIndexByNameFreeTypeGo(fontData []byte, glyphName string) (uint32, b
 	}
 	entry, err := acquireFreeTypeGoFace(fontData)
 	if err != nil {
+		return 0, false, false
+	}
+	return getGlyphIndexByNameFromEntry(entry, glyphName)
+}
+
+func getGlyphIndexByNameFromEntry(entry *freeTypeGoFaceEntry, glyphName string) (uint32, bool, bool) {
+	if entry == nil {
 		return 0, false, false
 	}
 	entry.mu.Lock()

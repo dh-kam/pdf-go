@@ -23,7 +23,7 @@ func (defaultTextRenderer) Render(e *Evaluator, text string, font entity.Font, f
 
 	if e.canvas != nil {
 		if e.textPolicy.HasSkippedTextCodes(e.graphics.fontDebugName, font) {
-			return e.renderTextCharByChar(text, font, fontSize)
+			return e.renderTextCharByCharWithUnits(font, fontSize, codeUnits)
 		}
 		rendered, err := e.tryRenderTextWithFastPath(text, font, fontSize, codeUnits)
 		if err != nil {
@@ -35,7 +35,7 @@ func (defaultTextRenderer) Render(e *Evaluator, text string, font entity.Font, f
 
 		// Use evaluator-controlled per-glyph placement for all rendered text so spacing
 		// follows PDF text-state metrics consistently across font backends.
-		return e.renderTextCharByChar(text, font, fontSize)
+		return e.renderTextCharByCharWithUnits(font, fontSize, codeUnits)
 	}
 
 	e.captureTextWithoutRendering(codeUnits, font, fontSize)

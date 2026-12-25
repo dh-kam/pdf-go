@@ -183,7 +183,7 @@ func (d *Document) parseFormFieldNode(
 	}
 
 	if extractEntityNameOrString(dict.Get(entity.Name("Subtype"))) == "Widget" {
-		if pageObj := dict.Get(entity.Name("P")); pageObj != nil {
+		if pageObj := dict.GetRaw(entity.Name("P")); pageObj != nil {
 			field.PageIndex = d.resolveDestinationPageIndex(pageObj, pageRefToIndex, 0)
 		}
 	}
@@ -321,6 +321,9 @@ func (d *Document) asArray(obj entity.Object) (*entity.Array, error) {
 	case *entity.Array:
 		return v, nil
 	case entity.Ref:
+		if d == nil || d.doc == nil || d.doc.XRef() == nil {
+			return nil, fmt.Errorf("fetch array ref: xref is unavailable")
+		}
 		fetched, err := d.doc.XRef().Fetch(v)
 		if err != nil {
 			return nil, fmt.Errorf("fetch array ref: %w", err)

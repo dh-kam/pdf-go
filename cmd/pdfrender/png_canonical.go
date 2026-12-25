@@ -19,12 +19,6 @@ import (
 	"io"
 )
 
-// encodePNGCanonical writes img to w as RGB8 (alpha dropped). The output
-// matches pdftoppm/libpng's chunk layout: IHDR + pHYs + IDAT + IEND.
-func encodePNGCanonical(w io.Writer, img image.Image) error {
-	return encodePNGCanonicalWithCompression(w, img, zlib.BestCompression)
-}
-
 func encodePNGCanonicalWithCompression(w io.Writer, img image.Image, compressionLevel int) error {
 	bounds := img.Bounds()
 	width := bounds.Dx()
@@ -34,10 +28,6 @@ func encodePNGCanonicalWithCompression(w io.Writer, img image.Image, compression
 		return err
 	}
 	return writePNGCanonicalIDATAndEnd(w, img, width, height, compressionLevel)
-}
-
-func encodePNGCanonicalRGB8FastWithCompression(w io.Writer, src rgb8ScanlineSource, compressionLevel int) error {
-	return encodePNGCanonicalRGB8WithCompression(w, src, compressionLevel)
 }
 
 func encodePNGCanonicalRGB8WithCompression(w io.Writer, src rgb8ScanlineSource, compressionLevel int) error {
@@ -175,18 +165,6 @@ func writeChunk(w io.Writer, ctype string, data []byte) error {
 	return err
 }
 
-// buildFilteredScanlines extracts RGB rows from img and applies libpng's
-// "minimum sum of absolute deltas" filter heuristic with FIRST-MIN tie break
-// (None → Sub → Up → Avg → Paeth) — Go's image/png uses LAST-MIN tie break,
-// which is why fixtures show 0x04 (Paeth) where libpng picks 0x01 (Sub).
-func buildFilteredScanlines(img image.Image, width, height int) []byte {
-	const bpp = 3
-	rowLen := width * bpp
-	out := filteredScanlineBuffer{b: make([]byte, 0, height*(rowLen+1))}
-	_ = writeFilteredScanlines(&out, img, width, height)
-	return out.b
-}
-
 func writeFilteredScanlines(w io.Writer, img image.Image, width, height int) error {
 	bounds := img.Bounds()
 	const bpp = 3
@@ -194,10 +172,12 @@ func writeFilteredScanlines(w io.Writer, img image.Image, width, height int) err
 	prev := make([]byte, rowLen)
 	curr := make([]byte, rowLen)
 
-	out := make([]byte, rowLen+1)
-	cands := make([][]byte, 5)
+	// Each candidate buffer stores [filterByte | rowLen filtered bytes] so the
+	// winning filter row can be written directly without an extra per-row copy.
+	var cands [5][]byte
 	for i := range cands {
-		cands[i] = make([]byte, rowLen)
+		cands[i] = make([]byte, rowLen+1)
+		cands[i][0] = byte(i)
 	}
 
 	for y := 0; y < height; y++ {
@@ -234,19 +214,17 @@ func writeFilteredScanlines(w io.Writer, img image.Image, width, height int) err
 		}
 
 		// Pick filter with minimum sum-of-signed-bytes-as-unsigned
-		// (libpng's heuristic), preserving FIRST-MIN tie break.
+		// (libpng's heuristic), preserving FIRST-MIN tie break with early abort.
 		bestF := 0
-		bestSum := filterRowAndAbsSum(0, curr, prev, bpp, cands[0])
+		bestSum := filterRowAndAbsSum(0, curr, prev, bpp, cands[0][1:], 1<<62)
 		for f := 1; f < 5; f++ {
-			s := filterRowAndAbsSum(f, curr, prev, bpp, cands[f])
+			s := filterRowAndAbsSum(f, curr, prev, bpp, cands[f][1:], bestSum)
 			if s < bestSum {
 				bestSum = s
 				bestF = f
 			}
 		}
-		out[0] = byte(bestF)
-		copy(out[1:], cands[bestF])
-		if _, err := w.Write(out); err != nil {
+		if _, err := w.Write(cands[bestF]); err != nil {
 			return err
 		}
 
@@ -263,10 +241,10 @@ func writeFilteredRGB8Scanlines(w io.Writer, src rgb8ScanlineSource, width, heig
 	prev := make([]byte, rowLen)
 	curr := make([]byte, rowLen)
 
-	out := make([]byte, rowLen+1)
-	cands := make([][]byte, 5)
+	var cands [5][]byte
 	for i := range cands {
-		cands[i] = make([]byte, rowLen)
+		cands[i] = make([]byte, rowLen+1)
+		cands[i][0] = byte(i)
 	}
 
 	for y := 0; y < height; y++ {
@@ -275,17 +253,15 @@ func writeFilteredRGB8Scanlines(w io.Writer, src rgb8ScanlineSource, width, heig
 		}
 
 		bestF := 0
-		bestSum := filterRowAndAbsSum(0, curr, prev, bpp, cands[0])
+		bestSum := filterRowAndAbsSum(0, curr, prev, bpp, cands[0][1:], 1<<62)
 		for f := 1; f < 5; f++ {
-			s := filterRowAndAbsSum(f, curr, prev, bpp, cands[f])
+			s := filterRowAndAbsSum(f, curr, prev, bpp, cands[f][1:], bestSum)
 			if s < bestSum {
 				bestSum = s
 				bestF = f
 			}
 		}
-		out[0] = byte(bestF)
-		copy(out[1:], cands[bestF])
-		if _, err := w.Write(out); err != nil {
+		if _, err := w.Write(cands[bestF]); err != nil {
 			return err
 		}
 
@@ -355,97 +331,91 @@ func writeUnfilteredRGB8Scanlines(w io.Writer, src rgb8ScanlineSource, width, he
 	return nil
 }
 
-// filterRow writes the result of filter type ftype applied to curr (with prev
-// row context) into dst. Matches the PNG spec §9 (RFC 2083).
-func filterRow(ftype int, curr, prev []byte, bpp int, dst []byte) {
-	rowLen := len(curr)
-	switch ftype {
-	case 0: // None
-		copy(dst, curr)
-	case 1: // Sub: f(x) = curr[x] - curr[x-bpp]
-		for i := 0; i < rowLen; i++ {
-			var left byte
-			if i >= bpp {
-				left = curr[i-bpp]
-			}
-			dst[i] = curr[i] - left
-		}
-	case 2: // Up: f(x) = curr[x] - prev[x]
-		for i := 0; i < rowLen; i++ {
-			dst[i] = curr[i] - prev[i]
-		}
-	case 3: // Average: f(x) = curr[x] - floor((left + up)/2)
-		for i := 0; i < rowLen; i++ {
-			var left byte
-			if i >= bpp {
-				left = curr[i-bpp]
-			}
-			up := prev[i]
-			avg := uint16(left) + uint16(up)
-			dst[i] = curr[i] - byte(avg/2)
-		}
-	case 4: // Paeth
-		for i := 0; i < rowLen; i++ {
-			var left, upLeft byte
-			if i >= bpp {
-				left = curr[i-bpp]
-				upLeft = prev[i-bpp]
-			}
-			up := prev[i]
-			dst[i] = curr[i] - paethPredictor(left, up, upLeft)
+var absSignedByteLUT = func() [256]int64 {
+	var lut [256]int64
+	for i := 0; i < 256; i++ {
+		v := int8(i)
+		if v < 0 {
+			lut[i] = int64(-int(v))
+		} else {
+			lut[i] = int64(v)
 		}
 	}
-}
+	return lut
+}()
 
-func filterRowAndAbsSum(ftype int, curr, prev []byte, bpp int, dst []byte) int64 {
+// filterRowAndAbsSum applies PNG filter ftype into dst while accumulating
+// libpng's sum of signed absolute byte deltas. Because every term is >= 0 and
+// libpng uses strict '<' (FIRST-MIN tie-break), filters f >= 1 can abort early
+// as soon as sum >= limit without changing the chosen filter or output bytes.
+func filterRowAndAbsSum(ftype int, curr, prev []byte, bpp int, dst []byte, limit int64) int64 {
 	rowLen := len(curr)
+	if rowLen == 0 {
+		return 0
+	}
 	var sum int64
+	prefix := bpp
+	if prefix > rowLen {
+		prefix = rowLen
+	}
 	switch ftype {
 	case 0: // None
 		for i := 0; i < rowLen; i++ {
 			v := curr[i]
 			dst[i] = v
-			sum += absSignedByte(v)
+			sum += absSignedByteLUT[v]
 		}
 	case 1: // Sub: f(x) = curr[x] - curr[x-bpp]
-		for i := 0; i < rowLen; i++ {
-			var left byte
-			if i >= bpp {
-				left = curr[i-bpp]
-			}
-			v := curr[i] - left
+		for i := 0; i < prefix; i++ {
+			v := curr[i]
 			dst[i] = v
-			sum += absSignedByte(v)
+			sum += absSignedByteLUT[v]
+		}
+		for i := prefix; i < rowLen; i++ {
+			v := curr[i] - curr[i-bpp]
+			dst[i] = v
+			sum += absSignedByteLUT[v]
+			if sum >= limit {
+				return sum
+			}
 		}
 	case 2: // Up: f(x) = curr[x] - prev[x]
 		for i := 0; i < rowLen; i++ {
 			v := curr[i] - prev[i]
 			dst[i] = v
-			sum += absSignedByte(v)
+			sum += absSignedByteLUT[v]
+			if sum >= limit {
+				return sum
+			}
 		}
 	case 3: // Average: f(x) = curr[x] - floor((left + up)/2)
-		for i := 0; i < rowLen; i++ {
-			var left byte
-			if i >= bpp {
-				left = curr[i-bpp]
-			}
-			up := prev[i]
-			avg := uint16(left) + uint16(up)
-			v := curr[i] - byte(avg/2)
+		for i := 0; i < prefix; i++ {
+			v := curr[i] - (prev[i] >> 1)
 			dst[i] = v
-			sum += absSignedByte(v)
+			sum += absSignedByteLUT[v]
+		}
+		for i := prefix; i < rowLen; i++ {
+			avg := (uint16(curr[i-bpp]) + uint16(prev[i])) >> 1
+			v := curr[i] - byte(avg)
+			dst[i] = v
+			sum += absSignedByteLUT[v]
+			if sum >= limit {
+				return sum
+			}
 		}
 	case 4: // Paeth
-		for i := 0; i < rowLen; i++ {
-			var left, upLeft byte
-			if i >= bpp {
-				left = curr[i-bpp]
-				upLeft = prev[i-bpp]
-			}
-			up := prev[i]
-			v := curr[i] - paethPredictor(left, up, upLeft)
+		for i := 0; i < prefix; i++ {
+			v := curr[i] - paethPredictor(0, prev[i], 0)
 			dst[i] = v
-			sum += absSignedByte(v)
+			sum += absSignedByteLUT[v]
+		}
+		for i := prefix; i < rowLen; i++ {
+			v := curr[i] - paethPredictor(curr[i-bpp], prev[i], prev[i-bpp])
+			dst[i] = v
+			sum += absSignedByteLUT[v]
+			if sum >= limit {
+				return sum
+			}
 		}
 	}
 	return sum
@@ -472,42 +442,6 @@ func abs(x int) int {
 		return -x
 	}
 	return x
-}
-
-// absSum mirrors libpng's "minimum sum of absolute deltas" heuristic: each
-// filtered byte is treated as signed (-128..127); the sum of |b| over the row
-// is the score (libpng's pngwrite.c png_setup_filtered_row + heuristic).
-func absSum(row []byte) int64 {
-	var s int64
-	for _, b := range row {
-		s += absSignedByte(b)
-	}
-	return s
-}
-
-func absSignedByte(b byte) int64 {
-	v := int8(b)
-	if v < 0 {
-		return int64(-int(v))
-	}
-	return int64(v)
-}
-
-// zlibCompress wraps compress/zlib at the requested compression level.
-func zlibCompress(data []byte, level int) ([]byte, error) {
-	var buf bytesBufferRef
-	zw, err := zlib.NewWriterLevel(&buf, level)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := zw.Write(data); err != nil {
-		_ = zw.Close()
-		return nil, err
-	}
-	if err := zw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.b, nil
 }
 
 func zlibCompressFilteredScanlines(img image.Image, width, height int, level int) ([]byte, error) {
@@ -583,55 +517,9 @@ type writeSeeker interface {
 }
 
 func writeIDATChunkStreaming(w writeSeeker, img image.Image, width, height int, level int) error {
-	start, err := w.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
-	}
-
-	var hdr [8]byte
-	copy(hdr[4:8], "IDAT")
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-
-	crc := crc32.NewIEEE()
-	_, _ = crc.Write([]byte("IDAT"))
-	cw := &idatChunkDataWriter{w: w, crc: crc}
-	zw, err := zlib.NewWriterLevel(cw, level)
-	if err != nil {
-		return err
-	}
-	if err := writeUnfilteredScanlines(zw, img, width, height); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := zw.Close(); err != nil {
-		return err
-	}
-
-	var tail [4]byte
-	binary.BigEndian.PutUint32(tail[:], crc.Sum32())
-	if _, err := w.Write(tail[:]); err != nil {
-		return err
-	}
-
-	end, err := w.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
-	}
-	const maxPNGChunkLen = int64(1<<32 - 1)
-	if cw.n > maxPNGChunkLen {
-		return fmt.Errorf("IDAT chunk too large: %d bytes", cw.n)
-	}
-	binary.BigEndian.PutUint32(hdr[0:4], uint32(cw.n))
-	if _, err := w.Seek(start, io.SeekStart); err != nil {
-		return err
-	}
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	_, err = w.Seek(end, io.SeekStart)
-	return err
+	return writeIDATChunkStreamingWith(w, level, func(zw io.Writer) error {
+		return writeUnfilteredScanlines(zw, img, width, height)
+	})
 }
 
 func writeIDATChunkStreamingFiltered(w writeSeeker, img image.Image, width, height int, level int) error {
@@ -845,19 +733,6 @@ func initialIDATCapacity(width, height int, level int) int {
 		return capacity
 	}
 	return 0
-}
-
-// zlibBestCompress wraps compress/zlib at BestCompression so the IDAT zlib
-// header is 0x78 0xDA, matching libpng's default for full-quality output.
-func zlibBestCompress(data []byte) ([]byte, error) {
-	return zlibCompress(data, zlib.BestCompression)
-}
-
-type filteredScanlineBuffer struct{ b []byte }
-
-func (w *filteredScanlineBuffer) Write(p []byte) (int, error) {
-	w.b = append(w.b, p...)
-	return len(p), nil
 }
 
 // bytesBufferRef is a tiny io.Writer that appends to an internal slice — used

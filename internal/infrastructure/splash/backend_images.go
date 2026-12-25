@@ -704,4 +704,3 @@ func (c *splashCanvas) flipYOrigin() float64 {
 func (c *splashCanvas) imageFlipYOrigin() float64 {
 	return c.flipYOrigin()
 }
-

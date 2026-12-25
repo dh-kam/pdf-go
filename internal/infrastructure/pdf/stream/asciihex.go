@@ -1,9 +1,5 @@
 package stream
 
-import (
-	"bytes"
-)
-
 func init() {
 	RegisterDecoder(FilterASCIIHex, &ASCIIHexFactory{})
 }
@@ -19,40 +15,36 @@ func (f *ASCIIHexFactory) CreateDecoder() (Decoder, error) {
 // ASCIIHexDecoder implements ASCIIHex decoding.
 type ASCIIHexDecoder struct{}
 
-// Decode decodes ASCIIHex-encoded data.
+// Decode decodes ASCIIHex-encoded data in a single pass.
 func (d *ASCIIHexDecoder) Decode(data []byte) ([]byte, error) {
-	// Remove whitespace and EOD marker
-	data = bytes.TrimSpace(data)
+	result := make([]byte, 0, (len(data)+1)/2)
+	hasFirst := false
+	var firstByte byte
 
-	// Remove all whitespace from within the data
-	cleaned := make([]byte, 0, len(data))
 	for _, c := range data {
-		switch c {
-		case ' ', '\t', '\n', '\r', '\f', '\v':
-			// Skip whitespace
-		case '>':
-			// EOD marker - skip marker itself.
+		if isASCIIWhitespace(c) || c == '>' {
 			continue
-		default:
-			cleaned = append(cleaned, c)
 		}
-	}
-	data = cleaned
-
-	// Pad to even length
-	if len(data)%2 != 0 {
-		data = append(data, '0')
-	}
-
-	result := make([]byte, 0, len(data)/2)
-	for i := 0; i < len(data); i += 2 {
-		high := decodeHexByte(data[i])
-		low := decodeHexByte(data[i+1])
+		if !hasFirst {
+			firstByte = c
+			hasFirst = true
+			continue
+		}
+		hasFirst = false
+		high := decodeHexByte(firstByte)
+		low := decodeHexByte(c)
 		if high == 255 || low == 255 {
-			// Invalid hex digit, skip
+			// Invalid hex digit, skip pair.
 			continue
 		}
 		result = append(result, high<<4|low)
+	}
+
+	// Pad trailing odd nibble with '0'.
+	if hasFirst {
+		if high := decodeHexByte(firstByte); high != 255 {
+			result = append(result, high<<4)
+		}
 	}
 
 	return result, nil

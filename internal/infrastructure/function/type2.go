@@ -55,10 +55,11 @@ func (f *ExponentialFunction) Evaluate(input []float64) ([]float64, error) {
 	x := clamp(input[0], f.domain[0], f.domain[1])
 
 	// Calculate output values
+	xPowN := math.Pow(x, f.n)
 	output := make([]float64, len(f.c0))
 	for i := range output {
 		// f(x) = C0 + x^N * (C1 - C0)
-		output[i] = f.c0[i] + math.Pow(x, f.n)*(f.c1[i]-f.c0[i])
+		output[i] = f.c0[i] + xPowN*(f.c1[i]-f.c0[i])
 
 		// Clip output to range if specified
 		if f.rng != nil {

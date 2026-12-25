@@ -104,10 +104,117 @@ func (e *TextEvaluator) SetResources(resources *entity.Dict) {
 	e.resources = resources
 }
 
+var adobeGlyphNameMap = map[string]rune{
+	"space":        ' ',
+	"exclam":       '!',
+	"quotedbl":     '"',
+	"numbersign":   '#',
+	"dollar":       '$',
+	"percent":      '%',
+	"ampersand":    '&',
+	"quoteright":   '\'',
+	"parenleft":    '(',
+	"parenright":   ')',
+	"asterisk":     '*',
+	"plus":         '+',
+	"comma":        ',',
+	"hyphen":       '-',
+	"period":       '.',
+	"slash":        '/',
+	"zero":         '0',
+	"one":          '1',
+	"two":          '2',
+	"three":        '3',
+	"four":         '4',
+	"five":         '5',
+	"six":          '6',
+	"seven":        '7',
+	"eight":        '8',
+	"nine":         '9',
+	"colon":        ':',
+	"semicolon":    ';',
+	"less":         '<',
+	"equal":        '=',
+	"greater":      '>',
+	"question":     '?',
+	"at":           '@',
+	"A":            'A',
+	"B":            'B',
+	"C":            'C',
+	"D":            'D',
+	"E":            'E',
+	"F":            'F',
+	"G":            'G',
+	"H":            'H',
+	"I":            'I',
+	"J":            'J',
+	"K":            'K',
+	"L":            'L',
+	"M":            'M',
+	"N":            'N',
+	"O":            'O',
+	"P":            'P',
+	"Q":            'Q',
+	"R":            'R',
+	"S":            'S',
+	"T":            'T',
+	"U":            'U',
+	"V":            'V',
+	"W":            'W',
+	"X":            'X',
+	"Y":            'Y',
+	"Z":            'Z',
+	"bracketleft":  '[',
+	"backslash":    '\\',
+	"bracketright": ']',
+	"asciicircum":  '^',
+	"underscore":   '_',
+	"grave":        '`',
+	"a":            'a',
+	"b":            'b',
+	"c":            'c',
+	"d":            'd',
+	"e":            'e',
+	"f":            'f',
+	"g":            'g',
+	"h":            'h',
+	"i":            'i',
+	"j":            'j',
+	"k":            'k',
+	"l":            'l',
+	"m":            'm',
+	"n":            'n',
+	"o":            'o',
+	"p":            'p',
+	"q":            'q',
+	"r":            'r',
+	"s":            's',
+	"t":            't',
+	"u":            'u',
+	"v":            'v',
+	"w":            'w',
+	"x":            'x',
+	"y":            'y',
+	"z":            'z',
+	"braceleft":    '{',
+	"bar":          '|',
+	"braceright":   '}',
+	"asciitilde":   '~',
+}
+
+const maxContentObjectDepth = 64
+
 // ProcessObject processes a content stream or object for text extraction.
 func (e *TextEvaluator) ProcessObject(obj entity.Object) error {
+	return e.processObjectWithDepth(obj, 0)
+}
+
+func (e *TextEvaluator) processObjectWithDepth(obj entity.Object, depth int) error {
 	if obj == nil {
 		return nil
+	}
+	if depth >= maxContentObjectDepth {
+		return errors.Invalid("content_ref", fmt.Errorf("maximum content object recursion depth exceeded"))
 	}
 
 	switch o := obj.(type) {
@@ -125,7 +232,7 @@ func (e *TextEvaluator) ProcessObject(obj entity.Object) error {
 		if err != nil {
 			return errors.Invalid("content_ref", err)
 		}
-		return e.ProcessObject(resolved)
+		return e.processObjectWithDepth(resolved, depth+1)
 	}
 	return nil
 }
@@ -172,12 +279,15 @@ func (e *TextEvaluator) ProcessBytes(data []byte) error {
 			break
 		}
 
-		if token.Type == parser.TokenKeyword && e.isOperatorToken(token.Value) {
+		isPDFName := token.Pos >= 0 && token.Pos < len(data) && data[token.Pos] == '/'
+		if token.Type == parser.TokenKeyword && !isPDFName && token.Value != "true" && token.Value != "false" && token.Value != "null" && token.Value != "R" {
 			if _, err := lexer.NextToken(); err != nil {
 				return errors.Invalid("content_parse", err)
 			}
-			if err := e.executeOperatorWithObjects(token.Value, operands); err != nil {
-				return err
+			if e.isOperatorToken(token.Value) {
+				if err := e.executeOperatorWithObjects(token.Value, operands); err != nil {
+					return err
+				}
 			}
 			operands = operands[:0]
 			continue
@@ -688,106 +798,7 @@ func decodeGlyphNameToRune(name string) (rune, bool) {
 		return 0, false
 	}
 
-	// Common Adobe glyph names
-	glyphMap := map[string]rune{
-		"space":        ' ',
-		"exclam":       '!',
-		"quotedbl":     '"',
-		"numbersign":   '#',
-		"dollar":       '$',
-		"percent":      '%',
-		"ampersand":    '&',
-		"quoteright":   '\'',
-		"parenleft":    '(',
-		"parenright":   ')',
-		"asterisk":     '*',
-		"plus":         '+',
-		"comma":        ',',
-		"hyphen":       '-',
-		"period":       '.',
-		"slash":        '/',
-		"zero":         '0',
-		"one":          '1',
-		"two":          '2',
-		"three":        '3',
-		"four":         '4',
-		"five":         '5',
-		"six":          '6',
-		"seven":        '7',
-		"eight":        '8',
-		"nine":         '9',
-		"colon":        ':',
-		"semicolon":    ';',
-		"less":         '<',
-		"equal":        '=',
-		"greater":      '>',
-		"question":     '?',
-		"at":           '@',
-		"A":            'A',
-		"B":            'B',
-		"C":            'C',
-		"D":            'D',
-		"E":            'E',
-		"F":            'F',
-		"G":            'G',
-		"H":            'H',
-		"I":            'I',
-		"J":            'J',
-		"K":            'K',
-		"L":            'L',
-		"M":            'M',
-		"N":            'N',
-		"O":            'O',
-		"P":            'P',
-		"Q":            'Q',
-		"R":            'R',
-		"S":            'S',
-		"T":            'T',
-		"U":            'U',
-		"V":            'V',
-		"W":            'W',
-		"X":            'X',
-		"Y":            'Y',
-		"Z":            'Z',
-		"bracketleft":  '[',
-		"backslash":    '\\',
-		"bracketright": ']',
-		"asciicircum":  '^',
-		"underscore":   '_',
-		"grave":        '`',
-		"a":            'a',
-		"b":            'b',
-		"c":            'c',
-		"d":            'd',
-		"e":            'e',
-		"f":            'f',
-		"g":            'g',
-		"h":            'h',
-		"i":            'i',
-		"j":            'j',
-		"k":            'k',
-		"l":            'l',
-		"m":            'm',
-		"n":            'n',
-		"o":            'o',
-		"p":            'p',
-		"q":            'q',
-		"r":            'r',
-		"s":            's',
-		"t":            't',
-		"u":            'u',
-		"v":            'v',
-		"w":            'w',
-		"x":            'x',
-		"y":            'y',
-		"z":            'z',
-		"braceleft":    '{',
-		"bar":          '|',
-		"braceright":   '}',
-		"asciitilde":   '~',
-	}
-
-	if r, ok := glyphMap[name]; ok {
+	if r, ok := adobeGlyphNameMap[name]; ok {
 		mapped := domainunicode.MapSpecialUnicodeValues(r)
 		if mapped != 0 {
 			return mapped, true

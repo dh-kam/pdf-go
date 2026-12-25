@@ -1254,7 +1254,37 @@ func (l *Lexer) scanString() (Token, error) {
 		return Token{}, fmt.Errorf("expected '(', got %c", ch)
 	}
 
-	var value bytes.Buffer
+	var scratch [64]byte
+	buf := scratch[:0]
+
+	if l.bytesMode {
+		valueStart := l.pos
+		for l.pos < len(l.data) {
+			b := l.data[l.pos]
+			if b == ')' {
+				end := l.pos
+				l.pos++
+				l.column += (end - valueStart) + 1
+				return Token{
+					Type:  TokenString,
+					Value: string(l.data[valueStart:end]),
+					Pos:   startPos,
+				}, nil
+			}
+			if b == '(' || b == '\\' {
+				if l.pos > valueStart {
+					buf = append(buf, l.data[valueStart:l.pos]...)
+					l.column += l.pos - valueStart
+				}
+				break
+			}
+			l.pos++
+		}
+		if l.pos >= len(l.data) {
+			return Token{}, io.EOF
+		}
+	}
+
 	parenLevel := 1
 
 	for {
@@ -1267,22 +1297,22 @@ func (l *Lexer) scanString() (Token, error) {
 		switch ch {
 		case '(':
 			parenLevel++
-			value.WriteByte(ch)
+			buf = append(buf, ch)
 		case ')':
 			parenLevel--
 			if parenLevel == 0 {
 				return Token{
 					Type:  TokenString,
-					Value: value.String(),
+					Value: string(buf),
 					Pos:   startPos,
 				}, nil
 			}
-			value.WriteByte(ch)
+			buf = append(buf, ch)
 		case '\\':
 			// Escape sequence
 			next, err := l.peekByte()
 			if err != nil {
-				value.WriteByte(ch)
+				buf = append(buf, ch)
 				break
 			}
 
@@ -1291,32 +1321,32 @@ func (l *Lexer) scanString() (Token, error) {
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				value.WriteByte('\n')
+				buf = append(buf, '\n')
 			case 'r':
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				value.WriteByte('\r')
+				buf = append(buf, '\r')
 			case 't':
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				value.WriteByte('\t')
+				buf = append(buf, '\t')
 			case 'b':
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				value.WriteByte('\b')
+				buf = append(buf, '\b')
 			case 'f':
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				value.WriteByte('\f')
+				buf = append(buf, '\f')
 			case '(', ')', '\\':
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				value.WriteByte(next)
+				buf = append(buf, next)
 			case '\n', '\r':
 				// Line continuation - skip the newline
 				if _, err := l.readByte(); err != nil {
@@ -1332,17 +1362,19 @@ func (l *Lexer) scanString() (Token, error) {
 				}
 			case '0', '1', '2', '3', '4', '5', '6', '7':
 				// Octal escape (up to 3 digits)
-				var octal bytes.Buffer
+				var octal [3]byte
+				octLen := 0
 				for i := 0; i < 3; i++ {
 					if ch, err := l.peekByte(); err == nil && ch >= '0' && ch <= '7' {
 						if _, err := l.readByte(); err != nil {
 							return Token{}, err
 						}
-						octal.WriteByte(ch)
+						octal[octLen] = ch
+						octLen++
 					}
 				}
-				decoded := octalDecode(octal.Bytes())
-				value.WriteByte(decoded)
+				decoded := octalDecode(octal[:octLen])
+				buf = append(buf, decoded)
 			default:
 				// ISO 32000-1 §7.3.4.2 & Poppler Lexer.cc:325-335: if the
 				// character following '\' is not in Table 3, ignore the '\'
@@ -1351,10 +1383,10 @@ func (l *Lexer) scanString() (Token, error) {
 					return Token{}, err
 				}
 				l.column++
-				value.WriteByte(next)
+				buf = append(buf, next)
 			}
 		default:
-			value.WriteByte(ch)
+			buf = append(buf, ch)
 		}
 	}
 }
@@ -1362,7 +1394,45 @@ func (l *Lexer) scanString() (Token, error) {
 // scanHexString scans a hex-encoded string (<...>).
 func (l *Lexer) scanHexString() (Token, error) {
 	startPos := l.pos
-	var value bytes.Buffer
+	if l.bytesMode {
+		valueStart := l.pos
+		allHex := true
+		for l.pos < len(l.data) {
+			b := l.data[l.pos]
+			if b == '>' {
+				end := l.pos
+				l.pos++
+				l.column += (end - valueStart) + 1
+				if allHex {
+					return Token{
+						Type:  TokenHexString,
+						Value: string(l.data[valueStart:end]),
+						Pos:   startPos,
+					}, nil
+				}
+				var scratch [64]byte
+				filtered := scratch[:0]
+				for _, h := range l.data[valueStart:end] {
+					if isHexDigit(h) {
+						filtered = append(filtered, h)
+					}
+				}
+				return Token{
+					Type:  TokenHexString,
+					Value: string(filtered),
+					Pos:   startPos,
+				}, nil
+			}
+			if !isHexDigit(b) {
+				allHex = false
+			}
+			l.pos++
+		}
+		return Token{}, io.EOF
+	}
+
+	var scratch [64]byte
+	value := scratch[:0]
 
 	for {
 		ch, err := l.readByte()
@@ -1376,14 +1446,14 @@ func (l *Lexer) scanHexString() (Token, error) {
 		}
 
 		if isHexDigit(ch) {
-			value.WriteByte(ch)
+			value = append(value, ch)
 		}
 		// Ignore non-hex characters (whitespace)
 	}
 
 	return Token{
 		Type:  TokenHexString,
-		Value: value.String(),
+		Value: string(value),
 		Pos:   startPos,
 	}, nil
 }

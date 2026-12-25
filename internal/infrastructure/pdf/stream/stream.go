@@ -2,8 +2,8 @@
 package stream
 
 import (
-	"fmt"
 	"bytes"
+	"fmt"
 	"io"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"

@@ -3,12 +3,15 @@ package entity
 
 import (
 	stderrors "errors"
+	"sync"
+	"sync/atomic"
 
 	pdferrors "github.com/dh-kam/pdf-go/internal/domain/errors"
 )
 
 // Page represents a PDF page.
 type Page struct {
+	mu             sync.RWMutex
 	resources      *Dict
 	dict           *Dict
 	doc            *Document
@@ -21,24 +24,45 @@ type Page struct {
 	ref            Ref
 	mediaBoxParsed bool
 	cropBoxParsed  bool
+	rotateParsed   bool
+	cacheID        atomic.Uint64
 }
 
 // NewPage creates a new Page.
 func NewPage(doc *Document, dict *Dict, ref Ref, index int) *Page {
-	return &Page{
+	p := &Page{
 		doc:   doc,
 		dict:  dict,
 		ref:   ref,
 		index: index,
 	}
+	p.cacheID.Store(nextUniqueEntityID())
+	return p
 }
 
 // NewTestPage creates a minimal page for testing purposes.
 func NewTestPage() *Page {
-	return &Page{
+	p := &Page{
 		dict:     NewDict(),
 		contents: []Object{},
 	}
+	p.cacheID.Store(nextUniqueEntityID())
+	return p
+}
+
+// CacheID returns a process-unique monotonic identifier for this Page.
+func (p *Page) CacheID() uint64 {
+	if p == nil {
+		return 0
+	}
+	if id := p.cacheID.Load(); id != 0 {
+		return id
+	}
+	id := nextUniqueEntityID()
+	if p.cacheID.CompareAndSwap(0, id) {
+		return id
+	}
+	return p.cacheID.Load()
 }
 
 // Document returns the parent document.
@@ -63,6 +87,23 @@ func (p *Page) Index() int {
 
 // MediaBox returns the media box rectangle [x1, y1, x2, y2].
 func (p *Page) MediaBox() [4]float64 {
+	if p == nil {
+		return [4]float64{0, 0, 612, 792}
+	}
+	p.mu.RLock()
+	if p.mediaBoxParsed {
+		box := p.mediaBox
+		p.mu.RUnlock()
+		return box
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mediaBoxLocked()
+}
+
+func (p *Page) mediaBoxLocked() [4]float64 {
 	if !p.mediaBoxParsed {
 		p.parseMediaBox()
 	}
@@ -84,6 +125,19 @@ func (p *Page) parseMediaBox() {
 
 // CropBox returns the crop box rectangle clipped to MediaBox.
 func (p *Page) CropBox() [4]float64 {
+	if p == nil {
+		return [4]float64{0, 0, 612, 792}
+	}
+	p.mu.RLock()
+	if p.cropBoxParsed {
+		box := p.cropBox
+		p.mu.RUnlock()
+		return box
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if !p.cropBoxParsed {
 		p.parseCropBox()
 	}
@@ -97,7 +151,7 @@ func (p *Page) CropBox() [4]float64 {
 // PDFRectangle.h:56-78).
 func (p *Page) parseCropBox() {
 	p.cropBoxParsed = true
-	mediaBox := p.MediaBox()
+	mediaBox := p.mediaBoxLocked()
 
 	cropBox, haveCropBox := p.readInheritedBox(Name("CropBox"))
 	if !haveCropBox {
@@ -254,8 +308,22 @@ func clipRectTo(box, limit [4]float64) [4]float64 {
 
 // Rotate returns the page rotation in degrees.
 func (p *Page) Rotate() int {
-	if p.rotate == 0 {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	if p.rotateParsed {
+		rot := p.rotate
+		p.mu.RUnlock()
+		return rot
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.rotateParsed {
 		p.parseRotate()
+		p.rotateParsed = true
 	}
 	return p.rotate
 }
@@ -295,6 +363,19 @@ func (p *Page) parseRotate() {
 
 // Resources returns the page resources dictionary.
 func (p *Page) Resources() (*Dict, error) {
+	if p == nil {
+		return NewDict(), nil
+	}
+	p.mu.RLock()
+	if p.resources != nil {
+		res := p.resources
+		p.mu.RUnlock()
+		return res, nil
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.resources == nil {
 		resourcesVal := p.inheritedValue(Name("Resources"))
 		if resourcesVal == nil {
@@ -304,6 +385,9 @@ func (p *Page) Resources() (*Dict, error) {
 
 		switch v := resourcesVal.(type) {
 		case Ref:
+			if p.doc == nil || p.doc.XRef() == nil {
+				return nil, pdferrors.Invalid("page_resources", nil)
+			}
 			obj, err := p.doc.XRef().Fetch(v)
 			if err != nil {
 				return nil, pdferrors.IO("page_resources", err)
@@ -374,7 +458,24 @@ func (p *Page) inheritedValue(key Name) Object {
 
 // Contents returns the page content streams.
 func (p *Page) Contents() ([]Object, error) {
+	if p == nil {
+		return []Object{}, nil
+	}
+	p.mu.RLock()
+	if p.contents != nil {
+		c := p.contents
+		p.mu.RUnlock()
+		return c, nil
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.contents == nil {
+		if p.dict == nil {
+			p.contents = []Object{}
+			return p.contents, nil
+		}
 		contentsVal := p.dict.Get(Name("Contents"))
 		if contentsVal == nil {
 			p.contents = []Object{}
@@ -383,6 +484,10 @@ func (p *Page) Contents() ([]Object, error) {
 
 		switch v := contentsVal.(type) {
 		case Ref:
+			if p.doc == nil || p.doc.XRef() == nil {
+				p.contents = []Object{}
+				return p.contents, nil
+			}
 			obj, err := p.doc.XRef().Fetch(v)
 			if err != nil {
 				// Keep rendering best-effort when one content stream ref is stale.
@@ -396,10 +501,13 @@ func (p *Page) Contents() ([]Object, error) {
 		case *Stream:
 			p.contents = []Object{v}
 		case *Array:
-			p.contents = make([]Object, 0, v.Len())
+			resolved := make([]Object, 0, v.Len())
 			for i := 0; i < v.Len(); i++ {
 				elem := v.Get(i)
 				if ref, ok := elem.(Ref); ok {
+					if p.doc == nil || p.doc.XRef() == nil {
+						continue
+					}
 					obj, err := p.doc.XRef().Fetch(ref)
 					if err != nil {
 						if isNotFoundFetchError(err) {
@@ -407,11 +515,12 @@ func (p *Page) Contents() ([]Object, error) {
 						}
 						return nil, pdferrors.IO("page_contents", err)
 					}
-					p.contents = append(p.contents, obj)
+					resolved = append(resolved, obj)
 				} else {
-					p.contents = append(p.contents, elem)
+					resolved = append(resolved, elem)
 				}
 			}
+			p.contents = resolved
 		case *Dict:
 			p.contents = []Object{v}
 		default:
@@ -439,7 +548,24 @@ func (p *Page) GetContent() Object {
 
 // Annotations returns the page annotations.
 func (p *Page) Annotations() ([]*Annotation, error) {
+	if p == nil {
+		return []*Annotation{}, nil
+	}
+	p.mu.RLock()
+	if p.annotations != nil {
+		annots := p.annotations
+		p.mu.RUnlock()
+		return annots, nil
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.annotations == nil {
+		if p.dict == nil {
+			p.annotations = []*Annotation{}
+			return p.annotations, nil
+		}
 		annotsVal := p.dict.Get(Name("Annots"))
 		if annotsVal == nil {
 			p.annotations = []*Annotation{}
@@ -457,13 +583,16 @@ func (p *Page) Annotations() ([]*Annotation, error) {
 			return p.annotations, nil
 		}
 
-		p.annotations = make([]*Annotation, 0, annotsArray.Len())
+		annots := make([]*Annotation, 0, annotsArray.Len())
 		for i := 0; i < annotsArray.Len(); i++ {
 			elem := annotsArray.Get(i)
 			var annotDict *Dict
 
 			switch v := elem.(type) {
 			case Ref:
+				if p.doc == nil || p.doc.XRef() == nil {
+					continue
+				}
 				obj, err := p.doc.XRef().Fetch(v)
 				if err != nil {
 					continue
@@ -478,8 +607,9 @@ func (p *Page) Annotations() ([]*Annotation, error) {
 				continue
 			}
 
-			p.annotations = append(p.annotations, NewAnnotation(annotDict))
+			annots = append(annots, NewAnnotation(annotDict))
 		}
+		p.annotations = annots
 	}
 
 	return p.annotations, nil
@@ -514,6 +644,9 @@ func (a *Annotation) Dict() *Dict {
 
 // Type returns the annotation type.
 func (a *Annotation) Type() Name {
+	if a == nil || a.dict == nil {
+		return ""
+	}
 	typeVal := a.dict.Get(Name("Subtype"))
 	if typeVal == nil {
 		return ""
@@ -526,6 +659,9 @@ func (a *Annotation) Type() Name {
 
 // Contents returns the annotation contents.
 func (a *Annotation) Contents() string {
+	if a == nil || a.dict == nil {
+		return ""
+	}
 	contentsVal := a.dict.Get(Name("Contents"))
 	if contentsVal == nil {
 		return ""
@@ -538,6 +674,9 @@ func (a *Annotation) Contents() string {
 
 // Rect returns the annotation rectangle [x1, y1, x2, y2].
 func (a *Annotation) Rect() [4]float64 {
+	if a == nil || a.dict == nil {
+		return [4]float64{}
+	}
 	rectVal := a.dict.Get(Name("Rect"))
 	if rectVal == nil {
 		return [4]float64{}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"fmt"
+	"hash"
 	"time"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -242,13 +243,8 @@ func (d *Document) SignatureDigest(fieldName, hashAlgorithm string) (*SignatureD
 		return nil, fmt.Errorf("invalid signature byte range: %s", verification.ByteRangeError)
 	}
 
-	signedContent, err := signedContentFromByteRange(raw, target.ByteRange)
-	if err != nil {
-		return nil, err
-	}
-
 	algo := normalizeHashAlgorithm(hashAlgorithm)
-	digest, err := computeDigest(algo, signedContent)
+	digest, signedLen, err := computeByteRangeDigest(algo, raw, target.ByteRange)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +253,7 @@ func (d *Document) SignatureDigest(fieldName, hashAlgorithm string) (*SignatureD
 		FieldName:         fieldName,
 		HashAlgorithm:     algo,
 		ByteRange:         append([]int64(nil), target.ByteRange...),
-		SignedContentSize: len(signedContent),
+		SignedContentSize: signedLen,
 		Digest:            digest,
 	}, nil
 }
@@ -347,7 +343,9 @@ func (d *Document) extractSignature(fieldName string, fieldDict *entity.Dict) (*
 	}
 
 	if contentsObj := sigDict.Get(entity.Name("Contents")); contentsObj != nil {
-		if content := extractEntityString(contentsObj); content != "" {
+		if str, ok := contentsObj.(*entity.String); ok && len(str.Value()) > 0 {
+			sig.Contents = []byte(str.Value())
+		} else if content := extractEntityString(contentsObj); content != "" {
 			sig.Contents = []byte(content)
 		}
 	}
@@ -401,11 +399,11 @@ func verifySignatureStructure(sig *Signature, fileLength int64) *SignatureVerifi
 		result.ByteRangeError = "ByteRange first offset must be 0"
 		return result
 	}
-	if start1+length1 > start2 {
+	if length1 > start2-start1 {
 		result.ByteRangeError = "ByteRange segments overlap"
 		return result
 	}
-	if fileLength > 0 && start2+length2 > fileLength {
+	if fileLength > 0 && (start2 > fileLength || length2 > fileLength-start2) {
 		result.ByteRangeError = "ByteRange exceeds file length"
 		return result
 	}
@@ -437,28 +435,58 @@ func cloneSignatureFieldSnapshots(input map[string]signatureFieldSnapshot) map[s
 	return out
 }
 
-func signedContentFromByteRange(raw []byte, byteRange []int64) ([]byte, error) {
+func validateByteRangeSlices(rawLen int64, byteRange []int64) (start1, end1, start2, end2 int64, err error) {
 	if len(byteRange) != 4 {
-		return nil, fmt.Errorf("byte range must have 4 values")
+		return 0, 0, 0, 0, fmt.Errorf("byte range must have 4 values")
 	}
 
 	start1, length1 := byteRange[0], byteRange[1]
 	start2, length2 := byteRange[2], byteRange[3]
 
 	if start1 < 0 || length1 < 0 || start2 < 0 || length2 < 0 {
-		return nil, fmt.Errorf("byte range contains negative value")
+		return 0, 0, 0, 0, fmt.Errorf("byte range contains negative value")
 	}
-	end1 := start1 + length1
-	end2 := start2 + length2
+	if start1 > rawLen || length1 > rawLen-start1 || start2 > rawLen || length2 > rawLen-start2 {
+		return 0, 0, 0, 0, fmt.Errorf("byte range exceeds input length")
+	}
+	return start1, start1 + length1, start2, start2 + length2, nil
+}
 
-	if end1 > int64(len(raw)) || end2 > int64(len(raw)) {
+func signedContentFromByteRange(raw []byte, byteRange []int64) ([]byte, error) {
+	start1, end1, start2, end2, err := validateByteRangeSlices(int64(len(raw)), byteRange)
+	if err != nil {
+		return nil, err
+	}
+	totalLen := (end1 - start1) + (end2 - start2)
+	if totalLen < 0 || totalLen > int64(len(raw))*2 {
 		return nil, fmt.Errorf("byte range exceeds input length")
 	}
 
-	out := make([]byte, 0, int(length1+length2))
+	out := make([]byte, 0, int(totalLen))
 	out = append(out, raw[start1:end1]...)
 	out = append(out, raw[start2:end2]...)
 	return out, nil
+}
+
+func computeByteRangeDigest(algorithm string, raw []byte, byteRange []int64) ([]byte, int, error) {
+	start1, end1, start2, end2, err := validateByteRangeSlices(int64(len(raw)), byteRange)
+	if err != nil {
+		return nil, 0, err
+	}
+	var h hash.Hash
+	switch algorithm {
+	case "sha256":
+		h = sha256.New()
+	case "sha384":
+		h = sha512.New384()
+	case "sha512":
+		h = sha512.New()
+	default:
+		return nil, 0, fmt.Errorf("unsupported hash algorithm: %s", algorithm)
+	}
+	_, _ = h.Write(raw[start1:end1])
+	_, _ = h.Write(raw[start2:end2])
+	return h.Sum(nil), int((end1 - start1) + (end2 - start2)), nil
 }
 
 func normalizeHashAlgorithm(value string) string {

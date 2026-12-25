@@ -168,4 +168,3 @@ func getNumberOperand(obj entity.Object) (float64, error) {
 		return 0, fmt.Errorf("operand is not a number")
 	}
 }
-

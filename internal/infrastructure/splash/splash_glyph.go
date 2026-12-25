@@ -62,43 +62,49 @@ func fillGlyph2(s *Splash, x0, y0 int, g *GlyphBitmap) {
 	}
 
 	clip, _ := s.state.clip.(*xpath.Clip)
-	var p pipe
+	p := &s.scratchPipe
 	aInput := byte(Round(s.state.fillAlpha * 255))
 
 	if g.AA {
-		s.pipeInit(&p, xStart, yStart, s.state.fillPattern, nil, aInput, true, false)
+		s.pipeInit(p, xStart, yStart, s.state.fillPattern, nil, aInput, true, false)
+		if s.bitmap.mode == ModeRGB8 && p.pattern == nil && p.blendFunc == nil && p.softMask == nil && p.alpha0 == nil {
+			fillGlyph2AARGB8Fast(s, clip, xStart, yStart, xxLimit, yyLimit, srcOff, g, p.cSrc, aInput)
+			*p = pipe{}
+			return
+		}
 		for yy := 0; yy < yyLimit; yy++ {
 			dstY := yStart + yy
 			clipRes := glyphRowClipResult(clip, xStart, xStart+xxLimit-1, dstY)
 			if clipRes == xpath.ClipAllOutside {
 				continue
 			}
-			s.pipeSetXY(&p, xStart, dstY)
+			s.pipeSetXY(p, xStart, dstY)
 			rowBase := srcOff + yy*g.W
 			for xx := 0; xx < xxLimit; xx++ {
 				if clipRes == xpath.ClipPartial && glyphPixelOutsideClip(clip, xStart+xx, dstY) {
-					s.pipeIncX(&p)
+					s.pipeIncX(p)
 					continue
 				}
 				alpha := g.Data[rowBase+xx]
 				if alpha != 0 {
 					p.shape = alpha
-					p.run(&p)
+					p.run(p)
 				} else {
-					s.pipeIncX(&p)
+					s.pipeIncX(p)
 				}
 			}
 		}
+		*p = pipe{}
 	} else {
 		widthEight := (g.W + 7) / 8
-		s.pipeInit(&p, xStart, yStart, s.state.fillPattern, nil, aInput, false, false)
+		s.pipeInit(p, xStart, yStart, s.state.fillPattern, nil, aInput, false, false)
 		for yy := 0; yy < yyLimit; yy++ {
 			dstY := yStart + yy
 			clipRes := glyphRowClipResult(clip, xStart, xStart+xxLimit-1, dstY)
 			if clipRes == xpath.ClipAllOutside {
 				continue
 			}
-			s.pipeSetXY(&p, xStart, dstY)
+			s.pipeSetXY(p, xStart, dstY)
 			rowBase := srcOff + yy*widthEight
 			for xx := 0; xx < xxLimit; xx += 8 {
 				var alpha0 byte
@@ -109,19 +115,110 @@ func fillGlyph2(s *Splash, x0, y0 int, g *GlyphBitmap) {
 				}
 				for xx1 := 0; xx1 < 8 && xx+xx1 < xxLimit; xx1++ {
 					if clipRes == xpath.ClipPartial && glyphPixelOutsideClip(clip, xStart+xx+xx1, dstY) {
-						s.pipeIncX(&p)
+						s.pipeIncX(p)
 						alpha0 <<= 1
 						continue
 					}
 					if alpha0&0x80 != 0 {
 						p.shape = 255
-						p.run(&p)
+						p.run(p)
 					} else {
-						s.pipeIncX(&p)
+						s.pipeIncX(p)
 					}
 					alpha0 <<= 1
 				}
 			}
+		}
+		*p = pipe{}
+	}
+}
+
+// fillGlyph2AARGB8Fast is the inlined, zero-allocation fast path of fillGlyph2
+// for AA glyphs on ModeRGB8 with solid fill pattern and no blend/softMask/alpha0.
+// Its arithmetic is bit-for-bit identical to pipeRunAARGB8NoPat.
+func fillGlyph2AARGB8Fast(s *Splash, clip *xpath.Clip, xStart, yStart, xxLimit, yyLimit, srcOff int, g *GlyphBitmap, src Color, aInput byte) {
+	bm := s.bitmap
+	data := bm.data
+	alphaPlane := bm.alpha
+	hasAlpha := alphaPlane != nil
+	rowSize := bm.rowSize
+	bmW := bm.width
+	gData := g.Data
+	gW := g.W
+
+	srcR := int(src[0])
+	srcG := int(src[1])
+	srcB := int(src[2])
+	trR := &s.state.rgbTransferR
+	trG := &s.state.rgbTransferG
+	trB := &s.state.rgbTransferB
+	opaqueR := trR[src[0]]
+	opaqueG := trG[src[1]]
+	opaqueB := trB[src[2]]
+	aIn := int(aInput)
+	fullAlpha := aInput == 255
+
+	for yy := 0; yy < yyLimit; yy++ {
+		dstY := yStart + yy
+		clipRes := glyphRowClipResult(clip, xStart, xStart+xxLimit-1, dstY)
+		if clipRes == xpath.ClipAllOutside {
+			continue
+		}
+		srcRow := gData[srcOff+yy*gW : srcOff+yy*gW+xxLimit]
+		dstRow := data[dstY*rowSize+xStart*3 : dstY*rowSize+(xStart+xxLimit)*3]
+		var aRow []byte
+		if hasAlpha {
+			aRow = alphaPlane[dstY*bmW+xStart : dstY*bmW+xStart+xxLimit]
+		}
+		partialClip := clipRes == xpath.ClipPartial
+		di := 0
+		for xx := 0; xx < xxLimit; xx++ {
+			shape := srcRow[xx]
+			if shape == 0 {
+				di += 3
+				continue
+			}
+			if partialClip && glyphPixelOutsideClip(clip, xStart+xx, dstY) {
+				di += 3
+				continue
+			}
+			aSrc := shape
+			if !fullAlpha {
+				aSrc = byte(Div255(aIn * int(shape)))
+			}
+			if aSrc == 255 {
+				dstRow[di] = opaqueR
+				dstRow[di+1] = opaqueG
+				dstRow[di+2] = opaqueB
+				if hasAlpha {
+					aRow[xx] = 255
+				}
+			} else {
+				aDest := byte(0xFF)
+				if hasAlpha {
+					aDest = aRow[xx]
+				}
+				if aSrc == 0 && aDest == 0 {
+					dstRow[di] = 0
+					dstRow[di+1] = 0
+					dstRow[di+2] = 0
+					if hasAlpha {
+						aRow[xx] = 0
+					}
+				} else {
+					aResult := aSrc + aDest - byte(Div255(int(aSrc)*int(aDest)))
+					alpha2 := int(aResult)
+					alphaSrc := int(aSrc)
+					alphaDestWeight := alpha2 - alphaSrc
+					dstRow[di] = trR[byte((alphaDestWeight*int(dstRow[di])+alphaSrc*srcR)/alpha2)]
+					dstRow[di+1] = trG[byte((alphaDestWeight*int(dstRow[di+1])+alphaSrc*srcG)/alpha2)]
+					dstRow[di+2] = trB[byte((alphaDestWeight*int(dstRow[di+2])+alphaSrc*srcB)/alpha2)]
+					if hasAlpha {
+						aRow[xx] = aResult
+					}
+				}
+			}
+			di += 3
 		}
 	}
 }

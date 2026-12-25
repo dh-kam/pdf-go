@@ -180,7 +180,14 @@ type iccTagRecord struct {
 }
 
 func readICCTagTable(data []byte) map[string]iccTagRecord {
+	if len(data) < 132 {
+		return nil
+	}
 	count := int(binary.BigEndian.Uint32(data[128:132]))
+	maxTags := (len(data) - 132) / 12
+	if count < 0 || count > maxTags {
+		count = maxTags
+	}
 	tags := make(map[string]iccTagRecord, count)
 	pos := 132
 	for i := 0; i < count; i++ {
@@ -318,6 +325,9 @@ func iccSRGBEncode(v float64) float64 {
 }
 
 func (c iccToneCurve) eval(v float64) float64 {
+	if math.IsNaN(v) {
+		return 0
+	}
 	v = clamp01(v)
 	if c.identity {
 		return v
@@ -328,12 +338,12 @@ func (c iccToneCurve) eval(v float64) float64 {
 		case 0:
 			return clamp01(math.Pow(v, g))
 		case 1:
-			if v >= -b/a {
+			if a != 0 && v >= -b/a {
 				return clamp01(math.Pow(a*v+b, g))
 			}
 			return 0
 		case 2:
-			if v >= -b/a {
+			if a != 0 && v >= -b/a {
 				return clamp01(math.Pow(a*v+b, g) + cc)
 			}
 			return clamp01(cc)

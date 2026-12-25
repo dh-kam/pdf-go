@@ -102,20 +102,14 @@ func (p *Parser) Parse() (entity.CMap, error) {
 
 // isCMapKeyword checks if a name is a CMap keyword.
 func (p *Parser) isCMapKeyword(name string) bool {
-	keywords := map[string]bool{
-		"CMapName":       true,
-		"CMapType":       true,
-		"WMode":          true,
-		"CIDSystemInfo":  true,
-		"CodeSpaceRange": true,
-		"CIDRange":       true,
-		"CIDChar":        true,
-		"NotDefRange":    true,
-		"NotDefChar":     true,
-		"UseCMap":        true,
-		"def":            true,
+	switch name {
+	case "CMapName", "CMapType", "WMode", "CIDSystemInfo",
+		"CodeSpaceRange", "CIDRange", "CIDChar",
+		"NotDefRange", "NotDefChar", "UseCMap", "def":
+		return true
+	default:
+		return false
 	}
-	return keywords[name]
 }
 
 func (p *Parser) parseKeyword(keyword string, cmap *BaseCMap) error {
@@ -214,7 +208,7 @@ func (p *Parser) parseCIDSystemInfo(cmap *BaseCMap) error {
 			depth++
 		case TokenDictEnd:
 			depth--
-		case TokenKeyword:
+		case TokenKeyword, TokenName:
 			if tok.Value == "Registry" || tok.Value == "Ordering" {
 				nextTok, _ := p.nextToken()
 				if nextTok.Type == TokenString {
@@ -522,8 +516,10 @@ type cmapLexer struct {
 }
 
 func newCMapLexer(r io.Reader) *cmapLexer {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	return &cmapLexer{
-		scanner: bufio.NewScanner(r),
+		scanner: scanner,
 		tokens:  make([]Token, 0, 10),
 		pos:     0,
 	}

@@ -60,10 +60,11 @@ func (f *CIDFont) UnitsPerEm() uint16 {
 // CharCodeToGlyph maps a character code to a GID via CID.
 func (f *CIDFont) CharCodeToGlyph(code uint32) (uint32, error) {
 	// First map character code to CID using CMap
-	cid, ok := f.cmap.LookupCID(code)
-	if !ok {
-		// If no CID mapping, try direct character code
-		cid = code
+	cid := code
+	if f.cmap != nil {
+		if mapped, ok := f.cmap.LookupCID(code); ok {
+			cid = mapped
+		}
 	}
 
 	// Then map CID to GID
@@ -193,9 +194,9 @@ func (f *CIDFont) SetCMap(cmap entity.CMap) {
 func (f *CIDFont) ToUnicodeCMap() entity.CIDtoUnicodeMap {
 	// Create a simple identity mapping
 	m := entity.NewMapCIDtoUnicodeMap()
-	for cid := range f.cidSet {
+	for _, cid := range f.cidSet {
 		// In production, would use actual ToUnicode data
-		m.Add(uint32(cid), rune(cid))
+		m.Add(cid, rune(cid))
 	}
 	return m
 }

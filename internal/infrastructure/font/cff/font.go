@@ -11,9 +11,11 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
+	"github.com/dh-kam/pdf-go/internal/infrastructure/font/freetype"
 )
 
 // Font represents a CFF font.
@@ -27,6 +29,8 @@ type Font struct {
 	privateDict      *PrivateDict
 	localSubrs       *SubroutineIndex
 	data             []byte
+	ftFaceOnce       sync.Once
+	ftFace           *freetype.FaceHandle
 }
 
 // Header represents the CFF header.
@@ -1150,36 +1154,38 @@ func (f *Font) parseCharString(data []byte) ([]charStringCommand, error) {
 					i += 4
 				}
 				stack = stack[:0]
-			case 30: // vhcurveto
+			case 30, 31: // vhcurveto (30) / hvcurveto (31)
+				vertical := b0 == 30
 				i := 0
 				for i+3 < len(stack) {
-					if len(stack)-i >= 8 {
-						commands = append(commands, charStringCommand{opcode: opCurveTo, args: []float64{
-							stack[i], stack[i+1], stack[i+2], stack[i+3], stack[i+4], stack[i+5],
-						}})
-						i += 6
+					var dx1, dy1, dx2, dy2, dx3, dy3 float64
+					if vertical {
+						dy1 = stack[i]
+						dx2 = stack[i+1]
+						dy2 = stack[i+2]
+						dx3 = stack[i+3]
+						if len(stack)-i == 5 {
+							dy3 = stack[i+4]
+							i += 5
+						} else {
+							i += 4
+						}
 					} else {
-						commands = append(commands, charStringCommand{opcode: opCurveTo, args: []float64{
-							stack[i], stack[i+1], stack[i+2], stack[i+3], stack[i+4], 0,
-						}})
-						i += 4
+						dx1 = stack[i]
+						dx2 = stack[i+1]
+						dy2 = stack[i+2]
+						dy3 = stack[i+3]
+						if len(stack)-i == 5 {
+							dx3 = stack[i+4]
+							i += 5
+						} else {
+							i += 4
+						}
 					}
-				}
-				stack = stack[:0]
-			case 31: // hvcurveto
-				i := 0
-				for i+3 < len(stack) {
-					if len(stack)-i >= 8 {
-						commands = append(commands, charStringCommand{opcode: opCurveTo, args: []float64{
-							stack[i], stack[i+1], stack[i+2], stack[i+3], stack[i+4], stack[i+5],
-						}})
-						i += 6
-					} else {
-						commands = append(commands, charStringCommand{opcode: opCurveTo, args: []float64{
-							stack[i], stack[i+1], stack[i+2], stack[i+3], 0, stack[i+4],
-						}})
-						i += 4
-					}
+					commands = append(commands, charStringCommand{opcode: opCurveTo, args: []float64{
+						dx1, dy1, dx2, dy2, dx3, dy3,
+					}})
+					vertical = !vertical
 				}
 				stack = stack[:0]
 			case 12: // Two-byte operator
@@ -1280,4 +1286,3 @@ func (f *Font) GetBoundingBox() (float64, float64, float64, float64) {
 func (f *Font) GetFontMatrix() [6]float64 {
 	return [6]float64{0.001, 0, 0, 0.001, 0, 0}
 }
-

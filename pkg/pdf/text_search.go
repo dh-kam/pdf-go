@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	domaintext "github.com/dh-kam/pdf-go/internal/domain/text"
 )
@@ -94,9 +95,20 @@ func (d *Document) SearchText(query string, options TextSearchOptions) ([]TextSe
 	donePages := 0
 
 	for pageIndex := start; pageIndex <= end; pageIndex++ {
-		pageMatches, pageErr := d.SearchTextInPage(pageIndex, trimmed, options)
+		pageOpts := options
+		if options.MaxResults > 0 {
+			remaining := options.MaxResults - len(results)
+			if remaining <= 0 {
+				break
+			}
+			pageOpts.MaxResults = remaining
+		}
+		pageMatches, pageErr := d.SearchTextInPage(pageIndex, trimmed, pageOpts)
 		if pageErr != nil {
 			return nil, pageErr
+		}
+		if options.MaxResults > 0 && len(results)+len(pageMatches) > options.MaxResults {
+			pageMatches = pageMatches[:options.MaxResults-len(results)]
 		}
 
 		if len(pageMatches) > 0 {
@@ -112,7 +124,6 @@ func (d *Document) SearchText(query string, options TextSearchOptions) ([]TextSe
 		}
 
 		if options.MaxResults > 0 && len(results) >= options.MaxResults {
-			results = results[:options.MaxResults]
 			break
 		}
 	}
@@ -385,7 +396,7 @@ func buildTextSearchItemSpans(items []domaintext.TextItem) []textSearchItemSpan 
 	cursor := 0
 
 	for _, item := range items {
-		length := len([]rune(item.Text))
+		length := utf8.RuneCountInString(item.Text)
 		if length == 0 {
 			continue
 		}

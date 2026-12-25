@@ -70,10 +70,10 @@ func main() {
 	off1 := 0
 	off2 := 0
 	type mm struct {
-		x, y                       int
-		ar, ag, ab, aa             uint8
-		rr, rg, rb, ra             uint8
-		dr, dg, dbb, da            int
+		x, y            int
+		ar, ag, ab, aa  uint8
+		rr, rg, rb, ra  uint8
+		dr, dg, dbb, da int
 	}
 	var mismatches []mm
 	rowMM := make(map[int]int)

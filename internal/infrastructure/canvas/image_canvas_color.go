@@ -106,7 +106,7 @@ func (c *ImageCanvas) drawTempImageWithClip(tmpImg *image.RGBA) {
 	}
 
 	if c.clipMask == nil {
-		draw.Draw(c.img, targetBounds, tmpImg, tmpBounds.Min, draw.Over)
+		draw.Draw(c.img, targetBounds, tmpImg, targetBounds.Min, draw.Over)
 		return
 	}
 

@@ -45,9 +45,12 @@ func GetCharUnicodeCategory(char rune) CharUnicodeCategory {
 		IsInvisibleFormatMark: unicode.Is(unicode.Cf, char), // Other, Format
 	}
 
+	const maxUnicodeCategoryCacheEntries = 65536
 	// Store in cache (write lock)
 	cacheMutex.Lock()
-	categoryCache[char] = category
+	if len(categoryCache) < maxUnicodeCategoryCacheEntries {
+		categoryCache[char] = category
+	}
 	cacheMutex.Unlock()
 
 	return category

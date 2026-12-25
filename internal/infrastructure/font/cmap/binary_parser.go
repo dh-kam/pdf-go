@@ -12,8 +12,9 @@ import (
 
 // BinaryParser parses binary CMap files.
 type BinaryParser struct {
-	data []byte
-	pos  int
+	data          []byte
+	pos           int
+	totalInserted uint64
 }
 
 // NewBinaryParser creates a new binary CMap parser.
@@ -274,7 +275,7 @@ func (p *BinaryParser) parseFormat6(cmap *BaseCMap, platformID, encodingID uint1
 
 // parseFormat12 parses format 12 subtable (segmented coverage).
 func (p *BinaryParser) parseFormat12(cmap *BaseCMap, platformID, encodingID uint16) error {
-	if p.pos+12 > len(p.data) {
+	if p.pos+16 > len(p.data) {
 		return fmt.Errorf("unexpected end of data in format 12 header")
 	}
 
@@ -302,9 +303,10 @@ func (p *BinaryParser) parseFormat12(cmap *BaseCMap, platformID, encodingID uint
 			continue
 		}
 		span := uint64(endCharCode) - uint64(startCharCode) + 1
-		if span > maxCMapRangeSpan || uint64(len(cmap.cidMapping))+span > maxCMapTotalEntries {
+		if span > maxCMapRangeSpan || p.totalInserted+span > maxCMapTotalEntries {
 			return fmt.Errorf("format 12 cmap range [%#x..%#x] exceeds allowed entry budget", startCharCode, endCharCode)
 		}
+		p.totalInserted += span
 		// Create mapping for this group using uint64 loop counter to avoid uint32 wraparound
 		delta := int64(startGlyphID) - int64(startCharCode)
 		for charCode := uint64(startCharCode); charCode <= uint64(endCharCode); charCode++ {

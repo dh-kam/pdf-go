@@ -213,10 +213,11 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 		if s.canDrawYdownXdownDirect(w, h, dstW, dstH, interpolate, sourceAlpha, postTransform, clipRes) {
 			return s.drawYdownXdownDirect(src, w, h, dstW, dstH, x0, y0, clipRes, options.popplerFixedScaleAverage)
 		}
-		scaled, err := s.scaleImageWithSourceAlphaOptions(src, w, h, dstW, dstH, interpolate, sourceAlpha, options)
+		scaled, err := s.scaleImagePooledWithSourceAlphaOptions(src, w, h, dstW, dstH, interpolate, sourceAlpha, options)
 		if err != nil {
 			return err
 		}
+		defer releaseTransientGroupBitmap(scaled)
 		s.applyPostScaleRGBTransform(scaled, postTransform)
 		return s.blitImage(scaled, x0, y0, clipRes)
 	}
@@ -293,10 +294,11 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 			if s.canDrawYupXupBilinearDirect(w, h, dstW, dstH, sourceAlpha, postTransform, clipRes) {
 				return s.drawYupXupBilinearDirect(topDownSrc, w, h, dstW, dstH, x0, y0, options)
 			}
-			scaled := NewBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha)
+			scaled := acquireTransientGroupBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha, true, true)
 			if scaled.data == nil {
 				return ErrZeroImage
 			}
+			defer releaseTransientGroupBitmap(scaled)
 			if err := s.scaleImageYupXupBilinearWithOptions(topDownSrc, w, h, dstW, dstH, scaled, options); err != nil {
 				return err
 			}
@@ -313,10 +315,11 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 			if s.canDrawYupXupDirect(w, h, dstW, dstH, sourceAlpha, postTransform, clipRes, options) {
 				return s.drawYupXupDirect(topDownSrc, w, h, dstW, dstH, x0, y0, clipRes)
 			}
-			scaled := NewBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha)
+			scaled := acquireTransientGroupBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha, true, true)
 			if scaled.data == nil {
 				return ErrZeroImage
 			}
+			defer releaseTransientGroupBitmap(scaled)
 			if err := s.scaleImageYupXupWithOptions(topDownSrc, w, h, dstW, dstH, scaled, options); err != nil {
 				return err
 			}
@@ -335,10 +338,11 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 			if s.canDrawYdownXdownDirect(w, h, dstW, dstH, interpolate, sourceAlpha, postTransform, clipRes) {
 				return s.drawYdownXdownDirect(topDownSrc, w, h, dstW, dstH, x0, y0, clipRes, options.popplerFixedScaleAverage)
 			}
-			scaled := NewBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha)
+			scaled := acquireTransientGroupBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha, true, true)
 			if scaled.data == nil {
 				return ErrZeroImage
 			}
+			defer releaseTransientGroupBitmap(scaled)
 			if err := s.scaleImageYdownXdown(topDownSrc, w, h, dstW, dstH, scaled, options.popplerFixedScaleAverage); err != nil {
 				return err
 			}
@@ -351,10 +355,11 @@ func (s *Splash) drawImageImplWithPostTransformOptions(
 		if s.canDrawYdownXdownScaleThenVFlipDirect(w, h, dstW, dstH, interpolate, sourceAlpha, clipRes) {
 			return s.drawYdownXdownScaleThenVFlipDirect(src, w, h, dstW, dstH, x0, y0, clipRes, options.popplerFixedScaleAverage, postTransform)
 		}
-		scaled, err := s.scaleImageWithSourceAlphaOptions(src, w, h, dstW, dstH, interpolate, sourceAlpha, options)
+		scaled, err := s.scaleImagePooledWithSourceAlphaOptions(src, w, h, dstW, dstH, interpolate, sourceAlpha, options)
 		if err != nil {
 			return err
 		}
+		defer releaseTransientGroupBitmap(scaled)
 		s.applyPostScaleRGBTransform(scaled, postTransform)
 		vertFlipBitmap(scaled, nComps)
 		return s.blitImage(scaled, x0, y0, clipRes)
@@ -409,8 +414,24 @@ func (s *Splash) scaleImageWithSourceAlpha(src ImageSource, srcW, srcH, dstW, ds
 
 func (s *Splash) scaleImageWithSourceAlphaOptions(src ImageSource, srcW, srcH, dstW, dstH int, interpolate bool, sourceAlpha bool, options imageDrawOptions) (*Bitmap, error) {
 	dest := NewBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha)
-	if dest.data == nil || srcW <= 0 || srcH <= 0 {
-		return nil, ErrZeroImage
+	if err := s.scaleImageInto(dest, src, srcW, srcH, dstW, dstH, interpolate, options); err != nil {
+		return nil, err
+	}
+	return dest, nil
+}
+
+func (s *Splash) scaleImagePooledWithSourceAlphaOptions(src ImageSource, srcW, srcH, dstW, dstH int, interpolate bool, sourceAlpha bool, options imageDrawOptions) (*Bitmap, error) {
+	dest := acquireTransientGroupBitmap(dstW, dstH, s.bitmap.mode, sourceAlpha, true, true)
+	if err := s.scaleImageInto(dest, src, srcW, srcH, dstW, dstH, interpolate, options); err != nil {
+		releaseTransientGroupBitmap(dest)
+		return nil, err
+	}
+	return dest, nil
+}
+
+func (s *Splash) scaleImageInto(dest *Bitmap, src ImageSource, srcW, srcH, dstW, dstH int, interpolate bool, options imageDrawOptions) error {
+	if dest == nil || dest.data == nil || srcW <= 0 || srcH <= 0 {
+		return ErrZeroImage
 	}
 	var err error
 	// Match Poppler's Splash::scaleImage dispatch (Splash.cc:3962-3977): a downscale
@@ -435,10 +456,7 @@ func (s *Splash) scaleImageWithSourceAlphaOptions(src ImageSource, srcW, srcH, d
 			}
 		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	return dest, nil
+	return err
 }
 
 func popplerScaleFixedDivisor(denom int) uint32 {

@@ -3,6 +3,7 @@ package renderer
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"time"
 
@@ -36,10 +37,21 @@ func newFormOperatorCache(maxSize int, ttl time.Duration) *formOperatorCache {
 
 	return &formOperatorCache{
 		cache: cache.NewLRUCache(domaincache.CacheConfig{
-			MaxSize: maxSize,
-			TTL:     ttl,
+			MaxSize:         maxSize,
+			TTL:             ttl,
+			CleanupInterval: -1, // Lazy expiration avoids leaking background cleanup tickers.
 		}),
 	}
+}
+
+func (c *formOperatorCache) Close() error {
+	if c == nil || c.cache == nil {
+		return nil
+	}
+	if closer, ok := c.cache.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // Get returns the requested value.
@@ -77,8 +89,21 @@ func (c *formOperatorCache) Set(xobj *entity.Stream, ops []domainrenderer.Operat
 	c.sets.Add(1)
 }
 
+type formStreamCacheKey uint64
+
+func (k formStreamCacheKey) String() string {
+	return fmt.Sprintf("form_stream_%d", uint64(k))
+}
+
+func (k formStreamCacheKey) Equals(other domaincache.CacheKey) bool {
+	if o, ok := other.(formStreamCacheKey); ok {
+		return k == o
+	}
+	return false
+}
+
 func formOperatorCacheKey(xobj *entity.Stream) domaincache.CacheKey {
-	return domaincache.StringKey(fmt.Sprintf("form_stream_%p", xobj))
+	return formStreamCacheKey(xobj.CacheID())
 }
 
 // Stats is an exported API.

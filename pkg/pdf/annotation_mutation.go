@@ -39,9 +39,16 @@ func (d *Document) AddPageAnnotation(pageIndex int, annotation AnnotationSpec) e
 		return err
 	}
 
-	base, err := d.loadPageAnnotationSnapshots(sourceIndex)
-	if err != nil {
-		return err
+	d.mu.RLock()
+	_, hasOverride := d.annotationOverrides[sourceIndex]
+	d.mu.RUnlock()
+
+	var base []annotationSnapshot
+	if !hasOverride {
+		base, err = d.loadPageAnnotationSnapshots(sourceIndex)
+		if err != nil {
+			return err
+		}
 	}
 
 	d.mu.Lock()
@@ -63,9 +70,16 @@ func (d *Document) RemovePageAnnotation(pageIndex, annotationIndex int) error {
 		return err
 	}
 
-	base, err := d.loadPageAnnotationSnapshots(sourceIndex)
-	if err != nil {
-		return err
+	d.mu.RLock()
+	_, hasOverride := d.annotationOverrides[sourceIndex]
+	d.mu.RUnlock()
+
+	var base []annotationSnapshot
+	if !hasOverride {
+		base, err = d.loadPageAnnotationSnapshots(sourceIndex)
+		if err != nil {
+			return err
+		}
 	}
 
 	d.mu.Lock()

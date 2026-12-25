@@ -20,8 +20,8 @@ func NewGraphicsState() *GraphicsState {
 		strokeAlpha:     1.0,
 		blendMode:       "Normal",
 		transferActive:  false,
-		fillColor:       &ColorSpace{Color: &Color{Hex: "000000"}},
-		strokeColor:     &ColorSpace{Color: &Color{Hex: "000000"}},
+		fillColor:       &grayColorSpaceTable[0],
+		strokeColor:     &grayColorSpaceTable[0],
 		fillPattern:     nil,
 		strokePattern:   nil,
 		fillCS:          "DeviceGray",
@@ -97,4 +97,4 @@ func (gs *GraphicsState) ResetForReuse() {
 	gs.pathClipBoundsValid = false
 }
 
-var defaultBlackColorSpace = &ColorSpace{Color: &Color{Hex: "000000"}}
+var defaultBlackColorSpace = &grayColorSpaceTable[0]

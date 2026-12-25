@@ -55,10 +55,20 @@ type Splash struct {
 	// freshPatternAlphaForNextGroup forces the next transparency group to start
 	// with Poppler's fresh child-Splash pattern-alpha state.
 	freshPatternAlphaForNextGroup bool
+	// pooledAABuf records whether aaBuf was acquired from transientGroupBufPools
+	// so Release can return it without pooling caller-owned buffers.
+	pooledAABuf bool
+	// scratchPipe is a reusable per-Splash pipe state for single-threaded glyph
+	// and narrow-stroke blitting so hot loops avoid heap-escaping `var p pipe`.
+	scratchPipe pipe
 }
 
 // New constructs a Splash bound to b (Splash.cc:1445).
 func New(b *Bitmap, vectorAA bool) (*Splash, error) {
+	return newSplash(b, vectorAA, false)
+}
+
+func newSplash(b *Bitmap, vectorAA bool, poolAABuf bool) (*Splash, error) {
 	if b == nil {
 		return nil, ErrBadArg
 	}
@@ -83,7 +93,13 @@ func New(b *Bitmap, vectorAA bool) (*Splash, error) {
 	s.state.resetTransfer()
 	s.state.clip = xpath.NewClip(0, 0, b.Width()-1, b.Height()-1, vectorAA)
 	if vectorAA && b.Width() > 0 {
-		s.aaBuf = make([]byte, splashAASize*b.Width())
+		aaBytes := splashAASize * b.Width()
+		if poolAABuf {
+			s.aaBuf = acquireGroupBuf(aaBytes, true)
+			s.pooledAABuf = true
+		} else {
+			s.aaBuf = make([]byte, aaBytes)
+		}
 	}
 	return s, nil
 }

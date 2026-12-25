@@ -199,12 +199,10 @@ func (x *Table) GetStreamData(ref entity.Ref) ([]byte, error) {
 		streamDict := typed
 
 		// Get the entry to find the offset
-		objNum := int(ref.Num())
-		if objNum >= len(x.entries) || x.entries[objNum] == nil {
+		entry, ok := x.getEntry(int(ref.Num()))
+		if !ok {
 			return nil, fmt.Errorf("object not in xref table")
 		}
-
-		entry := x.entries[objNum]
 		if entry.Free {
 			return nil, fmt.Errorf("object is free")
 		}
@@ -216,12 +214,10 @@ func (x *Table) GetStreamData(ref entity.Ref) ([]byte, error) {
 		}
 
 		// Decrypt if necessary
-		if x.encryption != nil && x.encryption.IsAuthenticated() {
-			if ref.Num() != 1 { // Don't decrypt encryption dict
-				decrypted, err := x.encryption.DecryptStream(rawData, ref.Num(), ref.Gen())
-				if err == nil {
-					rawData = decrypted
-				}
+		if enc := x.encryptionForRef(ref); enc != nil {
+			decrypted, err := enc.DecryptStream(rawData, ref.Num(), ref.Gen())
+			if err == nil {
+				rawData = decrypted
 			}
 		}
 

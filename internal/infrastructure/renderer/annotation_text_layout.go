@@ -47,14 +47,17 @@ func annotationDATextFont(da string) (name string, size float64, tfPos int) {
 	return strings.TrimPrefix(tokens[tfPos], "/"), size, tfPos
 }
 
-// annotationDAWithFontSize rewrites the Tf size operand of a DA string.
+// annotationDAWithFontSize rewrites the last Tf size operand of a DA string (matching annotationDATextFont).
 func annotationDAWithFontSize(da string, size float64) string {
 	tokens := strings.Fields(da)
+	lastTf := -1
 	for i := 2; i < len(tokens); i++ {
 		if tokens[i] == "Tf" {
-			tokens[i-1] = fmt.Sprintf("%.2f", size)
-			break
+			lastTf = i
 		}
+	}
+	if lastTf >= 2 {
+		tokens[lastTf-1] = fmt.Sprintf("%.2f", size)
 	}
 	return strings.Join(tokens, " ")
 }

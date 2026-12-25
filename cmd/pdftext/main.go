@@ -254,27 +254,31 @@ func processPDF(filePath string, pages []int, options Options) error {
 
 	output.FullText = fullText.String()
 
-	// Output the extracted text
+	// Output the extracted text (honoring -o in both JSON and plain text modes).
+	var (
+		writer     io.Writer = os.Stdout
+		outputFile *os.File
+	)
+	if options.Output != "" {
+		outputFile, err = os.Create(options.Output)
+		if err != nil {
+			return fmt.Errorf("create output file: %w", err)
+		}
+		defer func() {
+			if outputFile != nil {
+				_ = outputFile.Close()
+			}
+		}()
+		writer = outputFile
+	}
+
 	if options.JSON {
-		encoder := json.NewEncoder(os.Stdout)
+		encoder := json.NewEncoder(writer)
 		encoder.SetIndent("", "  ")
 		if err := encoder.Encode(output); err != nil {
 			return fmt.Errorf("encode JSON: %w", err)
 		}
 	} else {
-		// Output to file or stdout
-		var (
-			writer     io.Writer = os.Stdout
-			outputFile *os.File
-		)
-		if options.Output != "" {
-			outputFile, err = os.Create(options.Output)
-			if err != nil {
-				return fmt.Errorf("create output file: %w", err)
-			}
-			writer = outputFile
-		}
-
 		if options.WithPositions {
 			// Print with page and position information
 			for _, page := range output.Pages {
@@ -296,11 +300,13 @@ func processPDF(filePath string, pages []int, options Options) error {
 				return fmt.Errorf("write text output: %w", writeErr)
 			}
 		}
+	}
 
-		if outputFile != nil {
-			if closeErr := outputFile.Close(); closeErr != nil {
-				return fmt.Errorf("close output file: %w", closeErr)
-			}
+	if outputFile != nil {
+		fileToClose := outputFile
+		outputFile = nil
+		if closeErr := fileToClose.Close(); closeErr != nil {
+			return fmt.Errorf("close output file: %w", closeErr)
 		}
 	}
 
@@ -342,6 +348,10 @@ func parsePageSpec(spec string) ([]int, error) {
 
 			if start > end {
 				return nil, fmt.Errorf("start page must be <= end page in range %s", part)
+			}
+			const maxPageSpecEntries = 100000
+			if end-start+1 > maxPageSpecEntries || len(pages)+(end-start+1) > maxPageSpecEntries {
+				return nil, fmt.Errorf("page range %s exceeds safety limit (%d pages)", part, maxPageSpecEntries)
 			}
 
 			for i := start; i <= end; i++ {

@@ -3,29 +3,27 @@ package xpath
 import "sync"
 
 // xpathPool reuses transient XPath buffers across rasterisation calls (SP2 design §3).
-var xpathPool = sync.Pool{
-	New: func() interface{} { return &XPath{} },
-}
+// Pools intentionally omit New so TrimMemoryPools can drain them race-free until Get() == nil.
+var (
+	xpathPool   sync.Pool
+	scannerPool sync.Pool
+	pathPool    sync.Pool
+	clipPool    sync.Pool
+)
 
-var scannerPool = sync.Pool{
-	New: func() interface{} { return &Scanner{} },
-}
-
-var pathPool = sync.Pool{
-	New: func() interface{} { return &Path{} },
-}
-
-var clipPool = sync.Pool{
-	New: func() interface{} { return &Clip{} },
-}
-
-// TrimMemoryPools drops released XPath, scanner, path, and clip buffers
-// retained for reuse. Callers must not invoke it concurrently with rendering.
+// TrimMemoryPools drops released XPath, scanner, path, curve-flatten, and clip
+// buffers retained for reuse. Safe to invoke concurrently via pool draining.
 func TrimMemoryPools() {
-	xpathPool = sync.Pool{New: func() interface{} { return &XPath{} }}
-	scannerPool = sync.Pool{New: func() interface{} { return &Scanner{} }}
-	pathPool = sync.Pool{New: func() interface{} { return &Path{} }}
-	clipPool = sync.Pool{New: func() interface{} { return &Clip{} }}
+	for xpathPool.Get() != nil {
+	}
+	for scannerPool.Get() != nil {
+	}
+	for pathPool.Get() != nil {
+	}
+	for clipPool.Get() != nil {
+	}
+	for curveFlattenScratchPool.Get() != nil {
+	}
 }
 
 const maxPooledXPathCapacity = 1 << 17
@@ -38,10 +36,13 @@ func AcquireXPath() *XPath {
 
 // acquireXPath fetches a reset XPath from the pool.
 func acquireXPath() *XPath {
-	x := xpathPool.Get().(*XPath)
-	x.Segs = x.Segs[:0]
-	x.pts = x.pts[:0]
-	return x
+	if v := xpathPool.Get(); v != nil {
+		x := v.(*XPath)
+		x.Segs = x.Segs[:0]
+		x.pts = x.pts[:0]
+		return x
+	}
+	return &XPath{}
 }
 
 // ReleaseXPath returns x to the transient rasterisation pool.
@@ -55,7 +56,12 @@ func AcquireScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int) *Scanner 
 }
 
 func acquireScanner(x *XPath, eo bool, xMinA, yMinA, xMaxA, yMaxA int, yFloorSnapEps float64) *Scanner {
-	s := scannerPool.Get().(*Scanner)
+	var s *Scanner
+	if v := scannerPool.Get(); v != nil {
+		s = v.(*Scanner)
+	} else {
+		s = &Scanner{}
+	}
 	s.reset(x, eo, xMinA, yMinA, xMaxA, yMaxA, yFloorSnapEps)
 	return s
 }
@@ -72,8 +78,13 @@ func AcquirePathWithCapacity(pointCapacity int) *Path {
 
 // AcquirePathWithCapacities fetches a transient path with enough point and hint storage.
 func AcquirePathWithCapacities(pointCapacity, hintCapacity int) *Path {
-	p := pathPool.Get().(*Path)
-	p.Reset()
+	var p *Path
+	if v := pathPool.Get(); v != nil {
+		p = v.(*Path)
+		p.Reset()
+	} else {
+		p = &Path{}
+	}
 	if pointCapacity > 0 && cap(p.pts) < pointCapacity {
 		p.pts = make([]PathPoint, 0, pointCapacity)
 		p.flags = make([]byte, 0, pointCapacity)
@@ -89,12 +100,22 @@ func ReleasePath(p *Path) {
 	if p == nil {
 		return
 	}
+	if cap(p.pts) > maxPooledXPathCapacity {
+		p.pts = nil
+		p.flags = nil
+	}
+	if cap(p.hints) > maxPooledXPathCapacity {
+		p.hints = nil
+	}
 	p.Reset()
 	pathPool.Put(p)
 }
 
 func acquireClip() *Clip {
-	return clipPool.Get().(*Clip)
+	if v := clipPool.Get(); v != nil {
+		return v.(*Clip)
+	}
+	return &Clip{}
 }
 
 // ReleaseClip returns an owned scannerless clip to the pool.

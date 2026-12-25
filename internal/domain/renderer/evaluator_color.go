@@ -853,7 +853,14 @@ var (
 func init() {
 	for i := 0; i < 256; i++ {
 		v := uint8(i)
-		grayColorTable[i] = Color{Hex: rgbBytesToHex(v, v, v)}
+		grayColorTable[i] = Color{
+			Hex:         rgbBytesToHex(v, v, v),
+			opaqueColor: color.RGBA{R: v, G: v, B: v, A: 255},
+			r:           v,
+			g:           v,
+			b:           v,
+			hasRGB:      true,
+		}
 		grayColorSpaceTable[i] = ColorSpace{Color: &grayColorTable[i]}
 	}
 }
@@ -874,7 +881,14 @@ func colorSpaceForRGBBytes(r, g, b uint8) *ColorSpace {
 	if r == g && g == b {
 		return &grayColorSpaceTable[r]
 	}
-	return &ColorSpace{Color: &Color{Hex: rgbBytesToHex(r, g, b)}}
+	return &ColorSpace{Color: &Color{
+		Hex:         rgbBytesToHex(r, g, b),
+		opaqueColor: color.RGBA{R: r, G: g, B: b, A: 255},
+		r:           r,
+		g:           g,
+		b:           b,
+		hasRGB:      true,
+	}}
 }
 
 func colorSpaceForGray(gray float64) *ColorSpace {
@@ -1091,6 +1105,17 @@ func colorFromGraphicsState(cs *ColorSpace, alpha float64) color.Color {
 	if !ok || c == nil {
 		return color.Black
 	}
+	alpha = clamp(alpha, 0, 1)
+	a := colorspace.ConvertComponentToByte(alpha)
+	if c.hasRGB {
+		if a == 255 && c.opaqueColor != nil {
+			return c.opaqueColor
+		}
+		if a == 255 {
+			return color.RGBA{R: c.r, G: c.g, B: c.b, A: 255}
+		}
+		return color.NRGBA{R: c.r, G: c.g, B: c.b, A: a}
+	}
 	hexText := strings.TrimPrefix(strings.TrimSpace(c.Hex), "#")
 	if len(hexText) != 6 {
 		return color.Black
@@ -1099,8 +1124,6 @@ func colorFromGraphicsState(cs *ColorSpace, alpha float64) color.Color {
 	if err != nil {
 		return color.Black
 	}
-	alpha = clamp(alpha, 0, 1)
-	a := colorspace.ConvertComponentToByte(alpha)
 	r := uint8(value >> 16)
 	g := uint8((value >> 8) & 0xFF)
 	b := uint8(value & 0xFF)

@@ -114,7 +114,10 @@ func decodeSymbolDictionarySegmentWithCodeTables(segment segmentHeader, dictiona
 		return symbolDictionary{}, errors.Invalid("jbig2_symbol_dictionary", err)
 	}
 
-	inputSymbols, inputDict := collectReferencedSymbols(segment, dictionaries)
+	inputSymbols, inputDict, err := collectReferencedSymbols(segment, dictionaries)
+	if err != nil {
+		return symbolDictionary{}, errors.Invalid("jbig2_symbol_dictionary", err)
+	}
 	referencedCodeTables := collectReferencedCodeTables(segment, codeTables)
 	if !dictSegment.huff {
 		for _, ref := range segment.referredToSegmentNumbers {
@@ -193,7 +196,7 @@ func decodeSymbolDictionarySegmentWithCodeTables(segment segmentHeader, dictiona
 	return dict, nil
 }
 
-func collectReferencedSymbols(segment segmentHeader, dictionaries map[uint32]symbolDictionary) ([]*stdimage.Gray, *symbolDictionary) {
+func collectReferencedSymbols(segment segmentHeader, dictionaries map[uint32]symbolDictionary) ([]*stdimage.Gray, *symbolDictionary, error) {
 	var symbols []*stdimage.Gray
 	var lastDict *symbolDictionary
 	for _, ref := range segment.referredToSegmentNumbers {
@@ -201,10 +204,13 @@ func collectReferencedSymbols(segment segmentHeader, dictionaries map[uint32]sym
 		if !ok {
 			continue
 		}
+		if len(symbols)+len(dict.symbols) > maxJBIG2Symbols {
+			return nil, nil, fmt.Errorf("referenced symbol count exceeds budget (%d)", maxJBIG2Symbols)
+		}
 		lastDict = &dict
 		symbols = append(symbols, dict.symbols...)
 	}
-	return symbols, lastDict
+	return symbols, lastDict, nil
 }
 
 type huffmanSymbolTables struct {
@@ -324,6 +330,9 @@ func decodeHuffmanSymbolBitmaps(decoder *huffmanDecoder, segment symbolDictionar
 			if symWidth <= 0 {
 				return nil, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("invalid symbol width %d", symWidth))
 			}
+			if err := validateJBIG2Dimensions(symWidth, symHeight); err != nil {
+				return nil, errors.Invalid("jbig2_symbol_dictionary", err)
+			}
 
 			if segment.refAgg {
 				img, err := decodeHuffmanRefinementAggregateSymbol(decoder, segment, symWidth, symHeight, availableSymbols, symCodeLen, tables)
@@ -395,7 +404,15 @@ func decodeHuffmanRefinementAggregateSymbol(decoder *huffmanDecoder, segment sym
 		}
 
 		decoder.reset()
-		arithmeticDecoder := NewArithmeticDecoder(decoder.remainingBytes())
+		remaining := decoder.remainingBytes()
+		if bitmapSize > len(remaining) {
+			return nil, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("refinement bitmap size %d exceeds remaining bytes %d", bitmapSize, len(remaining)))
+		}
+		refData := remaining
+		if bitmapSize > 0 {
+			refData = remaining[:bitmapSize]
+		}
+		arithmeticDecoder := NewArithmeticDecoder(refData)
 		refinementStats := make([]uint8, refinementRegionStatsSize(segment.sdrTemplate))
 		refinement := genericRefinementRegion{
 			info: regionInfo{
@@ -412,10 +429,13 @@ func decodeHuffmanRefinementAggregateSymbol(decoder *huffmanDecoder, segment sym
 		if err != nil {
 			return nil, err
 		}
-		if err := decoder.advanceBytes(arithmeticDecoder.offset); err != nil {
+		advance := arithmeticDecoder.offset
+		if bitmapSize > 0 {
+			advance = bitmapSize
+		}
+		if err := decoder.advanceBytes(advance); err != nil {
 			return nil, errors.Invalid("jbig2_symbol_dictionary", err)
 		}
-		_ = bitmapSize
 		return img, nil
 	}
 
@@ -708,7 +728,13 @@ func decodeSymbolDictionaryExportsFromCurrentDecoder(decoder *ArithmeticDecoder,
 	i := 0
 	exported := make([]*stdimage.Gray, 0, segment.numExSyms)
 	export := false
+	maxSteps := len(symbols)*2 + 2
+	steps := 0
 	for i < len(symbols) {
+		steps++
+		if steps > maxSteps {
+			return nil, errors.Invalid("jbig2_symbol_dictionary", fmt.Errorf("too many export runs in symbol dictionary"))
+		}
 		run, ok, err := decoder.DecodeInt(intStats.iaex)
 		if err != nil {
 			return nil, errors.Invalid("jbig2_symbol_dictionary", err)

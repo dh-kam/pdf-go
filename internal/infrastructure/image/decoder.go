@@ -253,41 +253,50 @@ func (d *Decoder) decompress(data []byte, filter image.ImageFilter, parms map[st
 	}
 }
 
+const (
+	maxImageDecompressedBytes = 256 << 20 // 256 MiB ceiling against zip-bomb decompression
+	maxRawImagePixels         = 1 << 28   // 268M pixels (~1 GiB RGBA ceiling)
+)
+
 func (d *Decoder) decompressWithZlib(data []byte) ([]byte, error) {
 	r := bytes.NewReader(data)
 	zr, err := zlib.NewReader(r)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_ = zr.Close()
-	}()
 
 	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, zr); err != nil {
+	n, err := io.Copy(&buf, io.LimitReader(zr, maxImageDecompressedBytes+1))
+	closeErr := zr.Close()
+	if n > maxImageDecompressedBytes {
+		return nil, errors.Invalid("image_decompress", fmt.Errorf("zlib stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
+	}
+	if err != nil {
 		return nil, err
 	}
-	if err := zr.Close(); err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
 	}
 	return buf.Bytes(), nil
 }
 
 func (d *Decoder) decompressWithFlate(data []byte) ([]byte, error) {
 	f := flate.NewReader(bytes.NewReader(data))
-	defer func() {
-		_ = f.Close()
-	}()
 
 	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, f); err != nil {
-		if closeErr := f.Close(); closeErr != nil {
+	n, err := io.Copy(&buf, io.LimitReader(f, maxImageDecompressedBytes+1))
+	closeErr := f.Close()
+	if n > maxImageDecompressedBytes {
+		return nil, errors.Invalid("image_decompress", fmt.Errorf("flate stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
+	}
+	if err != nil {
+		if closeErr != nil {
 			return nil, fmt.Errorf("flate close failed after copy error: %w", closeErr)
 		}
 		return nil, err
 	}
-	if err := f.Close(); err != nil {
-		return nil, err
+	if closeErr != nil {
+		return nil, closeErr
 	}
 
 	return buf.Bytes(), nil
@@ -299,6 +308,18 @@ func (d *Decoder) decodeRawImage(data []byte, imgData *image.ImageData, decode [
 	height := imgData.Height
 	bpc := imgData.BitsPerComponent
 	cs := imgData.ColorSpace
+
+	if width <= 0 || height <= 0 {
+		return nil, errors.Invalid("image_dimensions", fmt.Errorf("invalid raw image dimensions %dx%d", width, height))
+	}
+	if int64(width)*int64(height) > maxRawImagePixels {
+		return nil, errors.Invalid("image_dimensions", fmt.Errorf("raw image dimensions %dx%d exceed safety limit", width, height))
+	}
+	switch bpc {
+	case 1, 2, 4, 8, 16:
+	default:
+		return nil, errors.Invalid("image_bpc", fmt.Errorf("unsupported bits per component: %d", bpc))
+	}
 
 	// Calculate bytes per row
 	var bytesPerPixel int
@@ -319,11 +340,13 @@ func (d *Decoder) decodeRawImage(data []byte, imgData *image.ImageData, decode [
 		bytesPerPixel = 3 // Default to RGB
 	}
 
-	bytesPerRow := (width*bytesPerPixel*bpc + 7) / 8
-
-	if len(data) < bytesPerRow*height {
-		return nil, errors.Invalid("image_data", fmt.Errorf("insufficient data: expected %d bytes, got %d", bytesPerRow*height, len(data)))
+	rowBits := int64(width) * int64(bytesPerPixel) * int64(bpc)
+	bytesPerRow64 := (rowBits + 7) / 8
+	expectedBytes := bytesPerRow64 * int64(height)
+	if bytesPerRow64 <= 0 || expectedBytes < 0 || expectedBytes > int64(len(data)) {
+		return nil, errors.Invalid("image_data", fmt.Errorf("insufficient data: expected %d bytes, got %d", expectedBytes, len(data)))
 	}
+	bytesPerRow := int(bytesPerRow64)
 
 	// Create image based on color space
 	switch cs {
@@ -456,22 +479,57 @@ func (d *Decoder) decodeSeparationImage(
 		return mapper.ConvertToRGBA([]float64{tint})
 	}
 
+	// Precompute LUT for bpc <= 8 so TintTransform evaluates at most 256 times per image.
+	if bpc <= 8 {
+		levels := 1 << bpc
+		var lut [256]color.RGBA
+		for s := 0; s < levels; s++ {
+			sample := decodeSample(float64(s), decode, 0, maxValue, false)
+			lut[s] = convertTint(sample / maxValue)
+		}
+		if bpc == 8 {
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				rowEnd := rowStart + width
+				if rowEnd > len(data) {
+					rowEnd = len(data)
+				}
+				for x := 0; x < rowEnd-rowStart; x++ {
+					rgba := lut[data[rowStart+x]]
+					dst := dstRow + x*4
+					pix[dst] = rgba.R
+					pix[dst+1] = rgba.G
+					pix[dst+2] = rgba.B
+					pix[dst+3] = rgba.A
+				}
+			}
+			return img, nil
+		}
+		for y := 0; y < height; y++ {
+			rowStart := y * bytesPerRow
+			dstRow := y * stride
+			bitOffset := 0
+			for x := 0; x < width; x++ {
+				rgba := lut[readRawImageComponent(data, rowStart, bitOffset, bpc)]
+				bitOffset += bpc
+				dst := dstRow + x*4
+				pix[dst] = rgba.R
+				pix[dst+1] = rgba.G
+				pix[dst+2] = rgba.B
+				pix[dst+3] = rgba.A
+			}
+		}
+		return img, nil
+	}
+
 	for y := 0; y < height; y++ {
 		rowStart := y * bytesPerRow
 		dstRow := y * stride
 		bitOffset := 0
 		for x := 0; x < width; x++ {
-			var sample float64
-			if bpc == 8 {
-				src := rowStart + x
-				if src >= len(data) {
-					break
-				}
-				sample = float64(data[src])
-			} else {
-				sample = float64(readRawImageComponent(data, rowStart, bitOffset, bpc))
-				bitOffset += bpc
-			}
+			sample := float64(readRawImageComponent(data, rowStart, bitOffset, bpc))
+			bitOffset += bpc
 			sample = decodeSample(sample, decode, 0, maxValue, false)
 			rgba := convertTint(sample / maxValue)
 			dst := dstRow + x*4
@@ -535,89 +593,121 @@ func (d *Decoder) decodeIndexedImage(
 		cmykConversionMode == image.CMYKConversionModeDefault &&
 		len(iccProfile) == 0
 
+	// Precompute the palette RGBA LUT once for all possible raw sample values
+	// [0..(1<<bpc)-1], folding decode-array mapping, palette clamping, ICC
+	// curves, and CMYK->RGB conversion out of the per-pixel loop.
+	numSampleValues := 1 << uint(bpc)
+	var paletteRGBA [256][4]byte
+	for raw := 0; raw < numSampleValues; raw++ {
+		idx := raw
+		if len(decode) >= 2 {
+			idx = int(decodeSample(float64(idx), decode, 0, maxValue, true))
+		}
+		if idx > maxPaletteIndex {
+			idx = maxPaletteIndex
+		}
+		if idx < 0 {
+			idx = 0
+		}
+		baseIdx := idx * components
+		switch components {
+		case 1:
+			v := applyCurvesToByte(lookup[baseIdx], 0, curves)
+			paletteRGBA[raw] = [4]byte{v, v, v, 255}
+		case 3:
+			r := applyCurvesToByte(lookup[baseIdx], 0, curves)
+			g := applyCurvesToByte(lookup[baseIdx+1], 1, curves)
+			b := applyCurvesToByte(lookup[baseIdx+2], 2, curves)
+			paletteRGBA[raw] = [4]byte{r, g, b, 255}
+		case 4:
+			if cmykPaletteRGB != nil && idx < len(cmykPaletteRGB) {
+				rgb := cmykPaletteRGB[idx]
+				paletteRGBA[raw] = [4]byte{rgb[0], rgb[1], rgb[2], 255}
+			} else {
+				c := applyCurvesToByte(lookup[baseIdx], 0, curves)
+				m := applyCurvesToByte(lookup[baseIdx+1], 1, curves)
+				yComp := applyCurvesToByte(lookup[baseIdx+2], 2, curves)
+				k := applyCurvesToByte(lookup[baseIdx+3], 3, curves)
+				var rgba color.RGBA
+				if usePopplerIndexedCMYKLookup {
+					rgba = colorspace.ConvertDeviceCMYKToRGBA([]float64{
+						float64(c) / 255.0,
+						float64(m) / 255.0,
+						float64(yComp) / 255.0,
+						float64(k) / 255.0,
+					})
+				} else {
+					rgba = convertCMYKToRGBA(c, m, yComp, k, cmykConversionMode)
+				}
+				paletteRGBA[raw] = [4]byte{rgba.R, rgba.G, rgba.B, rgba.A}
+			}
+		}
+	}
+
 	img := stdimage.NewRGBA(stdimage.Rect(0, 0, width, height))
 	pix := img.Pix
 	stride := img.Stride
 
+	if bpc == 8 {
+		for y := 0; y < height; y++ {
+			rowStart := y * bytesPerRow
+			dstRow := pix[y*stride : y*stride+width*4]
+			avail := len(data) - rowStart
+			if avail > width {
+				avail = width
+			}
+			di := 0
+			if avail > 0 {
+				srcRow := data[rowStart : rowStart+avail]
+				for x := 0; x < avail; x++ {
+					entry := paletteRGBA[srcRow[x]]
+					dstRow[di] = entry[0]
+					dstRow[di+1] = entry[1]
+					dstRow[di+2] = entry[2]
+					dstRow[di+3] = entry[3]
+					di += 4
+				}
+			}
+			if avail < width {
+				zeroEntry := paletteRGBA[0]
+				start := avail
+				if start < 0 {
+					start = 0
+				}
+				for x := start; x < width; x++ {
+					dstRow[di] = zeroEntry[0]
+					dstRow[di+1] = zeroEntry[1]
+					dstRow[di+2] = zeroEntry[2]
+					dstRow[di+3] = zeroEntry[3]
+					di += 4
+				}
+			}
+		}
+		return img, nil
+	}
+
 	for y := 0; y < height; y++ {
 		rowStart := y * bytesPerRow
-		dstRow := y * stride
+		dstRow := pix[y*stride : y*stride+width*4]
 		bitOffset := 0
+		di := 0
 		for x := 0; x < width; x++ {
-			byteOffset := bitOffset / 8
-			bitShift := 8 - bpc - (bitOffset % 8)
+			byteOffset := bitOffset >> 3
+			bitShift := 8 - bpc - (bitOffset & 7)
 			if bitShift < 0 {
 				bitShift = 0
 			}
 			byteIdx := rowStart + byteOffset
-			idx := 0
+			raw := 0
 			if byteIdx < len(data) {
-				idx = int((data[byteIdx] >> bitShift) & sampleMask)
+				raw = int((data[byteIdx] >> bitShift) & sampleMask)
 			}
-			if len(decode) >= 2 {
-				idx = int(decodeSample(float64(idx), decode, 0, maxValue, true))
-			}
-			if idx > maxPaletteIndex {
-				idx = maxPaletteIndex
-			}
-			if idx < 0 {
-				idx = 0
-			}
-
-			baseIdx := idx * components
-			dst := dstRow + x*4
-			switch components {
-			case 1:
-				v := lookup[baseIdx]
-				v = applyCurvesToByte(v, 0, curves)
-				pix[dst] = v
-				pix[dst+1] = v
-				pix[dst+2] = v
-				pix[dst+3] = 255
-			case 3:
-				r := lookup[baseIdx]
-				g := lookup[baseIdx+1]
-				b := lookup[baseIdx+2]
-				r = applyCurvesToByte(r, 0, curves)
-				g = applyCurvesToByte(g, 1, curves)
-				b = applyCurvesToByte(b, 2, curves)
-				pix[dst] = r
-				pix[dst+1] = g
-				pix[dst+2] = b
-				pix[dst+3] = 255
-			case 4:
-				if cmykPaletteRGB != nil && idx < len(cmykPaletteRGB) {
-					// Use exact Poppler RGB from the pre-built palette LUT
-					rgb := cmykPaletteRGB[idx]
-					pix[dst] = rgb[0]
-					pix[dst+1] = rgb[1]
-					pix[dst+2] = rgb[2]
-					pix[dst+3] = 255
-				} else {
-					c := lookup[baseIdx]
-					m := lookup[baseIdx+1]
-					yComp := lookup[baseIdx+2]
-					k := lookup[baseIdx+3]
-					c = applyCurvesToByte(c, 0, curves)
-					m = applyCurvesToByte(m, 1, curves)
-					yComp = applyCurvesToByte(yComp, 2, curves)
-					k = applyCurvesToByte(k, 3, curves)
-					rgba := convertCMYKToRGBA(c, m, yComp, k, cmykConversionMode)
-					if usePopplerIndexedCMYKLookup {
-						rgba = colorspace.ConvertDeviceCMYKToRGBA([]float64{
-							float64(c) / 255.0,
-							float64(m) / 255.0,
-							float64(yComp) / 255.0,
-							float64(k) / 255.0,
-						})
-					}
-					pix[dst] = rgba.R
-					pix[dst+1] = rgba.G
-					pix[dst+2] = rgba.B
-					pix[dst+3] = rgba.A
-				}
-			}
-
+			entry := paletteRGBA[raw]
+			dstRow[di] = entry[0]
+			dstRow[di+1] = entry[1]
+			dstRow[di+2] = entry[2]
+			dstRow[di+3] = entry[3]
+			di += 4
 			bitOffset += bpc
 		}
 	}
@@ -635,23 +725,37 @@ func (d *Decoder) decodeGrayImage(
 	curve, _ := parseICCFirstCurve(iccProfile, 1)
 
 	if bpc == 8 {
-		maxValue := 255.0
-		// Direct 8-bit grayscale
+		if len(decode) == 0 && curve == nil {
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				rowEnd := rowStart + width
+				if rowEnd > len(data) {
+					rowEnd = len(data)
+				}
+				if rowEnd > rowStart {
+					copy(pix[y*stride:], data[rowStart:rowEnd])
+				}
+			}
+			return img, nil
+		}
+		var lut [256]byte
+		for i := 0; i < 256; i++ {
+			value := decodeSample(float64(i), decode, 0, 255.0, false)
+			v := scaleSampleToByte(value, 255.0)
+			if curve != nil {
+				v = applyCurveToByte(v, curve)
+			}
+			lut[i] = v
+		}
 		for y := 0; y < height; y++ {
 			rowStart := y * bytesPerRow
 			dstRow := y * stride
-			for x := 0; x < width; x++ {
-				src := rowStart + x
-				if src >= len(data) {
-					break
-				}
-				value := float64(data[src])
-				value = decodeSample(value, decode, 0, maxValue, false)
-				v := scaleSampleToByte(value, maxValue)
-				if curve != nil {
-					v = applyCurveToByte(v, curve)
-				}
-				pix[dstRow+x] = v
+			rowEnd := rowStart + width
+			if rowEnd > len(data) {
+				rowEnd = len(data)
+			}
+			for x := 0; x < rowEnd-rowStart; x++ {
+				pix[dstRow+x] = lut[data[rowStart+x]]
 			}
 		}
 	} else {
@@ -687,29 +791,44 @@ func (d *Decoder) decodeRGBImage(
 	curves, _ := parseICCChannelCurves(iccProfile, 3)
 
 	if bpc == 8 {
-		maxValue := 255.0
-		// Direct 8-bit RGB
+		if len(decode) == 0 && len(curves) == 0 {
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				for x := 0; x < width; x++ {
+					idx := rowStart + x*3
+					if idx+2 >= len(data) {
+						break
+					}
+					dst := dstRow + x*4
+					pix[dst] = data[idx]
+					pix[dst+1] = data[idx+1]
+					pix[dst+2] = data[idx+2]
+					pix[dst+3] = 255
+				}
+			}
+			return img, nil
+		}
+		var lut [3][256]byte
+		for ch := 0; ch < 3; ch++ {
+			for i := 0; i < 256; i++ {
+				v := scaleSampleToByte(decodeSample(float64(i), decode, ch, 255.0, false), 255.0)
+				lut[ch][i] = applyCurvesToByte(v, ch, curves)
+			}
+		}
 		for y := 0; y < height; y++ {
 			rowStart := y * bytesPerRow
 			dstRow := y * stride
 			for x := 0; x < width; x++ {
 				idx := rowStart + x*3
-				if idx+2 < len(data) {
-					dst := dstRow + x*4
-					r := decodeSample(float64(data[idx]), decode, 0, maxValue, false)
-					g := decodeSample(float64(data[idx+1]), decode, 1, maxValue, false)
-					b := decodeSample(float64(data[idx+2]), decode, 2, maxValue, false)
-					rb := scaleSampleToByte(r, maxValue)
-					gb := scaleSampleToByte(g, maxValue)
-					bb := scaleSampleToByte(b, maxValue)
-					rb = applyCurvesToByte(rb, 0, curves)
-					gb = applyCurvesToByte(gb, 1, curves)
-					bb = applyCurvesToByte(bb, 2, curves)
-					pix[dst] = rb
-					pix[dst+1] = gb
-					pix[dst+2] = bb
-					pix[dst+3] = 255
+				if idx+2 >= len(data) {
+					break
 				}
+				dst := dstRow + x*4
+				pix[dst] = lut[0][data[idx]]
+				pix[dst+1] = lut[1][data[idx+1]]
+				pix[dst+2] = lut[2][data[idx+2]]
+				pix[dst+3] = 255
 			}
 		}
 	} else {
@@ -762,40 +881,43 @@ func (d *Decoder) decodeCMYKImage(
 	curves, _ := parseICCChannelCurves(iccProfile, 4)
 
 	if bpc == 8 {
-		maxValue := 255.0
+		var lut [4][256]byte
+		hasTransform := len(decode) > 0 || len(curves) > 0
+		if hasTransform {
+			for ch := 0; ch < 4; ch++ {
+				for i := 0; i < 256; i++ {
+					v := scaleSampleToByte(decodeSample(float64(i), decode, ch, 255.0, false), 255.0)
+					lut[ch][i] = applyCurvesToByte(v, ch, curves)
+				}
+			}
+		}
 		// Direct 8-bit CMYK
 		for y := 0; y < height; y++ {
 			rowStart := y * bytesPerRow
 			dstRow := y * stride
 			for x := 0; x < width; x++ {
 				idx := rowStart + x*4
-				if idx+3 < len(data) {
-					c := decodeSample(float64(data[idx]), decode, 0, maxValue, false)
-					m := decodeSample(float64(data[idx+1]), decode, 1, maxValue, false)
-					yComponent := decodeSample(float64(data[idx+2]), decode, 2, maxValue, false)
-					k := decodeSample(float64(data[idx+3]), decode, 3, maxValue, false)
-					cByte := scaleSampleToByte(c, maxValue)
-					mByte := scaleSampleToByte(m, maxValue)
-					yByte := scaleSampleToByte(yComponent, maxValue)
-					kByte := scaleSampleToByte(k, maxValue)
-					cByte = applyCurvesToByte(cByte, 0, curves)
-					mByte = applyCurvesToByte(mByte, 1, curves)
-					yByte = applyCurvesToByte(yByte, 2, curves)
-					kByte = applyCurvesToByte(kByte, 3, curves)
-
-					rgba := convertCMYKToRGBA(
-						cByte,
-						mByte,
-						yByte,
-						kByte,
-						cmykConversionMode,
-					)
-					dst := dstRow + x*4
-					pix[dst] = rgba.R
-					pix[dst+1] = rgba.G
-					pix[dst+2] = rgba.B
-					pix[dst+3] = rgba.A
+				if idx+3 >= len(data) {
+					break
 				}
+				var cByte, mByte, yByte, kByte byte
+				if hasTransform {
+					cByte = lut[0][data[idx]]
+					mByte = lut[1][data[idx+1]]
+					yByte = lut[2][data[idx+2]]
+					kByte = lut[3][data[idx+3]]
+				} else {
+					cByte = data[idx]
+					mByte = data[idx+1]
+					yByte = data[idx+2]
+					kByte = data[idx+3]
+				}
+				rgba := convertCMYKToRGBA(cByte, mByte, yByte, kByte, cmykConversionMode)
+				dst := dstRow + x*4
+				pix[dst] = rgba.R
+				pix[dst+1] = rgba.G
+				pix[dst+2] = rgba.B
+				pix[dst+3] = rgba.A
 			}
 		}
 	} else {
@@ -1052,9 +1174,12 @@ func decodeLZWWithMSBAndLSBFallback(data []byte, order lzw.Order, litWidth int) 
 		_ = lzwReader.Close()
 	}()
 
-	result, err := io.ReadAll(lzwReader)
+	result, err := io.ReadAll(io.LimitReader(lzwReader, maxImageDecompressedBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(result) > maxImageDecompressedBytes {
+		return nil, errors.Invalid("image_decompress", fmt.Errorf("LZW stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
 	}
 	return result, nil
 }
@@ -1103,15 +1228,22 @@ func removeASCII85Whitespace(data []byte) []byte {
 
 func decodeASCII85Strict(data []byte) ([]byte, error) {
 	decoder := ascii85.NewDecoder(bytes.NewReader(data))
-	decoded, err := io.ReadAll(decoder)
+	decoded, err := io.ReadAll(io.LimitReader(decoder, maxImageDecompressedBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(decoded) > maxImageDecompressedBytes {
+		return nil, errors.Invalid("image_decompress", fmt.Errorf("ASCII85 stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
 	}
 	return decoded, nil
 }
 
 func decodeASCII85Permissive(data []byte) ([]byte, error) {
-	out := make([]byte, 0, (len(data)*4)/5)
+	initCap := (len(data) * 4) / 5
+	if initCap > 16<<20 {
+		initCap = 16 << 20
+	}
+	out := make([]byte, 0, initCap)
 	var tuple uint32
 	count := 0
 
@@ -1124,6 +1256,9 @@ func decodeASCII85Permissive(data []byte) ([]byte, error) {
 			if count != 0 {
 				continue
 			}
+			if len(out)+4 > maxImageDecompressedBytes {
+				return nil, errors.Invalid("image_decompress", fmt.Errorf("ASCII85 stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
+			}
 			out = append(out, 0, 0, 0, 0)
 		case b < '!' || b > 'u':
 			continue
@@ -1131,6 +1266,9 @@ func decodeASCII85Permissive(data []byte) ([]byte, error) {
 			tuple = tuple*85 + uint32(b-'!')
 			count++
 			if count == 5 {
+				if len(out)+4 > maxImageDecompressedBytes {
+					return nil, errors.Invalid("image_decompress", fmt.Errorf("ASCII85 stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
+				}
 				out = append(out, byte(tuple>>24), byte(tuple>>16), byte(tuple>>8), byte(tuple))
 				tuple = 0
 				count = 0
@@ -1139,6 +1277,9 @@ func decodeASCII85Permissive(data []byte) ([]byte, error) {
 	}
 
 	if count > 1 {
+		if len(out)+count-1 > maxImageDecompressedBytes {
+			return nil, errors.Invalid("image_decompress", fmt.Errorf("ASCII85 stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
+		}
 		for i := count; i < 5; i++ {
 			tuple = tuple*85 + 84
 		}
@@ -1162,14 +1303,21 @@ func applyICCToneCurve(img stdimage.Image, iccProfile []byte, components int) st
 	if !ok {
 		return img
 	}
+	return applyICCToneCurves(img, curves, components)
+}
 
+func applyICCToneCurves(img stdimage.Image, curves []func(float64) float64, components int) stdimage.Image {
 	switch v := img.(type) {
 	case *stdimage.Gray:
 		if len(curves) == 0 || curves[0] == nil {
 			return img
 		}
-		for i := range v.Pix {
-			v.Pix[i] = applyCurveToByte(v.Pix[i], curves[0])
+		var lut [256]byte
+		for i := 0; i < 256; i++ {
+			lut[i] = applyCurveToByte(byte(i), curves[0])
+		}
+		for i, px := range v.Pix {
+			v.Pix[i] = lut[px]
 		}
 		return v
 	case *stdimage.RGBA:
@@ -1177,12 +1325,26 @@ func applyICCToneCurve(img stdimage.Image, iccProfile []byte, components int) st
 		if components > 0 && components < 3 {
 			maxChannel = components
 		}
-		for i := 0; i < len(v.Pix); i += 4 {
-			for j := 0; j < maxChannel; j++ {
-				if j >= len(curves) || curves[j] == nil {
-					continue
-				}
-				v.Pix[i+j] = applyCurveToByte(v.Pix[i+j], curves[j])
+		var luts [3][256]byte
+		var hasCurve [3]bool
+		for j := 0; j < maxChannel && j < len(curves); j++ {
+			if curves[j] == nil {
+				continue
+			}
+			hasCurve[j] = true
+			for i := 0; i < 256; i++ {
+				luts[j][i] = applyCurveToByte(byte(i), curves[j])
+			}
+		}
+		for i := 0; i+3 < len(v.Pix); i += 4 {
+			if hasCurve[0] {
+				v.Pix[i] = luts[0][v.Pix[i]]
+			}
+			if hasCurve[1] {
+				v.Pix[i+1] = luts[1][v.Pix[i+1]]
+			}
+			if hasCurve[2] {
+				v.Pix[i+2] = luts[2][v.Pix[i+2]]
 			}
 		}
 		return v
@@ -1190,19 +1352,34 @@ func applyICCToneCurve(img stdimage.Image, iccProfile []byte, components int) st
 		if components > 0 && components != 3 {
 			return img
 		}
-		rgba := stdimage.NewRGBA(v.Bounds())
-		for y := v.Rect.Min.Y; y < v.Rect.Max.Y; y++ {
-			for x := v.Rect.Min.X; x < v.Rect.Max.X; x++ {
-				r, g, b, a := v.At(x, y).RGBA()
-				rgba.SetRGBA(x, y, color.RGBA{
-					R: uint8(r >> 8),
-					G: uint8(g >> 8),
-					B: uint8(b >> 8),
-					A: uint8(a >> 8),
-				})
+		bounds := v.Bounds()
+		rgba := stdimage.NewRGBA(bounds)
+		var luts [3][256]byte
+		for j := 0; j < 3; j++ {
+			if j < len(curves) && curves[j] != nil {
+				for i := 0; i < 256; i++ {
+					luts[j][i] = applyCurveToByte(byte(i), curves[j])
+				}
+			} else {
+				for i := 0; i < 256; i++ {
+					luts[j][i] = byte(i)
+				}
 			}
 		}
-		return applyICCToneCurve(rgba, iccProfile, components)
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			dstRow := (y - bounds.Min.Y) * rgba.Stride
+			for x := bounds.Min.X; x < bounds.Max.X; x++ {
+				yi := v.YOffset(x, y)
+				ci := v.COffset(x, y)
+				r, g, b := color.YCbCrToRGB(v.Y[yi], v.Cb[ci], v.Cr[ci])
+				dst := dstRow + (x-bounds.Min.X)*4
+				rgba.Pix[dst] = luts[0][r]
+				rgba.Pix[dst+1] = luts[1][g]
+				rgba.Pix[dst+2] = luts[2][b]
+				rgba.Pix[dst+3] = 255
+			}
+		}
+		return rgba
 	default:
 		return img
 	}

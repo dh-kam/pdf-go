@@ -95,6 +95,9 @@ func (p *bytePool) Put(item interface{}) {
 
 // New creates a new byte slice.
 func (p *bytePool) New() interface{} {
+	if p.hasCustom && p.customPool.New != nil {
+		return p.customPool.New()
+	}
 	return make([]byte, bytePoolBucketSizes[0])
 }
 
@@ -137,14 +140,12 @@ func (p *bytePool) GetBytes(size int) []byte {
 
 // PutBytes returns a byte slice to its matching size-class bucket without heap-escaping &buf.
 func (p *bytePool) PutBytes(buf []byte) {
-	c := cap(buf)
-	if c < bytePoolBucketSizes[0] || c > bytePoolBucketSizes[len(bytePoolBucketSizes)-1] {
+	if p.hasCustom {
+		p.customPool.Put(buf[:0])
 		return
 	}
-	if p.hasCustom {
-		w := p.wrapperPool.Get().(*pooledBytes)
-		w.b = buf[:0]
-		p.buckets[bytePoolBucketIndexForCap(c)].Put(w)
+	c := cap(buf)
+	if c < bytePoolBucketSizes[0] || c > bytePoolBucketSizes[len(bytePoolBucketSizes)-1] {
 		return
 	}
 	idx := bytePoolBucketIndexForCap(c)

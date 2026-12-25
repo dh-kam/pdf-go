@@ -292,6 +292,26 @@ func (s *Splash) runAALine(p *pipe, xMinI, xMaxI, y, rowSize int) {
 }
 
 func (s *Splash) runAALineFullWidth(p *pipe, xMinI, xMaxI, y, rowSize int) {
+	if xMinI > xMaxI {
+		return
+	}
+	if s.bitmap != nil &&
+		s.bitmap.mode == ModeRGB8 &&
+		p.pattern == nil &&
+		p.blendFunc == nil &&
+		p.softMask == nil &&
+		p.alpha0 == nil &&
+		p.usesShape &&
+		xMinI >= 0 &&
+		xMaxI < s.bitmap.width &&
+		y >= 0 &&
+		y < s.bitmap.height &&
+		rowSize > 0 &&
+		((xMaxI*splashAASize)>>3) < rowSize &&
+		rowSize*splashAASize <= len(s.aaBuf) {
+		s.runAALineFullWidthRGB8Fast(p, xMinI, xMaxI, y, rowSize)
+		return
+	}
 	s.pipeSetXY(p, xMinI, y)
 	for x := xMinI; x <= xMaxI; x++ {
 		p.sampleXOff = 0
@@ -302,6 +322,105 @@ func (s *Splash) runAALineFullWidth(p *pipe, xMinI, xMaxI, y, rowSize int) {
 		} else {
 			s.pipeIncX(p)
 		}
+	}
+	p.sampleXOff = 0
+}
+
+// runAALineFullWidthRGB8Fast is the inlined fast path of runAALineFullWidth for
+// solid RGB8 AA fills without dynamic patterns, blend modes, soft masks, or alpha0.
+// Its output is bit-for-bit identical to pipeRunAARGB8NoPat.
+func (s *Splash) runAALineFullWidthRGB8Fast(p *pipe, xMinI, xMaxI, y, rowSize int) {
+	bm := s.bitmap
+	aa := s.aaBuf
+	r0 := aa[0:rowSize]
+	r1 := aa[rowSize : 2*rowSize]
+	r2 := aa[2*rowSize : 3*rowSize]
+	r3 := aa[3*rowSize : 4*rowSize]
+	dstRow := bm.data[y*bm.rowSize : y*bm.rowSize+(xMaxI+1)*3]
+	alphaPlane := bm.alpha
+	hasAlpha := alphaPlane != nil
+	var aRow []byte
+	if hasAlpha {
+		aRow = alphaPlane[y*bm.width : y*bm.width+xMaxI+1]
+	}
+
+	srcR := int(p.cSrc[0])
+	srcG := int(p.cSrc[1])
+	srcB := int(p.cSrc[2])
+	trR := &s.state.rgbTransferR
+	trG := &s.state.rgbTransferG
+	trB := &s.state.rgbTransferB
+	opaqueR := trR[p.cSrc[0]]
+	opaqueG := trG[p.cSrc[1]]
+	opaqueB := trB[p.cSrc[2]]
+	aIn := int(p.aInput)
+	fullAlpha := p.aInput == 255
+	gamma := &s.aaGamma
+
+	di := xMinI * 3
+	for x := xMinI; x <= xMaxI; x++ {
+		byteIdx := x >> 1
+		var t int
+		if x&1 == 0 {
+			b0 := r0[byteIdx]
+			b1 := r1[byteIdx]
+			b2 := r2[byteIdx]
+			b3 := r3[byteIdx]
+			if (b0|b1|b2|b3) == 0 && x+1 <= xMaxI {
+				// Both even and odd pixels in this byte are completely uncovered.
+				x++
+				di += 6
+				continue
+			}
+			t = bitCount4[b0>>4] + bitCount4[b1>>4] + bitCount4[b2>>4] + bitCount4[b3>>4]
+		} else {
+			t = bitCount4[r0[byteIdx]&0x0f] +
+				bitCount4[r1[byteIdx]&0x0f] +
+				bitCount4[r2[byteIdx]&0x0f] +
+				bitCount4[r3[byteIdx]&0x0f]
+		}
+		if t == 0 {
+			di += 3
+			continue
+		}
+		shape := gamma[t]
+		aSrc := shape
+		if !fullAlpha {
+			aSrc = byte(Div255(aIn * int(shape)))
+		}
+		if aSrc == 255 {
+			dstRow[di] = opaqueR
+			dstRow[di+1] = opaqueG
+			dstRow[di+2] = opaqueB
+			if hasAlpha {
+				aRow[x] = 255
+			}
+		} else {
+			aDest := byte(0xFF)
+			if hasAlpha {
+				aDest = aRow[x]
+			}
+			if aSrc == 0 && aDest == 0 {
+				dstRow[di] = 0
+				dstRow[di+1] = 0
+				dstRow[di+2] = 0
+				if hasAlpha {
+					aRow[x] = 0
+				}
+			} else {
+				aResult := aSrc + aDest - byte(Div255(int(aSrc)*int(aDest)))
+				alpha2 := int(aResult)
+				alphaSrc := int(aSrc)
+				alphaDestWeight := alpha2 - alphaSrc
+				dstRow[di] = trR[byte((alphaDestWeight*int(dstRow[di])+alphaSrc*srcR)/alpha2)]
+				dstRow[di+1] = trG[byte((alphaDestWeight*int(dstRow[di+1])+alphaSrc*srcG)/alpha2)]
+				dstRow[di+2] = trB[byte((alphaDestWeight*int(dstRow[di+2])+alphaSrc*srcB)/alpha2)]
+				if hasAlpha {
+					aRow[x] = aResult
+				}
+			}
+		}
+		di += 3
 	}
 	p.sampleXOff = 0
 }

@@ -5,10 +5,10 @@ import (
 	"bytes"
 	"fmt"
 	stdimage "image"
-	"image/color"
 	"math"
 	"os"
 	"strings"
+	"sync"
 
 	djpeg "github.com/dh-kam/djpeg-go"
 	"github.com/dh-kam/djpeg-go/codec"
@@ -22,10 +22,10 @@ const (
 	jpegBackendsEnv = "GO_PDF_JPEG_BACKENDS"
 	// enableDjpegGoJPEGEnv is a legacy flag. "1" with GO_PDF_DISABLE_IMAGEMAGICK_JPEG=1
 	// means djpeg-only (pure-Go); "0" forces stdlib-only. Empty keeps the default chain.
-	enableDjpegGoJPEGEnv = "GO_PDF_ENABLE_DJPEG_GO"
-	disableImageMagickJPEGEnv = "GO_PDF_DISABLE_IMAGEMAGICK_JPEG"
+	enableDjpegGoJPEGEnv               = "GO_PDF_ENABLE_DJPEG_GO"
+	disableImageMagickJPEGEnv          = "GO_PDF_DISABLE_IMAGEMAGICK_JPEG"
 	disableDCTDeviceCMYKPopplerLineEnv = "PDF_DISABLE_DCT_DEVICE_CMYK_POPPLER_LINE"
-	defaultJPEGMaxInputBytes = 256 << 20
+	defaultJPEGMaxInputBytes           = 256 << 20
 )
 
 var jpegCodecDefaults = []djpeg.Option{
@@ -61,11 +61,45 @@ func (d *JPEGDecoder) Decode(data []byte) (stdimage.Image, error) {
 	return stdImageFromDjpegRaster(raster)
 }
 
+type jpegCodecEnvKey struct {
+	backends string
+	enable   string
+	disable  string
+}
+
+var (
+	cachedJPEGCodecMu  sync.RWMutex
+	cachedJPEGCodecKey jpegCodecEnvKey
+	cachedJPEGCodecDec codec.Decoder
+)
+
+func cachedJPEGCodecFromEnv() codec.Decoder {
+	key := jpegCodecEnvKey{
+		backends: os.Getenv(jpegBackendsEnv),
+		enable:   os.Getenv(enableDjpegGoJPEGEnv),
+		disable:  os.Getenv(disableImageMagickJPEGEnv),
+	}
+	cachedJPEGCodecMu.RLock()
+	if cachedJPEGCodecDec != nil && cachedJPEGCodecKey == key {
+		dec := cachedJPEGCodecDec
+		cachedJPEGCodecMu.RUnlock()
+		return dec
+	}
+	cachedJPEGCodecMu.RUnlock()
+
+	dec := mustJPEGCodec(jpegCodecConfigFromEnv())
+	cachedJPEGCodecMu.Lock()
+	cachedJPEGCodecKey = key
+	cachedJPEGCodecDec = dec
+	cachedJPEGCodecMu.Unlock()
+	return dec
+}
+
 func (d *JPEGDecoder) decoder() codec.Decoder {
 	if d != nil && d.dec != nil {
 		return d.dec
 	}
-	return mustJPEGCodec(jpegCodecConfigFromEnv())
+	return cachedJPEGCodecFromEnv()
 }
 
 func jpegCodecConfigFromEnv() codec.Config {
@@ -137,15 +171,21 @@ func stdImageFromDjpegRaster(raster *djpeg.Raster) (stdimage.Image, error) {
 			return NewRGBImage(bounds, raster.Pix, raster.Stride), nil
 		}
 	case djpeg.PixelFormatGray8:
-		if len(raster.Pix) >= bounds.Dy()*raster.Stride && raster.Stride >= bounds.Dx() {
+		width := bounds.Dx()
+		height := bounds.Dy()
+		if width <= 0 || height <= 0 {
+			return stdimage.NewGray(bounds), nil
+		}
+		if raster.Stride < width || len(raster.Pix) < (height-1)*raster.Stride+width {
+			return nil, errors.Invalid("jpeg_decode", fmt.Errorf("invalid gray8 raster buffer (len=%d stride=%d dims=%dx%d)", len(raster.Pix), raster.Stride, width, height))
+		}
+		if len(raster.Pix) >= height*raster.Stride {
 			return &stdimage.Gray{
 				Pix:    raster.Pix,
 				Stride: raster.Stride,
 				Rect:   bounds,
 			}, nil
 		}
-		width := bounds.Dx()
-		height := bounds.Dy()
 		out := stdimage.NewGray(bounds)
 		for y := 0; y < height; y++ {
 			src := raster.Pix[y*raster.Stride : y*raster.Stride+width]
@@ -160,7 +200,7 @@ func stdImageFromDjpegRaster(raster *djpeg.Raster) (stdimage.Image, error) {
 }
 
 func decodeDeviceCMYKDCTWithPopplerLine(data []byte, width, height int) (stdimage.Image, error) {
-	dec := mustJPEGCodec(jpegCodecConfigFromEnv())
+	dec := cachedJPEGCodecFromEnv()
 	opts := []djpeg.Option{djpeg.WithOutputColorSpace(djpeg.ColorSpaceCMYK)}
 	if inputColorSpace, ok := popplerDeviceCMYKDCTInputColorSpace(dec, data); ok {
 		opts = append(opts, djpeg.WithInputColorSpace(inputColorSpace))
@@ -412,11 +452,17 @@ func applyDecode(img stdimage.Image, decode []float64, bitsPerComponent int) std
 	case *stdimage.Gray:
 		bounds := img.Bounds()
 		out := stdimage.NewGray(bounds)
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				orig := img.GrayAt(x, y)
-				newValue := decodeArray(float64(orig.Y), decode, maxValue)
-				out.SetGray(x, y, color.Gray{Y: clampToByte(newValue, decodeIsNormalized)})
+		var lut [256]uint8
+		for i := 0; i < 256; i++ {
+			lut[i] = clampToByte(decodeArray(float64(i), decode, maxValue), decodeIsNormalized)
+		}
+		w := bounds.Dx()
+		h := bounds.Dy()
+		for y := 0; y < h; y++ {
+			srcRow := img.Pix[y*img.Stride : y*img.Stride+w]
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w]
+			for x := 0; x < w; x++ {
+				dstRow[x] = lut[srcRow[x]]
 			}
 		}
 		return out
@@ -424,27 +470,34 @@ func applyDecode(img stdimage.Image, decode []float64, bitsPerComponent int) std
 	case *stdimage.RGBA:
 		bounds := img.Bounds()
 		out := stdimage.NewRGBA(bounds)
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				orig := img.RGBAAt(x, y)
-				var r, g, b, a uint8
-				if len(decode) >= 2 {
-					r = clampToByte(decodeArray(float64(orig.R), decode[0:2], maxValue), decodeIsNormalized)
-				} else {
-					r = orig.R
-				}
-				if len(decode) >= 4 {
-					g = clampToByte(decodeArray(float64(orig.G), decode[2:4], maxValue), decodeIsNormalized)
-				} else {
-					g = orig.G
-				}
-				if len(decode) >= 6 {
-					b = clampToByte(decodeArray(float64(orig.B), decode[4:6], maxValue), decodeIsNormalized)
-				} else {
-					b = orig.B
-				}
-				a = orig.A
-				out.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: a})
+		var rLUT, gLUT, bLUT [256]uint8
+		for i := 0; i < 256; i++ {
+			if len(decode) >= 2 {
+				rLUT[i] = clampToByte(decodeArray(float64(i), decode[0:2], maxValue), decodeIsNormalized)
+			} else {
+				rLUT[i] = uint8(i)
+			}
+			if len(decode) >= 4 {
+				gLUT[i] = clampToByte(decodeArray(float64(i), decode[2:4], maxValue), decodeIsNormalized)
+			} else {
+				gLUT[i] = uint8(i)
+			}
+			if len(decode) >= 6 {
+				bLUT[i] = clampToByte(decodeArray(float64(i), decode[4:6], maxValue), decodeIsNormalized)
+			} else {
+				bLUT[i] = uint8(i)
+			}
+		}
+		w := bounds.Dx()
+		h := bounds.Dy()
+		for y := 0; y < h; y++ {
+			srcRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+			for x := 0; x < w*4; x += 4 {
+				dstRow[x] = rLUT[srcRow[x]]
+				dstRow[x+1] = gLUT[srcRow[x+1]]
+				dstRow[x+2] = bLUT[srcRow[x+2]]
+				dstRow[x+3] = srcRow[x+3]
 			}
 		}
 		return out

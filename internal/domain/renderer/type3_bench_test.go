@@ -34,7 +34,7 @@ func BenchmarkType3GlyphRenderParallel(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		for code := 65; code <= 90; code++ {
-				_ = eval.renderType3Glyph(font, uint32(code), 72, 144, 48)
+			_ = eval.renderType3Glyph(font, uint32(code), 72, 144, 48)
 		}
 	}
 }
@@ -120,19 +120,19 @@ func newType3BenchCanvas() *type3BenchCanvas {
 	}
 }
 
-func (c *type3BenchCanvas) Save()                         {}
-func (c *type3BenchCanvas) Restore()                      {}
-func (c *type3BenchCanvas) Bounds() image.Rectangle       { return c.bounds }
-func (c *type3BenchCanvas) Width() int                    { return c.bounds.Dx() }
-func (c *type3BenchCanvas) Height() int                   { return c.bounds.Dy() }
-func (c *type3BenchCanvas) SetFillColor(clr color.Color)   { c.fill = clr }
-func (c *type3BenchCanvas) SetStrokeColor(clr color.Color) { c.stroke = clr }
-func (c *type3BenchCanvas) SetFillPattern(_ entity.Pattern)   {}
-func (c *type3BenchCanvas) SetStrokePattern(_ entity.Pattern) {}
-func (c *type3BenchCanvas) SetLineWidth(_ float64)             {}
-func (c *type3BenchCanvas) SetLineCap(_ int)                 {}
-func (c *type3BenchCanvas) SetLineJoin(_ int)                {}
-func (c *type3BenchCanvas) SetMiterLimit(_ float64)           {}
+func (c *type3BenchCanvas) Save()                                 {}
+func (c *type3BenchCanvas) Restore()                              {}
+func (c *type3BenchCanvas) Bounds() image.Rectangle               { return c.bounds }
+func (c *type3BenchCanvas) Width() int                            { return c.bounds.Dx() }
+func (c *type3BenchCanvas) Height() int                           { return c.bounds.Dy() }
+func (c *type3BenchCanvas) SetFillColor(clr color.Color)          { c.fill = clr }
+func (c *type3BenchCanvas) SetStrokeColor(clr color.Color)        { c.stroke = clr }
+func (c *type3BenchCanvas) SetFillPattern(_ entity.Pattern)       {}
+func (c *type3BenchCanvas) SetStrokePattern(_ entity.Pattern)     {}
+func (c *type3BenchCanvas) SetLineWidth(_ float64)                {}
+func (c *type3BenchCanvas) SetLineCap(_ int)                      {}
+func (c *type3BenchCanvas) SetLineJoin(_ int)                     {}
+func (c *type3BenchCanvas) SetMiterLimit(_ float64)               {}
 func (c *type3BenchCanvas) SetDashPattern(_ []float64, _ float64) {}
 
 func (c *type3BenchCanvas) MoveTo(x, y float64) {
@@ -147,23 +147,23 @@ func (c *type3BenchCanvas) CurveTo(x1, y1, x2, y2, x, y float64) {
 func (c *type3BenchCanvas) ClosePath() {
 	c.path = append(c.path, &Close{})
 }
-func (c *type3BenchCanvas) Fill()          { c.path = nil }
-func (c *type3BenchCanvas) Stroke()        { c.path = nil }
-func (c *type3BenchCanvas) Clip()          {}
-func (c *type3BenchCanvas) EoClip()        {}
-func (c *type3BenchCanvas) FillEvenOdd()   {}
-func (c *type3BenchCanvas) FillAndStroke() {}
-func (c *type3BenchCanvas) FillEvenOddAndStroke() {}
+func (c *type3BenchCanvas) Fill()                        { c.path = nil }
+func (c *type3BenchCanvas) Stroke()                      { c.path = nil }
+func (c *type3BenchCanvas) Clip()                        {}
+func (c *type3BenchCanvas) EoClip()                      {}
+func (c *type3BenchCanvas) FillEvenOdd()                 {}
+func (c *type3BenchCanvas) FillAndStroke()               {}
+func (c *type3BenchCanvas) FillEvenOddAndStroke()        {}
 func (c *type3BenchCanvas) Rectangle(_, _, _, _ float64) {}
-func (c *type3BenchCanvas) Transform(_ [6]float64) {}
+func (c *type3BenchCanvas) Transform(_ [6]float64)       {}
 func (c *type3BenchCanvas) DrawImage(_ image.Image, _, _, _, _ float64, _ bool) error {
 	return nil
 }
 func (c *type3BenchCanvas) DrawText(_ string, _, _ float64, _ entity.Font, _ float64) error {
 	return nil
 }
-func (c *type3BenchCanvas) BeginText(_, _ float64) {}
-func (c *type3BenchCanvas) EndText()                  {}
+func (c *type3BenchCanvas) BeginText(_, _ float64)     {}
+func (c *type3BenchCanvas) EndText()                   {}
 func (c *type3BenchCanvas) ShowText(_ string) error    { return nil }
 func (c *type3BenchCanvas) MoveTextPoint(_, _ float64) {}
 func (c *type3BenchCanvas) DrawShadingPattern(_ *entity.ShadingPattern, _ [4]float64) error {
@@ -173,7 +173,7 @@ func (c *type3BenchCanvas) DrawTilingPattern(_ *entity.TilingPattern, _ [4]float
 	return nil
 }
 func (c *type3BenchCanvas) Image() image.Image { return nil }
-func (c *type3BenchCanvas) Reset() {}
+func (c *type3BenchCanvas) Reset()             {}
 
 // newType3BenchEvaluator creates an evaluator with a Type3 font for benchmarking.
 func newType3BenchEvaluator(t testing.TB) (*Evaluator, *entity.Type3Font) {

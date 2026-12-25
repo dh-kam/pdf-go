@@ -59,8 +59,7 @@ func (e *Evaluator) paintShading(op Operator) error {
 // It first checks resources like /Font, /XObject, /Shading and then falls back
 // to direct lookup for compatibility.
 func (e *Evaluator) getResourceEntry(category entity.Name, name entity.Name) entity.Object {
-	obj, _ := e.getResourceEntryWithFrames(category, name)
-	return obj
+	return e.lookupResourceEntryNoFrames(category, name)
 }
 
 func (e *Evaluator) resolveResourceEntryObject(obj entity.Object, depth int) entity.Object {

@@ -272,6 +272,24 @@ func TestFont_CalculateBiasAndCharStringParser(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, len(complexCommands), 1)
 	assert.Equal(t, opClosePath, complexCommands[len(complexCommands)-1].opcode)
+
+	// Regression: 4-arg, 5-arg, and 9-arg vhcurveto (30) / hvcurveto (31) must not panic
+	// with index out of range on stack[4] and must alternate vertical/horizontal tangents.
+	vh4, err := font.parseCharString([]byte{140, 141, 142, 143, 30, 14})
+	require.NoError(t, err)
+	require.Len(t, vh4, 2)
+	assert.Equal(t, []float64{0, 1, 2, 3, 4, 0}, vh4[0].args)
+
+	hv4, err := font.parseCharString([]byte{140, 141, 142, 143, 31, 14})
+	require.NoError(t, err)
+	require.Len(t, hv4, 2)
+	assert.Equal(t, []float64{1, 0, 2, 3, 0, 4}, hv4[0].args)
+
+	hv9, err := font.parseCharString([]byte{140, 141, 142, 143, 144, 145, 146, 147, 148, 31, 14})
+	require.NoError(t, err)
+	require.Len(t, hv9, 3)
+	assert.Equal(t, []float64{1, 0, 2, 3, 0, 4}, hv9[0].args)
+	assert.Equal(t, []float64{0, 5, 6, 7, 8, 9}, hv9[1].args)
 }
 
 func TestFont_GetCharStringData(t *testing.T) {

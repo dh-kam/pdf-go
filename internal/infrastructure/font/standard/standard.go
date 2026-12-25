@@ -71,6 +71,8 @@ type StandardFont struct {
 	syncOnce    sync.Once
 	sfntFont    *sfnt.Font
 	sfntErr     error
+	ftFaceOnce  sync.Once
+	ftFace      *ftcgo.FaceHandle
 }
 
 const urwBase35Dir = "/usr/share/fonts/opentype/urw-base35"
@@ -490,40 +492,70 @@ func (f *StandardFont) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPat
 	return path, nil
 }
 
+func (f *StandardFont) rasterFace() (*ftcgo.FaceHandle, error) {
+	data, err := f.rasterFontData()
+	if err != nil {
+		return nil, err
+	}
+	f.ftFaceOnce.Do(func() {
+		f.ftFace = ftcgo.OpenFace(data)
+	})
+	if f.ftFace == nil {
+		return nil, fmt.Errorf("missing Poppler substitute face for font %s", f.name)
+	}
+	return f.ftFace, nil
+}
+
 // RenderGlyphBitmap renders a standard-font glyph through FreeType.
 func (f *StandardFont) RenderGlyphBitmap(glyph uint32, sizePt float64, dpi int) ([]byte, int, int, int, int, error) {
-	data, err := f.rasterFontData()
+	face, err := f.rasterFace()
 	if err != nil {
 		return nil, 0, 0, 0, 0, err
 	}
-	return ftcgo.RenderGlyphBitmap(data, glyph, sizePt, dpi)
+	glyphIndex, ok := face.GlyphIndexByCharCode(glyph)
+	if !ok {
+		return nil, 0, 0, 0, 0, fmt.Errorf("purego sfnt: glyph not found for code %d", glyph)
+	}
+	return face.RenderGlyphBitmapByIndex(glyphIndex, sizePt, dpi)
 }
 
 // RenderGlyphBitmapPhased renders a standard-font glyph through FreeType with sub-pixel phase.
 func (f *StandardFont) RenderGlyphBitmapPhased(glyph uint32, sizePt float64, dpi int, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
-	data, err := f.rasterFontData()
+	face, err := f.rasterFace()
 	if err != nil {
 		return nil, 0, 0, 0, 0, err
 	}
-	return ftcgo.RenderGlyphBitmapPhased(data, glyph, sizePt, dpi, phaseX, phaseY)
+	glyphIndex, ok := face.GlyphIndexByCharCode(glyph)
+	if !ok {
+		return nil, 0, 0, 0, 0, fmt.Errorf("purego sfnt: glyph not found for code %d", glyph)
+	}
+	return face.RenderGlyphBitmapByIndexPhased(glyphIndex, sizePt, dpi, phaseX, phaseY)
 }
 
 // RenderGlyphBitmapTransformedPhased renders a standard-font glyph through FreeType with Poppler-style axis scaling.
 func (f *StandardFont) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, scaleY, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
-	data, err := f.rasterFontData()
+	face, err := f.rasterFace()
 	if err != nil {
 		return nil, 0, 0, 0, 0, err
 	}
-	return ftcgo.RenderGlyphBitmapTransformedPhased(data, glyph, sizePt, scaleX, scaleY, phaseX, phaseY)
+	glyphIndex, ok := face.GlyphIndexByCharCode(glyph)
+	if !ok {
+		return nil, 0, 0, 0, 0, fmt.Errorf("purego sfnt: glyph not found for code %d", glyph)
+	}
+	return face.RenderGlyphBitmapByIndexTransformedPhased(glyphIndex, sizePt, scaleX, scaleY, phaseX, phaseY)
 }
 
 // RenderGlyphBitmapMatrixPhased renders a standard-font glyph through FreeType with Poppler's full 2x2 matrix.
 func (f *StandardFont) RenderGlyphBitmapMatrixPhased(glyph uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64) ([]byte, int, int, int, int, error) {
-	data, err := f.rasterFontData()
+	face, err := f.rasterFace()
 	if err != nil {
 		return nil, 0, 0, 0, 0, err
 	}
-	return ftcgo.RenderGlyphBitmapMatrixPhased(data, glyph, sizePt, matrix, phaseX, phaseY)
+	glyphIndex, ok := face.GlyphIndexByCharCode(glyph)
+	if !ok {
+		return nil, 0, 0, 0, 0, fmt.Errorf("purego sfnt: glyph not found for code %d", glyph)
+	}
+	return face.RenderGlyphBitmapByIndexMatrixPhased(glyphIndex, sizePt, matrix, phaseX, phaseY)
 }
 
 func (f *StandardFont) rasterFontData() ([]byte, error) {

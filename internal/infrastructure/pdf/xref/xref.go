@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"strconv"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
@@ -24,6 +25,7 @@ const (
 
 type parsedObjectStream struct {
 	decodedData []byte
+	firstOffset int
 	offsets     []int
 	objNumbers  []int64
 }
@@ -33,12 +35,15 @@ func (p *parsedObjectStream) cacheBytes() int {
 }
 
 type Table struct {
+	mu                  sync.RWMutex
 	entries             []*repository.XRefEntry
 	trailer             *entity.Dict
 	catalog             *entity.Dict
 	cache               map[entity.Ref]entity.Object
 	stream              []byte // Raw PDF data
 	encryption          *crypto.EncryptionHandler
+	encryptObjNum       uint32
+	hasEncryptObjNum    bool
 	fileID              []byte
 	syntheticCatalog    bool
 	linearizedPageCount int
@@ -49,22 +54,71 @@ type Table struct {
 	objectStreamBytes   int
 }
 
+func (t *Table) getCachedObjectStream(key uint32) (*parsedObjectStream, bool) {
+	t.mu.RLock()
+	parsed, ok := t.objectStreamCache[key]
+	t.mu.RUnlock()
+	return parsed, ok && parsed != nil
+}
+
 func (t *Table) cacheParsedObjectStream(key uint32, parsed *parsedObjectStream) {
 	if parsed == nil {
 		return
 	}
 	entryBytes := parsed.cacheBytes()
-	if entryBytes > maxTotalCachedObjectStreamBytes || t.objectStreamBytes+entryBytes > maxTotalCachedObjectStreamBytes {
+	if entryBytes > maxTotalCachedObjectStreamBytes {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	existingBytes := 0
+	if existing, ok := t.objectStreamCache[key]; ok && existing != nil {
+		existingBytes = existing.cacheBytes()
+	}
+	if t.objectStreamBytes-existingBytes+entryBytes > maxTotalCachedObjectStreamBytes {
 		return
 	}
 	if t.objectStreamCache == nil {
 		t.objectStreamCache = make(map[uint32]*parsedObjectStream)
 	}
-	if existing, ok := t.objectStreamCache[key]; ok && existing != nil {
-		t.objectStreamBytes -= existing.cacheBytes()
-	}
 	t.objectStreamCache[key] = parsed
-	t.objectStreamBytes += entryBytes
+	t.objectStreamBytes = t.objectStreamBytes - existingBytes + entryBytes
+}
+
+func (x *Table) getEntry(objNum int) (*repository.XRefEntry, bool) {
+	if objNum < 0 {
+		return nil, false
+	}
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	if objNum >= len(x.entries) || x.entries[objNum] == nil {
+		return nil, false
+	}
+	return x.entries[objNum], true
+}
+
+func (x *Table) encryptionForRef(ref entity.Ref) *crypto.EncryptionHandler {
+	x.mu.RLock()
+	enc := x.encryption
+	hasEncryptObjNum := x.hasEncryptObjNum
+	encryptObjNum := x.encryptObjNum
+	trailer := x.trailer
+	x.mu.RUnlock()
+
+	if enc == nil || !enc.IsAuthenticated() {
+		return nil
+	}
+	if hasEncryptObjNum && ref.Num() == encryptObjNum {
+		return nil
+	}
+	if !hasEncryptObjNum && trailer != nil {
+		if raw := trailer.GetRaw(entity.Name("/Encrypt")); raw != nil {
+			if encRef, ok := raw.(entity.Ref); ok && ref.Num() == encRef.Num() {
+				return nil
+			}
+		}
+	}
+	return enc
 }
 
 func (x *Table) ensureEntryIndex(objNum int) bool {
@@ -101,12 +155,17 @@ func NewTable(data []byte) *Table {
 
 // SetEncryptionHandler sets the encryption handler for decrypting objects.
 func (x *Table) SetEncryptionHandler(handler *crypto.EncryptionHandler) {
+	x.mu.Lock()
 	x.encryption = handler
+	x.mu.Unlock()
 }
 
 // EncryptionHandler returns the encryption handler.
 func (x *Table) EncryptionHandler() *crypto.EncryptionHandler {
-	return x.encryption
+	x.mu.RLock()
+	enc := x.encryption
+	x.mu.RUnlock()
+	return enc
 }
 
 // UsesSyntheticCatalog returns true when catalog/pages were rebuilt from raw page scans.
@@ -540,13 +599,14 @@ func (x *Table) resolveCatalog() error {
 // Fetch retrieves the object at the given reference.
 func (x *Table) Fetch(ref entity.Ref) (entity.Object, error) {
 	// Check cache first
-	if obj, ok := x.cache[ref]; ok {
+	if obj, ok := x.FetchCached(ref); ok {
 		return obj, nil
 	}
 
 	// Check if entry exists
 	objNum := int(ref.Num())
-	if objNum >= len(x.entries) || x.entries[objNum] == nil {
+	entry, ok := x.getEntry(objNum)
+	if !ok {
 		if x.tryRecoverUncompressedEntry(ref, 0) {
 			return x.Fetch(ref)
 		}
@@ -555,8 +615,6 @@ func (x *Table) Fetch(ref entity.Ref) (entity.Object, error) {
 		}
 		return nil, errors.NotFoundf("xref_fetch", "object %d not found", ref.Num())
 	}
-
-	entry := x.entries[objNum]
 
 	if entry.Free {
 		return nil, errors.NotFoundf("xref_fetch", "object %d is free", ref.Num())
@@ -576,7 +634,7 @@ func (x *Table) Fetch(ref entity.Ref) (entity.Object, error) {
 		}
 
 		// Cache the parsed object
-		x.cache[ref] = obj
+		x.Cache(ref, obj)
 		return obj, nil
 	}
 
@@ -590,7 +648,7 @@ func (x *Table) Fetch(ref entity.Ref) (entity.Object, error) {
 		}
 
 		// Cache the parsed object
-		x.cache[ref] = obj
+		x.Cache(ref, obj)
 		return obj, nil
 	}
 
@@ -606,13 +664,20 @@ func (x *Table) Fetch(ref entity.Ref) (entity.Object, error) {
 
 // FetchCached retrieves a cached object without parsing.
 func (x *Table) FetchCached(ref entity.Ref) (entity.Object, bool) {
+	x.mu.RLock()
 	obj, ok := x.cache[ref]
+	x.mu.RUnlock()
 	return obj, ok
 }
 
 // Cache stores an object in the cache.
 func (x *Table) Cache(ref entity.Ref, obj entity.Object) {
+	x.mu.Lock()
+	if x.cache == nil {
+		x.cache = make(map[entity.Ref]entity.Object)
+	}
 	x.cache[ref] = obj
+	x.mu.Unlock()
 }
 
 // GetCatalog returns the catalog dictionary.
@@ -633,7 +698,10 @@ func (x *Table) GetTrailer() (*entity.Dict, error) {
 
 // GetNumObjects returns the number of objects in the XRef table.
 func (x *Table) GetNumObjects() int {
-	return len(x.entries)
+	x.mu.RLock()
+	n := len(x.entries)
+	x.mu.RUnlock()
+	return n
 }
 
 // RawData returns the original PDF byte stream.
@@ -695,12 +763,9 @@ func (x *Table) parseObjectAt(offset uint64, ref entity.Ref) (entity.Object, err
 		}
 	}
 
-	// Decrypt the object if encryption is enabled and this is not the encryption dict itself
-	if x.encryption != nil && x.encryption.IsAuthenticated() {
-		// Don't decrypt the encryption dictionary itself (usually object 1)
-		if ref.Num() != 1 {
-			obj = x.decryptObject(obj, ref)
-		}
+	// Decrypt the object if encryption is enabled and this is not the encryption dict itself.
+	if enc := x.encryptionForRef(ref); enc != nil {
+		obj = decryptObjectWithHandler(enc, obj, ref)
 	}
 
 	return obj, nil
@@ -708,41 +773,41 @@ func (x *Table) parseObjectAt(offset uint64, ref entity.Ref) (entity.Object, err
 
 // decryptObject decrypts an object if it's encrypted.
 func (x *Table) decryptObject(obj entity.Object, ref entity.Ref) entity.Object {
-	if x.encryption == nil {
+	enc := x.EncryptionHandler()
+	if enc == nil {
+		return obj
+	}
+	return decryptObjectWithHandler(enc, obj, ref)
+}
+
+func decryptObjectWithHandler(enc *crypto.EncryptionHandler, obj entity.Object, ref entity.Ref) entity.Object {
+	if enc == nil {
 		return obj
 	}
 
 	switch o := obj.(type) {
 	case *entity.String:
-		// Decrypt string
-		// Convert string value to bytes
 		strData := []byte(o.Value())
-		if decrypted, err := x.encryption.DecryptStringForObject(strData, ref.Num(), ref.Gen()); err == nil {
+		if decrypted, err := enc.DecryptStringForObject(strData, ref.Num(), ref.Gen()); err == nil {
 			return entity.NewString(string(decrypted))
 		}
 	case *entity.Dict:
-		// Check if this is a stream dictionary
-		// Stream data will be decrypted separately
-		return x.decryptDict(o, ref)
+		return decryptDictWithHandler(enc, o, ref)
 	case *entity.Stream:
 		decryptedDict := o.Dict()
 		if decryptedDict != nil {
-			decryptedDict = x.decryptDict(decryptedDict, ref)
+			decryptedDict = decryptDictWithHandler(enc, decryptedDict, ref)
 		}
-		decryptedData, err := x.encryption.DecryptStream(o.RawBytes(), ref.Num(), ref.Gen())
+		decryptedData, err := enc.DecryptStream(o.RawBytes(), ref.Num(), ref.Gen())
 		if err != nil {
 			return entity.NewStream(decryptedDict, o.RawBytes())
 		}
 		return entity.NewStream(decryptedDict, decryptedData)
 	case *entity.Array:
-		// Recursively decrypt array elements
-		// Create a new array with decrypted elements
 		decryptedItems := make([]entity.Object, o.Len())
 		for i := 0; i < o.Len(); i++ {
 			if val := o.Get(i); val != nil {
-				decryptedItems[i] = x.decryptObject(val, ref)
-			} else {
-				decryptedItems[i] = nil
+				decryptedItems[i] = decryptObjectWithHandler(enc, val, ref)
 			}
 		}
 		return entity.NewArray(decryptedItems...)
@@ -751,18 +816,20 @@ func (x *Table) decryptObject(obj entity.Object, ref entity.Ref) entity.Object {
 	return obj
 }
 
-// decryptDict decrypts dictionary contents (not the stream data).
-func (x *Table) decryptDict(dict *entity.Dict, ref entity.Ref) *entity.Dict {
-	// Stream decryption happens separately when extracting stream data
-	// This just decrypts string values in the dictionary
+// decryptDict decrypts direct string/container values inside a dictionary without dereferencing indirect refs.
+func decryptDictWithHandler(enc *crypto.EncryptionHandler, dict *entity.Dict, ref entity.Ref) *entity.Dict {
 	for _, key := range dict.Keys() {
-		val := dict.Get(key)
-		if str, ok := val.(*entity.String); ok {
-			// Convert string value to bytes
-			strData := []byte(str.Value())
-			if decrypted, err := x.encryption.DecryptStringForObject(strData, ref.Num(), ref.Gen()); err == nil {
+		val := dict.GetRaw(key)
+		switch v := val.(type) {
+		case *entity.String:
+			strData := []byte(v.Value())
+			if decrypted, err := enc.DecryptStringForObject(strData, ref.Num(), ref.Gen()); err == nil {
 				dict.Set(key, entity.NewString(string(decrypted)))
 			}
+		case *entity.Dict:
+			decryptDictWithHandler(enc, v, ref)
+		case *entity.Array:
+			dict.Set(key, decryptObjectWithHandler(enc, v, ref))
 		}
 	}
 	return dict
@@ -784,8 +851,8 @@ func (x *Table) ParseEncryptionDict(password string) error {
 		return fmt.Errorf("trailer not parsed")
 	}
 
-	// Get /Encrypt from trailer
-	encryptVal := x.trailer.Get(entity.Name("/Encrypt"))
+	// Get /Encrypt from trailer without dereferencing so we can record its object number.
+	encryptVal := x.trailer.GetRaw(entity.Name("/Encrypt"))
 	if encryptVal == nil {
 		return nil // No encryption
 	}
@@ -794,6 +861,11 @@ func (x *Table) ParseEncryptionDict(password string) error {
 	var encryptDict *entity.Dict
 	switch v := encryptVal.(type) {
 	case entity.Ref:
+		x.mu.Lock()
+		x.encryptObjNum = v.Num()
+		x.hasEncryptObjNum = true
+		x.mu.Unlock()
+
 		// Fetch the encryption dictionary
 		obj, err := x.Fetch(v)
 		if err != nil {
@@ -828,7 +900,7 @@ func (x *Table) ParseEncryptionDict(password string) error {
 		return fmt.Errorf("failed to create encryption handler: %w", err)
 	}
 
-	x.encryption = handler
+	x.SetEncryptionHandler(handler)
 	return nil
 }
 
@@ -838,10 +910,11 @@ func (x *Table) IsEncrypted() bool {
 		return false
 	}
 
-	return x.trailer.Get(entity.Name("/Encrypt")) != nil
+	return x.trailer.GetRaw(entity.Name("/Encrypt")) != nil
 }
 
 // IsAuthenticated returns true if the PDF has been successfully authenticated.
 func (x *Table) IsAuthenticated() bool {
-	return x.encryption != nil && x.encryption.IsAuthenticated()
+	enc := x.EncryptionHandler()
+	return enc != nil && enc.IsAuthenticated()
 }

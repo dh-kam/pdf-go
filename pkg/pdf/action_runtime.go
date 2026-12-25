@@ -240,6 +240,9 @@ func (d *Document) executeOutlineAction(action *OutlineAction, options ActionExe
 	if len(action.NextActions) > 0 {
 		result.NextResults = make([]*ActionExecutionResult, 0, len(action.NextActions))
 		for i, next := range action.NextActions {
+			if next == nil {
+				continue
+			}
 			nextResult, err := d.executeOutlineAction(next, options, depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("execute next action %d: %w", i, err)
@@ -459,7 +462,13 @@ func executeNativeRenditionPlayback(mediaFile string, runner func(command string
 	}
 
 	cmd := exec.Command(command, args...)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func nativeOpenCommand(path string) (string, []string, error) {

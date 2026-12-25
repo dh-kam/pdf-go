@@ -458,28 +458,28 @@ func chooseImageSamplingPolicy(
 		dstHeight,
 	)
 
-		if interpolateExplicit {
-			if interpolate {
-				return imageSamplingDecision{
-					Interpolate:           true,
-					Sampler:               "explicit_approx_bilinear",
-					Reason:                "explicit_interpolate=true",
-					ExperimentalCandidate: experimentalCandidate,
-				}
+	if interpolateExplicit {
+		if interpolate {
+			return imageSamplingDecision{
+				Interpolate:           true,
+				Sampler:               "explicit_approx_bilinear",
+				Reason:                "explicit_interpolate=true",
+				ExperimentalCandidate: experimentalCandidate,
 			}
-			if filter == domainimage.FilterDCT && isImageDownscale(srcWidth, srcHeight, dstWidth, dstHeight) {
-				return imageSamplingDecision{
-					Interpolate:           false,
-					Sampler:               "explicit_dct_downscale_scale_then_flip",
-					Reason:                "explicit_interpolate=false_dct_downscale",
-					ExperimentalCandidate: experimentalCandidate,
-				}
-			}
+		}
+		if filter == domainimage.FilterDCT && isImageDownscale(srcWidth, srcHeight, dstWidth, dstHeight) {
 			return imageSamplingDecision{
 				Interpolate:           false,
-				Sampler:               "explicit_nearest",
-				Reason:                "explicit_interpolate=false",
+				Sampler:               "explicit_dct_downscale_scale_then_flip",
+				Reason:                "explicit_interpolate=false_dct_downscale",
 				ExperimentalCandidate: experimentalCandidate,
+			}
+		}
+		return imageSamplingDecision{
+			Interpolate:           false,
+			Sampler:               "explicit_nearest",
+			Reason:                "explicit_interpolate=false",
+			ExperimentalCandidate: experimentalCandidate,
 		}
 	}
 
@@ -647,14 +647,14 @@ func chooseImageSamplingPolicy(
 		if (strings.EqualFold(colorSpace, "DeviceGray") || strings.EqualFold(colorSpace, "Indexed")) &&
 			srcWidth <= 32 &&
 			srcHeight <= 32 {
-						if filter == domainimage.FilterCCITTFax &&
-							strings.EqualFold(colorSpace, "DeviceGray") {
-							return imageSamplingDecision{
-								Interpolate:           true,
-								Sampler:               "auto_downscale_bilinear",
-								Reason:                "auto_interpolate=false_downscale_tiny_gray_ccittfax",
-								ExperimentalCandidate: experimentalCandidate,
-							}
+			if filter == domainimage.FilterCCITTFax &&
+				strings.EqualFold(colorSpace, "DeviceGray") {
+				return imageSamplingDecision{
+					Interpolate:           true,
+					Sampler:               "auto_downscale_bilinear",
+					Reason:                "auto_interpolate=false_downscale_tiny_gray_ccittfax",
+					ExperimentalCandidate: experimentalCandidate,
+				}
 			}
 			return imageSamplingDecision{
 				Interpolate:           true,

@@ -3,6 +3,7 @@ package xpath
 import (
 	"errors"
 	"math"
+	"sync"
 )
 
 // Path flag constants mirror SplashPath.h:39-52.
@@ -313,6 +314,19 @@ func (p *Path) Point(i int) (PathPoint, byte) {
 	return p.pts[i], p.flags[i]
 }
 
+// HasCurves reports whether p contains any cubic Bezier control points.
+func (p *Path) HasCurves() bool {
+	if p == nil {
+		return false
+	}
+	for _, f := range p.flags {
+		if f&pathCurve != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Flatten returns a new Path with every cubic Bezier replaced by a sequence of
 // line segments, using identity device-space for the flatness test.
 func (p *Path) Flatten(flatness float64) *Path {
@@ -328,11 +342,31 @@ func (p *Path) FlattenWithMatrix(flatness float64, matrix [6]float64) *Path {
 	if p == nil || len(p.pts) == 0 {
 		return out
 	}
+	out.pts = make([]PathPoint, 0, len(p.pts))
+	out.flags = make([]byte, 0, len(p.flags))
+	p.FlattenWithMatrixInto(out, flatness, matrix)
+	return out
+}
+
+// FlattenWithMatrixInto flattens p into out (resetting out first) so callers
+// can reuse pooled Path buffers across strokes.
+func (p *Path) FlattenWithMatrixInto(out *Path, flatness float64, matrix [6]float64) {
+	if out == nil {
+		return
+	}
+	out.Reset()
+	if p == nil || len(p.pts) == 0 {
+		return
+	}
+	n := len(p.pts)
+	if cap(out.pts) < n {
+		out.pts = make([]PathPoint, 0, n)
+		out.flags = make([]byte, 0, n)
+	}
 	flatness2 := flatness * flatness
 	if flatness2 <= 0 {
 		flatness2 = 1
 	}
-	n := len(p.pts)
 	var x0, y0 float64
 	subStartFlags := byte(0)
 	i := 0
@@ -376,7 +410,23 @@ func (p *Path) FlattenWithMatrix(flatness float64, matrix [6]float64) *Path {
 		x0, y0 = p.pts[i].X, p.pts[i].Y
 		i++
 	}
-	return out
+}
+
+const curveFlattenStackSize = 1<<10 + 1
+
+type curveFlattenScratch struct {
+	cx    [curveFlattenStackSize * 3]float64
+	cy    [curveFlattenStackSize * 3]float64
+	cNext [curveFlattenStackSize]int
+}
+
+var curveFlattenScratchPool sync.Pool
+
+func acquireCurveFlattenScratch() *curveFlattenScratch {
+	if v := curveFlattenScratchPool.Get(); v != nil {
+		return v.(*curveFlattenScratch)
+	}
+	return new(curveFlattenScratch)
 }
 
 // flattenCubicWithMatrix subdivides one cubic via midpoint splitting (mirrors
@@ -385,10 +435,12 @@ func (p *Path) FlattenWithMatrix(flatness float64, matrix [6]float64) *Path {
 // carried pathLast/pathClosed for the curve's terminal point and must be
 // transferred to the final emitted endpoint.
 func (p *Path) flattenCubicWithMatrix(x0, y0, x1, y1, x2, y2, x3, y3 float64, matrix [6]float64, flatness2 float64, endFlag byte) {
-	const sz = 1<<10 + 1
-	cx := make([]float64, sz*3)
-	cy := make([]float64, sz*3)
-	cNext := make([]int, sz)
+	const sz = curveFlattenStackSize
+	scratch := acquireCurveFlattenScratch()
+	defer curveFlattenScratchPool.Put(scratch)
+	cx := &scratch.cx
+	cy := &scratch.cy
+	cNext := &scratch.cNext
 
 	p1 := 0
 	p2 := sz - 1

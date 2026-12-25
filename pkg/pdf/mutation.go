@@ -64,9 +64,6 @@ func (d *Document) MovePage(fromIndex, toIndex int) error {
 
 	value := d.pageOrder[fromIndex]
 	d.pageOrder = append(d.pageOrder[:fromIndex], d.pageOrder[fromIndex+1:]...)
-	if toIndex > fromIndex {
-		toIndex--
-	}
 
 	d.pageOrder = append(d.pageOrder, 0)
 	copy(d.pageOrder[toIndex+1:], d.pageOrder[toIndex:])

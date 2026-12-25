@@ -4,6 +4,7 @@ package content
 import (
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
@@ -78,6 +79,16 @@ func (e *Evaluator) SetState(state *graphics.State) {
 
 // ProcessObject processes a content stream or object.
 func (e *Evaluator) ProcessObject(obj entity.Object) error {
+	return e.processObjectWithDepth(obj, 0)
+}
+
+func (e *Evaluator) processObjectWithDepth(obj entity.Object, depth int) error {
+	if obj == nil {
+		return nil
+	}
+	if depth >= maxContentObjectDepth {
+		return errors.Invalid("content_ref", fmt.Errorf("maximum content object recursion depth exceeded"))
+	}
 	switch o := obj.(type) {
 	case *entity.Stream:
 		return e.ProcessStream(o)
@@ -93,7 +104,7 @@ func (e *Evaluator) ProcessObject(obj entity.Object) error {
 		if err != nil {
 			return errors.Invalid("content_ref", err)
 		}
-		return e.ProcessObject(resolved)
+		return e.processObjectWithDepth(resolved, depth+1)
 	}
 	return nil
 }
@@ -287,9 +298,36 @@ func (l *OperatorLexer) parseOperator() (string, []float64, error) {
 
 		b := l.data[l.pos]
 
-		// Check for delimiters that end the sequence
-		if b == '<' || b == '>' || b == '[' || b == ']' || b == '(' || b == ')' || b == '%' {
-			break
+		// Skip comments and non-numeric delimiter tokens so the lexer does not stall at EOF.
+		if b == '%' {
+			for l.pos < len(l.data) && l.data[l.pos] != '\n' && l.data[l.pos] != '\r' {
+				l.pos++
+			}
+			continue
+		}
+		if b == '(' {
+			l.pos++
+			depth := 1
+			for l.pos < len(l.data) && depth > 0 {
+				switch l.data[l.pos] {
+				case '\\':
+					l.pos += 2
+				case '(':
+					depth++
+					l.pos++
+				case ')':
+					depth--
+					l.pos++
+				default:
+					l.pos++
+				}
+			}
+			continue
+		}
+		if b == '<' || b == '>' || b == '[' || b == ']' || b == ')' {
+			l.pos++
+			l.column++
+			continue
 		}
 
 		// Check if it's a number
@@ -361,9 +399,7 @@ parseLoop:
 	}
 
 	numStr := string(l.data[startPos:l.pos])
-
-	var num float64
-	_, err := fmt.Sscanf(numStr, "%f", &num)
+	num, err := strconv.ParseFloat(numStr, 64)
 	if err != nil {
 		return 0, err
 	}

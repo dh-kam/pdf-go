@@ -275,9 +275,9 @@ func runFloatOracleTest(t *testing.T, name string, fn func(float64) int) {
 	}
 }
 
-func TestSplashFloorMatchesOracle(t *testing.T)  { runFloatOracleTest(t, "floor.csv", Floor) }
-func TestSplashCeilMatchesOracle(t *testing.T)   { runFloatOracleTest(t, "ceil.csv", Ceil) }
-func TestSplashRoundMatchesOracle(t *testing.T)  { runFloatOracleTest(t, "round.csv", Round) }
+func TestSplashFloorMatchesOracle(t *testing.T) { runFloatOracleTest(t, "floor.csv", Floor) }
+func TestSplashCeilMatchesOracle(t *testing.T)  { runFloatOracleTest(t, "ceil.csv", Ceil) }
+func TestSplashRoundMatchesOracle(t *testing.T) { runFloatOracleTest(t, "round.csv", Round) }
 
 // -------------------- Properties (03_aa_scanner.md §9 #1, #2, #6) --------------------
 

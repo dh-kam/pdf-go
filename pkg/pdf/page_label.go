@@ -118,9 +118,17 @@ func (d *Document) pageLabelLookup() (map[string]int, bool) {
 }
 
 func (d *Document) collectPageLabelRanges(node *entity.Dict, depth int, out map[int]pageLabelStyle) {
+	d.collectPageLabelRangesVisited(node, depth, map[*entity.Dict]struct{}{}, out)
+}
+
+func (d *Document) collectPageLabelRangesVisited(node *entity.Dict, depth int, visited map[*entity.Dict]struct{}, out map[int]pageLabelStyle) {
 	if node == nil || depth > 32 {
 		return
 	}
+	if _, seen := visited[node]; seen {
+		return
+	}
+	visited[node] = struct{}{}
 
 	if numsObj := node.Get(entity.Name("Nums")); numsObj != nil {
 		numsArr, err := d.asArray(numsObj)
@@ -149,7 +157,7 @@ func (d *Document) collectPageLabelRanges(node *entity.Dict, depth int, out map[
 			if kidErr != nil {
 				continue
 			}
-			d.collectPageLabelRanges(kidDict, depth+1, out)
+			d.collectPageLabelRangesVisited(kidDict, depth+1, visited, out)
 		}
 	}
 }
@@ -246,7 +254,7 @@ func toAlphabetic(value int, upper bool) string {
 }
 
 func toRoman(value int) string {
-	if value <= 0 {
+	if value <= 0 || value > 3999 {
 		return strconv.Itoa(value)
 	}
 	pairs := []struct {

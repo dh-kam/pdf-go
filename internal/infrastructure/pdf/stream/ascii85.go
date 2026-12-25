@@ -1,9 +1,5 @@
 package stream
 
-import (
-	"bytes"
-)
-
 func init() {
 	RegisterDecoder(FilterASCII85, &ASCII85Factory{})
 }
@@ -19,41 +15,84 @@ func (f *ASCII85Factory) CreateDecoder() (Decoder, error) {
 // ASCII85Decoder implements ASCII85 (Base85) decoding.
 type ASCII85Decoder struct{}
 
-// Decode decodes ASCII85-encoded data.
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
+}
+
+// Decode decodes ASCII85-encoded data in a single pass with a decompression ceiling.
 func (d *ASCII85Decoder) Decode(data []byte) ([]byte, error) {
-	// Strip whitespace and optional Adobe-style delimiters.
-	data = removeWhitespace(data)
-	if bytes.HasPrefix(data, []byte("<~")) {
-		data = data[2:]
+	start := 0
+	for start < len(data) && isASCIIWhitespace(data[start]) {
+		start++
 	}
-	if bytes.HasSuffix(data, []byte("~>")) {
-		data = data[:len(data)-2]
+	end := len(data)
+	for end > start && isASCIIWhitespace(data[end-1]) {
+		end--
+	}
+	if start >= end {
+		return nil, nil
 	}
 
-	var result bytes.Buffer
+	// Skip optional Adobe-style "<~" prefix (allowing whitespace between '<' and '~').
+	if data[start] == '<' {
+		next := start + 1
+		for next < end && isASCIIWhitespace(data[next]) {
+			next++
+		}
+		if next < end && data[next] == '~' {
+			start = next + 1
+		}
+	}
+	// Strip optional "~>" suffix (allowing whitespace between '~' and '>').
+	if end > start && data[end-1] == '>' {
+		prev := end - 2
+		for prev >= start && isASCIIWhitespace(data[prev]) {
+			prev--
+		}
+		if prev >= start && data[prev] == '~' {
+			end = prev
+		}
+	}
+
+	initCap := ((end - start) * 4) / 5
+	if initCap > maxFlateInitialGrowBytes {
+		initCap = maxFlateInitialGrowBytes
+	}
+	result := make([]byte, 0, initCap)
 	tuple := uint32(0)
 	count := 0
 
-	for _, c := range data {
+	for i := start; i < end; i++ {
+		c := data[i]
+		if isASCIIWhitespace(c) {
+			continue
+		}
 		switch {
 		case c == 'z':
 			// 'z' is shorthand for a full zero tuple and is only valid between tuples.
 			if count != 0 {
 				continue
 			}
-			result.Write([]byte{0, 0, 0, 0})
+			if int64(len(result)+4) > defaultMaxDecompressedBytes {
+				return nil, ErrDecompressedSizeExceeded
+			}
+			result = append(result, 0, 0, 0, 0)
 		case c < '!' || c > 'u':
 			// Keep decoder permissive for malformed streams.
 			continue
 		default:
-			value := uint32(c - '!')
-			tuple = tuple*85 + value
+			tuple = tuple*85 + uint32(c-'!')
 			count++
 			if count == 5 {
-				result.WriteByte(byte(tuple >> 24))
-				result.WriteByte(byte(tuple >> 16))
-				result.WriteByte(byte(tuple >> 8))
-				result.WriteByte(byte(tuple))
+				if int64(len(result)+4) > defaultMaxDecompressedBytes {
+					return nil, ErrDecompressedSizeExceeded
+				}
+				result = append(result,
+					byte(tuple>>24),
+					byte(tuple>>16),
+					byte(tuple>>8),
+					byte(tuple),
+				)
 				tuple = 0
 				count = 0
 			}
@@ -62,26 +101,26 @@ func (d *ASCII85Decoder) Decode(data []byte) ([]byte, error) {
 
 	// Partial tuple: at least 2 chars are required for output.
 	if count > 1 {
+		if int64(len(result)+count-1) > defaultMaxDecompressedBytes {
+			return nil, ErrDecompressedSizeExceeded
+		}
 		for i := count; i < 5; i++ {
 			tuple = tuple*85 + 84 // 'u' padding
 		}
 		for i := 0; i < count-1; i++ {
 			shift := uint(24 - 8*i)
-			result.WriteByte(byte(tuple >> shift))
+			result = append(result, byte(tuple>>shift))
 		}
 	}
 
-	return result.Bytes(), nil
+	return result, nil
 }
 
 // removeWhitespace removes ASCII whitespace from data.
 func removeWhitespace(data []byte) []byte {
 	result := make([]byte, 0, len(data))
 	for _, c := range data {
-		switch c {
-		case ' ', '\t', '\n', '\r', '\f', '\v':
-			// Skip whitespace
-		default:
+		if !isASCIIWhitespace(c) {
 			result = append(result, c)
 		}
 	}
