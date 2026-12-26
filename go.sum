@@ -5,10 +5,10 @@ github.com/ajroetker/go-jpeg2000 v0.0.2/go.mod h1:7ld88W47lZy0x8gRQesRGAonDPOpr6
 github.com/andybalholm/brotli v1.3.0 h1:IdkhjSe/+34U+fP7FSR2Q6Poj1hnHUa2GoWmzXJd6qY=
 github.com/andybalholm/brotli v1.3.0/go.mod h1:rzTDkvFWvIrjDXZHkuS16NPggd91W3kUSvPlQ1pLaKY=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
-github.com/dh-kam/djpeg-go v0.11.0-202612.1-9f h1:Vcr5HK6NXOnesBiETSmVIarzDowSqnyq8xEsES2P9Cs=
-github.com/dh-kam/djpeg-go v0.11.0-202612.1-9f/go.mod h1:nEFKJDvGB3OJWXVyIIMtZI/yeNBgQV/Wjgp2FA1Vl14=
-github.com/dh-kam/freetype-go v0.3.0 h1:NOK/itUFQzKCVWcYyEOOI0fLTSuP8GnIG1MbvBjhMcg=
-github.com/dh-kam/freetype-go v0.3.0/go.mod h1:n0SFaq4cFFE3t65qAKYMKlmhX+MfwKmY5AxgyNanpSE=
+github.com/dh-kam/djpeg-go v0.11.1-202612.1-9f h1:TXw9of12oECUmyU+Qz1UPplCaYTrKFta6NdqXbbpp5E=
+github.com/dh-kam/djpeg-go v0.11.1-202612.1-9f/go.mod h1:nEFKJDvGB3OJWXVyIIMtZI/yeNBgQV/Wjgp2FA1Vl14=
+github.com/dh-kam/freetype-go v0.5.1 h1:Fk7MTPM7s7Qoi4ZWuNvQUd1dYlu3RW1GXJwhYlPv8O0=
+github.com/dh-kam/freetype-go v0.5.1/go.mod h1:n0SFaq4cFFE3t65qAKYMKlmhX+MfwKmY5AxgyNanpSE=
 github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
 github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
 github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=
