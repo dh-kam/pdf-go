@@ -3,26 +3,60 @@ package parser
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 	"github.com/dh-kam/pdf-go/internal/domain/errors"
 )
 
 // Parser parses PDF objects from a token stream.
-const defaultMaxParseDepth = 256
+const (
+	defaultMaxParseDepth  = 256
+	ephemeralRealCap      = 128
+	ephemeralStringCap    = 128
+	ephemeralArrayCap     = 8
+	ephemeralArrayItemCap = 256
+	maxParserNameCache    = 256
+)
+
+type contentStreamArena struct {
+	reals      [ephemeralRealCap]entity.Real
+	realIdx    int
+	strings    [ephemeralStringCap]entity.String
+	stringIdx  int
+	arrays     [ephemeralArrayCap]entity.Array
+	arrayIdx   int
+	arrayItems [ephemeralArrayItemCap]entity.Object
+	itemIdx    int
+	nameCache  map[string]entity.Object
+}
+
+var contentStreamParserPool = sync.Pool{
+	New: func() any {
+		return &Parser{
+			arena: &contentStreamArena{},
+		}
+	},
+}
 
 type Parser struct {
-	lexer     *Lexer
-	xref      entity.XRef // For resolving indirect references
-	buf1      entity.Object
-	buf1Start int
-	buf1End   int
-	buf2      entity.Object
-	buf3      entity.Object
-	realCount int
-	realCache map[float64]*entity.Real
-	depth     int
-	maxDepth  int
+	lexer             *Lexer
+	xref              entity.XRef // For resolving indirect references
+	buf1              entity.Object
+	buf1Start         int
+	buf1End           int
+	buf2              entity.Object
+	buf3              entity.Object
+	realCount         int
+	realCache         map[float64]*entity.Real
+	depth             int
+	dictDepth         int
+	arrayDepth        int
+	maxDepth          int
+	contentStreamMode bool
+	ephemeralMode     bool
+	pooled            bool
+	arena             *contentStreamArena
 }
 
 func (p *Parser) enterNesting() error {
@@ -49,6 +83,113 @@ func NewParser(lexer *Lexer, xref entity.XRef) *Parser {
 		lexer: lexer,
 		xref:  xref,
 	}
+}
+
+// NewContentStreamParser creates a PDF parser configured for content streams,
+// where indirect object references ("N G R") are syntactically disallowed
+// (ISO 32000-1 §7.8.2), eliminating 2-token lookahead on every integer operand.
+func NewContentStreamParser(lexer *Lexer, xref entity.XRef) *Parser {
+	return &Parser{
+		lexer:             lexer,
+		xref:              xref,
+		contentStreamMode: true,
+	}
+}
+
+// AcquireContentStreamParser returns a pooled content-stream parser. When
+// ephemeral is true, top-level operands (outside dictionaries) are allocated
+// from a per-parser arena that callers reset after each operator via
+// ResetEphemeralOperands. Call Release when finished parsing the stream.
+func AcquireContentStreamParser(lexer *Lexer, xref entity.XRef, ephemeral bool) *Parser {
+	p := contentStreamParserPool.Get().(*Parser)
+	p.lexer = lexer
+	p.xref = xref
+	p.buf1 = nil
+	p.buf1Start = 0
+	p.buf1End = 0
+	p.buf2 = nil
+	p.buf3 = nil
+	p.realCount = 0
+	p.realCache = nil
+	p.depth = 0
+	p.dictDepth = 0
+	p.arrayDepth = 0
+	p.maxDepth = 0
+	p.contentStreamMode = true
+	p.ephemeralMode = ephemeral
+	p.pooled = true
+	p.ResetEphemeralOperands()
+	return p
+}
+
+// SetEphemeralOperands toggles ephemeral arena allocation on p.
+func (p *Parser) SetEphemeralOperands(enabled bool) {
+	if p == nil {
+		return
+	}
+	p.ephemeralMode = enabled
+}
+
+// ResetForContentStream switches p to a new lexer while keeping its arena and
+// per-stream name cache alive.
+func (p *Parser) ResetForContentStream(lexer *Lexer) {
+	if p == nil {
+		return
+	}
+	p.lexer = lexer
+	p.buf1 = nil
+	p.buf1Start = 0
+	p.buf1End = 0
+	p.buf2 = nil
+	p.buf3 = nil
+	p.depth = 0
+	p.dictDepth = 0
+	p.arrayDepth = 0
+	p.ResetEphemeralOperands()
+}
+
+// ResetEphemeralOperands clears and rewinds p's ephemeral operand arena.
+// Must only be called after the consumer has finished reading all operands
+// produced since the previous reset.
+func (p *Parser) ResetEphemeralOperands() {
+	if p == nil || p.arena == nil {
+		return
+	}
+	a := p.arena
+	a.realIdx = 0
+	if a.stringIdx > 0 {
+		clear(a.strings[:a.stringIdx])
+		a.stringIdx = 0
+	}
+	if a.arrayIdx > 0 {
+		clear(a.arrays[:a.arrayIdx])
+		a.arrayIdx = 0
+	}
+	if a.itemIdx > 0 {
+		clear(a.arrayItems[:a.itemIdx])
+		a.itemIdx = 0
+	}
+}
+
+// Release clears references held by p and returns it to the content-stream pool
+// when it was obtained via AcquireContentStreamParser.
+func (p *Parser) Release() {
+	if p == nil || !p.pooled {
+		return
+	}
+	p.ResetEphemeralOperands()
+	if p.arena != nil && len(p.arena.nameCache) > 0 {
+		clear(p.arena.nameCache)
+	}
+	p.lexer = nil
+	p.xref = nil
+	p.buf1 = nil
+	p.buf2 = nil
+	p.buf3 = nil
+	p.realCache = nil
+	p.ephemeralMode = false
+	p.pooled = false
+	contentStreamParserPool.Put(p)
 }
 
 // HasBufferedObject reports whether ParseObject has a buffered object that
@@ -147,8 +288,8 @@ func (p *Parser) ParseObjectWithSpan() (entity.Object, int, int, error) {
 			return entity.NewNull(), startPos, p.lexer.Pos(), nil
 		}
 
-		// Regular keyword/name
-		return entity.Name(token.Value), startPos, p.lexer.Pos(), nil
+		// Regular keyword/name — use pre-boxed common Name objects to avoid interface boxing allocs.
+		return p.internNameObject(token.Value), startPos, p.lexer.Pos(), nil
 	}
 
 	if token.Type == TokenNumber {
@@ -157,6 +298,10 @@ func (p *Parser) ParseObjectWithSpan() (entity.Object, int, int, error) {
 			return nil, 0, 0, errors.Invalid("parse_number", err)
 		}
 		numberEnd := p.lexer.Pos()
+
+		if p.contentStreamMode {
+			return entity.NewInteger(num), startPos, numberEnd, nil
+		}
 
 		// Check if this is the start of an indirect reference (num gen R)
 		// We need to peek at the next TWO tokens before consuming anything
@@ -203,7 +348,7 @@ func (p *Parser) ParseObjectWithSpan() (entity.Object, int, int, error) {
 	}
 
 	if token.Type == TokenString {
-		return entity.NewString(token.Value), startPos, p.lexer.Pos(), nil
+		return p.newString(token.Value, false), startPos, p.lexer.Pos(), nil
 	}
 
 	if token.Type == TokenHexString {
@@ -212,7 +357,7 @@ func (p *Parser) ParseObjectWithSpan() (entity.Object, int, int, error) {
 		if err != nil {
 			return nil, 0, 0, errors.Invalid("decode_hex_string", err)
 		}
-		return entity.NewHexString(decoded), startPos, p.lexer.Pos(), nil
+		return p.newString(decoded, true), startPos, p.lexer.Pos(), nil
 	}
 
 	if token.Type == TokenDictStart {
@@ -233,7 +378,11 @@ func (p *Parser) parseDict() (entity.Object, error) {
 	if err := p.enterNesting(); err != nil {
 		return nil, err
 	}
-	defer p.leaveNesting()
+	p.dictDepth++
+	defer func() {
+		p.dictDepth--
+		p.leaveNesting()
+	}()
 
 	dict := entity.NewDictWithXRefCapacity(p.xref, p.estimateDictCapacity())
 
@@ -354,6 +503,119 @@ func skipHexStringEstimate(data []byte, start int) int {
 		}
 	}
 	return len(data) - 1
+}
+
+var preboxedPDFNameObjects = map[string]entity.Object{
+	"DeviceGray":      entity.Name("DeviceGray"),
+	"DeviceRGB":       entity.Name("DeviceRGB"),
+	"DeviceCMYK":      entity.Name("DeviceCMYK"),
+	"Pattern":         entity.Name("Pattern"),
+	"Indexed":         entity.Name("Indexed"),
+	"ICCBased":        entity.Name("ICCBased"),
+	"CalGray":         entity.Name("CalGray"),
+	"CalRGB":          entity.Name("CalRGB"),
+	"Separation":      entity.Name("Separation"),
+	"DeviceN":         entity.Name("DeviceN"),
+	"Normal":          entity.Name("Normal"),
+	"Multiply":        entity.Name("Multiply"),
+	"Screen":          entity.Name("Screen"),
+	"FlateDecode":     entity.Name("FlateDecode"),
+	"DCTDecode":       entity.Name("DCTDecode"),
+	"WinAnsiEncoding": entity.Name("WinAnsiEncoding"),
+	"Identity-H":      entity.Name("Identity-H"),
+	"Identity":        entity.Name("Identity"),
+	"Form":            entity.Name("Form"),
+	"Image":           entity.Name("Image"),
+	"Page":            entity.Name("Page"),
+	"Pages":           entity.Name("Pages"),
+	"Font":            entity.Name("Font"),
+	"Type0":           entity.Name("Type0"),
+	"Type1":           entity.Name("Type1"),
+	"Type3":           entity.Name("Type3"),
+	"TrueType":        entity.Name("TrueType"),
+	"Span":            entity.Name("Span"),
+	"Artifact":        entity.Name("Artifact"),
+	"P":               entity.Name("P"),
+	"OC":              entity.Name("OC"),
+	"F0":              entity.Name("F0"),
+	"F1":              entity.Name("F1"),
+	"F2":              entity.Name("F2"),
+	"F3":              entity.Name("F3"),
+	"F4":              entity.Name("F4"),
+	"F5":              entity.Name("F5"),
+	"F6":              entity.Name("F6"),
+	"F7":              entity.Name("F7"),
+	"F8":              entity.Name("F8"),
+	"F9":              entity.Name("F9"),
+	"F10":             entity.Name("F10"),
+	"F11":             entity.Name("F11"),
+	"F12":             entity.Name("F12"),
+	"GS0":             entity.Name("GS0"),
+	"GS1":             entity.Name("GS1"),
+	"GS2":             entity.Name("GS2"),
+	"GS3":             entity.Name("GS3"),
+	"gs0":             entity.Name("gs0"),
+	"gs1":             entity.Name("gs1"),
+	"Im0":             entity.Name("Im0"),
+	"Im1":             entity.Name("Im1"),
+	"Im2":             entity.Name("Im2"),
+	"CS0":             entity.Name("CS0"),
+	"CS1":             entity.Name("CS1"),
+	"cs0":             entity.Name("cs0"),
+	"cs1":             entity.Name("cs1"),
+	"MC0":             entity.Name("MC0"),
+	"MC1":             entity.Name("MC1"),
+	"R0":              entity.Name("R0"),
+	"R1":              entity.Name("R1"),
+	"R2":              entity.Name("R2"),
+	"C0":              entity.Name("C0"),
+	"C1":              entity.Name("C1"),
+	"T1_0":            entity.Name("T1_0"),
+	"T1_1":            entity.Name("T1_1"),
+	"T1_2":            entity.Name("T1_2"),
+	"TT0":             entity.Name("TT0"),
+	"TT1":             entity.Name("TT1"),
+	"TT2":             entity.Name("TT2"),
+}
+
+func internPDFNameObject(name string) entity.Object {
+	if obj, ok := preboxedPDFNameObjects[name]; ok {
+		return obj
+	}
+	return entity.Name(name)
+}
+
+func (p *Parser) internNameObject(name string) entity.Object {
+	if obj, ok := preboxedPDFNameObjects[name]; ok {
+		return obj
+	}
+	if p != nil && p.arena != nil {
+		if obj, ok := p.arena.nameCache[name]; ok {
+			return obj
+		}
+		obj := entity.Name(name)
+		if len(p.arena.nameCache) < maxParserNameCache {
+			if p.arena.nameCache == nil {
+				p.arena.nameCache = make(map[string]entity.Object, 16)
+			}
+			p.arena.nameCache[name] = obj
+		}
+		return obj
+	}
+	return entity.Name(name)
+}
+
+func (p *Parser) newString(value string, isHex bool) *entity.String {
+	if p != nil && p.ephemeralMode && p.dictDepth == 0 && p.arena != nil && p.arena.stringIdx < ephemeralStringCap {
+		s := &p.arena.strings[p.arena.stringIdx]
+		p.arena.stringIdx++
+		s.Reset(value, isHex)
+		return s
+	}
+	if isHex {
+		return entity.NewHexString(value)
+	}
+	return entity.NewString(value)
 }
 
 func internPDFDictKey(name string) entity.Name {
@@ -619,9 +881,39 @@ func (p *Parser) parseArray() (entity.Object, error) {
 	if err := p.enterNesting(); err != nil {
 		return nil, err
 	}
-	defer p.leaveNesting()
+	p.arrayDepth++
+	defer func() {
+		p.arrayDepth--
+		p.leaveNesting()
+	}()
 
-	items := make([]entity.Object, 0, 4)
+	useArenaItems := p.ephemeralMode && p.dictDepth == 0 && p.arrayDepth == 1 && p.arena != nil && p.arena.itemIdx < ephemeralArrayItemCap
+	var items []entity.Object
+	var arenaStart int
+	if useArenaItems {
+		arenaStart = p.arena.itemIdx
+		items = p.arena.arrayItems[arenaStart:arenaStart:ephemeralArrayItemCap]
+	} else {
+		items = make([]entity.Object, 0, 4)
+	}
+
+	appendItem := func(obj entity.Object) {
+		if useArenaItems {
+			if len(items) < cap(items) {
+				items = append(items, obj)
+				p.arena.itemIdx = arenaStart + len(items)
+				return
+			}
+			heapItems := make([]entity.Object, len(items), len(items)*2)
+			copy(heapItems, items)
+			clear(p.arena.arrayItems[arenaStart:p.arena.itemIdx])
+			p.arena.itemIdx = arenaStart
+			items = append(heapItems, obj)
+			useArenaItems = false
+			return
+		}
+		items = append(items, obj)
+	}
 
 	for {
 		// Check for buffered value first
@@ -633,7 +925,7 @@ func (p *Parser) parseArray() (entity.Object, error) {
 			if err != nil {
 				return nil, err
 			}
-			items = append(items, obj)
+			appendItem(obj)
 			continue
 		}
 
@@ -654,7 +946,14 @@ func (p *Parser) parseArray() (entity.Object, error) {
 			return nil, err
 		}
 
-		items = append(items, obj)
+		appendItem(obj)
+	}
+
+	if p.ephemeralMode && p.dictDepth == 0 && p.arena != nil && p.arena.arrayIdx < ephemeralArrayCap {
+		arr := &p.arena.arrays[p.arena.arrayIdx]
+		p.arena.arrayIdx++
+		arr.Reset(items)
+		return arr, nil
 	}
 
 	return entity.NewArray(items...), nil
@@ -675,6 +974,12 @@ func tokenRealValue(token Token) (float64, error) {
 }
 
 func (p *Parser) newReal(value float64) *entity.Real {
+	if p != nil && p.ephemeralMode && p.dictDepth == 0 && p.arena != nil && p.arena.realIdx < ephemeralRealCap {
+		r := &p.arena.reals[p.arena.realIdx]
+		p.arena.realIdx++
+		r.Reset(value)
+		return r
+	}
 	const (
 		realCacheMinStreamBytes = 128 << 10
 		realCacheMinTokens      = 1024

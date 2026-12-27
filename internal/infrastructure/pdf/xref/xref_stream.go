@@ -2,6 +2,7 @@
 package xref
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -79,7 +80,8 @@ func (x *Table) parseXRefStreamWithDetailsVisited(offset uint64, visited map[uin
 	}
 
 	// Get stream data using position-based extraction
-	streamData, err := x.extractStreamDataFromOffset(offset, streamDict)
+	dictEnd := offset + uint64(lexer.Pos())
+	streamData, err := x.extractStreamDataFromOffsetAfter(offset, dictEnd, streamDict)
 	if err != nil {
 		return fmt.Errorf("failed to extract XRef stream data: %w", err)
 	}
@@ -114,6 +116,10 @@ func (x *Table) parseXRefStreamWithDetailsVisited(offset uint64, visited map[uin
 
 // extractStreamDataFromOffset extracts stream data starting from a known offset.
 func (x *Table) extractStreamDataFromOffset(startOffset uint64, streamDict *entity.Dict) ([]byte, error) {
+	return x.extractStreamDataFromOffsetAfter(startOffset, 0, streamDict)
+}
+
+func (x *Table) extractStreamDataFromOffsetAfter(startOffset, dictEndOffset uint64, streamDict *entity.Dict) ([]byte, error) {
 	// Get /Length
 	lengthVal := streamDict.Get(entity.Name("/Length"))
 	if lengthVal == nil {
@@ -132,16 +138,29 @@ func (x *Table) extractStreamDataFromOffset(startOffset uint64, streamDict *enti
 		return nil, fmt.Errorf("invalid stream length: %d", length)
 	}
 
-	// Search for "stream" keyword starting from the known offset.
-	searchStart := int(startOffset)
-	searchEnd := searchStart + 5000 // Search up to 5000 bytes ahead
-	if searchEnd > len(x.stream) {
-		searchEnd = len(x.stream)
+	streamPos := -1
+	if dictEndOffset > startOffset && int(dictEndOffset) < len(x.stream) {
+		pos := skipPDFWhitespaceAndComments(x.stream, int(dictEndOffset))
+		if pos+len("stream") <= len(x.stream) && bytes.HasPrefix(x.stream[pos:], []byte("stream")) {
+			afterPos := pos + len("stream")
+			if afterPos < len(x.stream) && isWhitespaceByte(x.stream[afterPos]) {
+				streamPos = pos
+			}
+		}
 	}
 
-	streamPos := findStreamKeywordOffset(x.stream, searchStart, searchEnd)
 	if streamPos < 0 {
-		return nil, fmt.Errorf("could not find 'stream' keyword after offset %d", startOffset)
+		// Search for "stream" keyword starting from the known offset.
+		searchStart := int(startOffset)
+		searchEnd := searchStart + 5000 // Search up to 5000 bytes ahead
+		if searchEnd > len(x.stream) {
+			searchEnd = len(x.stream)
+		}
+
+		streamPos = findStreamKeywordOffset(x.stream, searchStart, searchEnd)
+		if streamPos < 0 {
+			return nil, fmt.Errorf("could not find 'stream' keyword after offset %d", startOffset)
+		}
 	}
 
 	streamPos = skipStreamKeywordEOL(x.stream, streamPos+len("stream"))

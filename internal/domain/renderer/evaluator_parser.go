@@ -288,9 +288,12 @@ func (e *Evaluator) parseOperatorsForImmediateExecution(data []byte, handler fun
 }
 
 func (e *Evaluator) parseOperatorsWithHandlerMode(data []byte, handler func(op Operator), copyOperands bool) error {
-	// Create lexer and parser for the content stream
+	// Create lexer and pooled content-stream parser for the content stream.
+	// In immediate execution mode (!copyOperands), operands are allocated from
+	// the parser's ephemeral arena and reset after each operator executes.
 	lexer := parser.NewLexerBytesNoNumberValue(data)
-	p := parser.NewParser(lexer, e.xref)
+	p := parser.AcquireContentStreamParser(lexer, e.xref, !copyOperands)
+	defer p.Release()
 	operands := make([]entity.Object, 0, 8)
 	opIndex := 0
 
@@ -333,6 +336,10 @@ func (e *Evaluator) parseOperatorsWithHandlerMode(data []byte, handler func(op O
 					return err
 				}
 				operands = operands[:0]
+				if !copyOperands {
+					p.ResetEphemeralOperands()
+					p.SetEphemeralOperands(false)
+				}
 				op, next, ok, err := e.parseInlineImageOperatorFromLexer(lexer, p, data)
 				if err != nil {
 					return err
@@ -348,8 +355,11 @@ func (e *Evaluator) parseOperatorsWithHandlerMode(data []byte, handler func(op O
 				// Continue the same handler after EI so cached/preparsed streams
 				// keep trailing operators such as the Q that balances a BI-time q.
 				data = data[next:]
-				lexer = parser.NewLexerBytesNoNumberValue(data)
-				p = parser.NewParser(lexer, e.xref)
+				lexer.ResetBytesNoNumberValue(data)
+				p.ResetForContentStream(lexer)
+				if !copyOperands {
+					p.SetEphemeralOperands(true)
+				}
 				continue
 			}
 
@@ -370,6 +380,9 @@ func (e *Evaluator) parseOperatorsWithHandlerMode(data []byte, handler func(op O
 			opIndex++
 			handler(op)
 			operands = operands[:0]
+			if !copyOperands {
+				p.ResetEphemeralOperands()
+			}
 			continue
 		}
 

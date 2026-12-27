@@ -96,21 +96,30 @@ func (e *Evaluator) applyClippingPathObject(path *Path, mode ClipMode) {
 	if e.canvas == nil || path == nil {
 		return
 	}
-	// Try to use the canvas implementation's SetClipPathDirect method
+	fillRule := graphics.FillRuleNonZero
+	if mode == ClipEvenOdd {
+		fillRule = graphics.FillRuleEvenOdd
+	}
+
+	// Prefer unboxed typed *Path clipping to avoid []interface{} boxing and reflection.
+	type clipPathObjectCanvas interface {
+		SetClipPathObject(path *Path, fillRule graphics.FillRule)
+	}
+	if clipImpl, ok := e.canvas.(clipPathObjectCanvas); ok {
+		clipImpl.SetClipPathObject(path, fillRule)
+		return
+	}
+
+	// Fallback to legacy SetClipPathDirect interface (e.g. test doubles).
 	type clipCanvas interface {
 		SetClipPathDirect(elements []interface{}, fillRule graphics.FillRule)
 	}
-
 	if clipImpl, ok := e.canvas.(clipCanvas); ok {
 		// Convert []PathElement to []interface{}
 		pathElements := path.Elements()
 		elements := make([]interface{}, len(pathElements))
 		for i, elem := range pathElements {
 			elements[i] = elem
-		}
-		fillRule := graphics.FillRuleNonZero
-		if mode == ClipEvenOdd {
-			fillRule = graphics.FillRuleEvenOdd
 		}
 		clipImpl.SetClipPathDirect(elements, fillRule)
 		return

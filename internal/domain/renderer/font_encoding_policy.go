@@ -21,7 +21,7 @@ func (e *Evaluator) applyFontEncodingFromDictWithEmbeddedData(dict *entity.Dict,
 		encodingMap = e.resolveEmbeddedType1EncodingFromFont(dict, font, embeddedFontData)
 	}
 	if len(encodingMap) == 0 {
-		encodingMap = e.resolveEmbeddedType1Encoding(dict)
+		encodingMap = e.resolveEmbeddedType1EncodingWithData(dict, embeddedFontData)
 	}
 	if len(encodingMap) == 0 {
 		return font
@@ -114,6 +114,10 @@ func (e *Evaluator) resolveEmbeddedType1EncodingFromFont(dict *entity.Dict, font
 }
 
 func (e *Evaluator) resolveEmbeddedType1Encoding(dict *entity.Dict) map[byte]string {
+	return e.resolveEmbeddedType1EncodingWithData(dict, nil)
+}
+
+func (e *Evaluator) resolveEmbeddedType1EncodingWithData(dict *entity.Dict, fontData []byte) map[byte]string {
 	if dict == nil {
 		return nil
 	}
@@ -121,9 +125,12 @@ func (e *Evaluator) resolveEmbeddedType1Encoding(dict *entity.Dict) map[byte]str
 		return nil
 	}
 
-	fontData, err := e.getEmbeddedFontData(dict)
-	if err != nil || len(fontData) == 0 {
-		return nil
+	if len(fontData) == 0 {
+		var err error
+		fontData, err = e.getEmbeddedFontData(dict)
+		if err != nil || len(fontData) == 0 {
+			return nil
+		}
 	}
 
 	if looksLikeCFFEmbeddedFont(fontData) {

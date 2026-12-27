@@ -1,6 +1,7 @@
 package xpath
 
 import (
+	"encoding/binary"
 	"math"
 	"slices"
 )
@@ -168,7 +169,13 @@ func (s *Scanner) computeIntersections() {
 		if n <= 1 {
 			continue
 		}
-		if n <= 128 {
+		if n == 2 {
+			if line[0].X0 > line[1].X0 {
+				line[0], line[1] = line[1], line[0]
+			}
+			continue
+		}
+		if n <= 24 {
 			sortIntersectionsStableByX0(line)
 		} else {
 			slices.SortStableFunc(line, compareIntersectionsByX0)
@@ -259,7 +266,11 @@ func (s *Scanner) populateIntersections(nextOffsets []int32) {
 				row := y - yMin
 				idx := int(nextOffsets[row])
 				if idx >= 0 && idx < len(intersections) {
-					intersections[idx] = makeIntersection(segYMin, segYMax, y, x, x, count)
+					if y > y0 && y < y1 {
+						intersections[idx] = intersect{X0: int32(x), X1: int32(x), Count: int32(count)}
+					} else {
+						intersections[idx] = makeIntersection(segYMin, segYMax, y, x, x, count)
+					}
 					nextOffsets[row] = int32(idx + 1)
 				}
 			}
@@ -302,7 +313,15 @@ func (s *Scanner) populateIntersections(nextOffsets []int32) {
 				row := y - yMin
 				idx := int(nextOffsets[row])
 				if idx >= 0 && idx < len(intersections) {
-					intersections[idx] = makeIntersection(segYMin, segYMax, y, x0, x1, count)
+					if y > y0 && y < y1 {
+						lo, hi := x0, x1
+						if lo > hi {
+							lo, hi = hi, lo
+						}
+						intersections[idx] = intersect{X0: int32(lo), X1: int32(hi), Count: int32(count)}
+					} else {
+						intersections[idx] = makeIntersection(segYMin, segYMax, y, x0, x1, count)
+					}
 					nextOffsets[row] = int32(idx + 1)
 				}
 				x0 = x1
@@ -703,7 +722,35 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 	if totalBytes > len(aaBuf) {
 		totalBytes = len(aaBuf)
 	}
-	clear(aaBuf[:totalBytes])
+	// Clear only the scanner's X-BBox byte range across the 4 sub-rows instead
+	// of zeroing the full page width on every scanline. Callers only read pixels
+	// within the returned [x0, x1] span (and skip when x0 > x1).
+	if s.yMin <= s.yMax && s.allIntersections != nil && s.xMin <= s.xMax {
+		b0 := s.xMin
+		if b0 < 0 {
+			b0 = 0
+		}
+		b0 >>= 3
+		b1 := s.xMax + 1
+		if b1 > width {
+			b1 = width
+		}
+		b1 = (b1 + 7) >> 3
+		if b1 > rowSize {
+			b1 = rowSize
+		}
+		if b0 < b1 {
+			for subY := 0; subY < aaSize; subY++ {
+				rowBase := subY * rowSize
+				clear(aaBuf[rowBase+b0 : rowBase+b1])
+			}
+		}
+	}
+
+	eoMask := -1
+	if s.eo {
+		eoMask = 1
+	}
 
 	xxMin := width
 	xxMax := -1
@@ -729,13 +776,7 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 				interCount += int(line[interIdx].Count)
 				interIdx++
 				for interIdx < len(line) {
-					inside := false
-					if s.eo {
-						inside = (interCount & 1) != 0
-					} else {
-						inside = interCount != 0
-					}
-					if int(line[interIdx].X0) <= xx1 || inside {
+					if int(line[interIdx].X0) <= xx1 || (interCount&eoMask) != 0 {
 						if int(line[interIdx].X1) > xx1 {
 							xx1 = int(line[interIdx].X1)
 						}
@@ -764,8 +805,10 @@ func (s *Scanner) RenderAALineFullWidth(y int, aaBuf []byte, bitmapWidth int) (x
 			}
 		}
 	}
-	if xxMin > xxMax {
-		xxMin = xxMax
+	if xxMin > xxMax || xxMax <= 0 {
+		// Empty row: return x0 > x1 so callers skip ClipAALineFullWidth /
+		// runAALineFullWidth instead of reading un-cleared byte 0.
+		return 0, -1
 	}
 	return xxMin / aaSize, (xxMax - 1) / aaSize
 }
@@ -963,8 +1006,17 @@ func setBitsRange(aaBuf []byte, rowOff, a, b int) {
 		aaBuf[byteStart] |= byte(0xff >> startBit)
 		byteStart++
 	}
-	// Full bytes.
-	for byteStart < byteEnd && byteStart < len(aaBuf) {
+	// Full bytes: clamp end once and fill 8 bytes at a time.
+	fillEnd := byteEnd
+	if fillEnd > len(aaBuf) {
+		fillEnd = len(aaBuf)
+	}
+	const allFF64 = uint64(0xFFFFFFFFFFFFFFFF)
+	for byteStart+8 <= fillEnd {
+		binary.LittleEndian.PutUint64(aaBuf[byteStart:byteStart+8], allFF64)
+		byteStart += 8
+	}
+	for byteStart < fillEnd {
 		aaBuf[byteStart] = 0xff
 		byteStart++
 	}

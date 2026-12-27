@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
+	"github.com/dh-kam/pdf-go/internal/infrastructure/font/standard"
 )
 
 func (e *Evaluator) beginTextObject() {
@@ -277,6 +278,15 @@ func (e *Evaluator) setFont(op Operator) error {
 	return e.applyResolvedFontDict(fontDict, fontSize)
 }
 
+func (e *Evaluator) usesDefaultFontResolvers() bool {
+	if e == nil {
+		return false
+	}
+	_, okRes := e.fontResolver.(defaultFontCandidateResolver)
+	_, okFb := e.fontFallback.(defaultFontFallbackResolver)
+	return okRes && okFb
+}
+
 // applyResolvedFontDict binds a resolved font dictionary and size into the
 // active graphics state (shared by the Tf operator and ExtGState /Font per
 // Poppler Gfx::opSetExtGState, Gfx.cc:1149-1166).
@@ -293,18 +303,31 @@ func (e *Evaluator) applyResolvedFontDict(fontDict *entity.Dict, fontSize float6
 		}
 	}
 
-	// Create or get font instance — use cache to avoid re-resolving the same dict.
+	// Create or get font instance — use per-evaluator and document-scoped caches
+	// to avoid re-resolving the same font dictionary across pages.
 	var font entity.Font
 	if cached, ok := e.fontCache[fontDict]; ok {
 		font = cached
 	} else {
-		var resolveErr error
-		font, resolveErr = e.getFontFromDict(fontDict, baseFont)
-		if resolveErr != nil {
-			font, _ = e.getDefaultFont(baseFont)
+		useDocCache := e.docCache != nil && e.usesDefaultFontResolvers()
+		if useDocCache {
+			if cached, ok := e.docCache.GetFont(fontDict); ok {
+				font = cached
+				e.ensureFontCache()[fontDict] = font
+			}
 		}
-		if font != nil {
-			e.ensureFontCache()[fontDict] = font
+		if font == nil {
+			var resolveErr error
+			font, resolveErr = e.getFontFromDict(fontDict, baseFont)
+			if resolveErr != nil {
+				font, _ = e.getDefaultFont(baseFont)
+			}
+			if font != nil {
+				e.ensureFontCache()[fontDict] = font
+				if useDocCache {
+					e.docCache.SetFont(fontDict, font)
+				}
+			}
 		}
 	}
 
@@ -320,14 +343,19 @@ func (e *Evaluator) applyResolvedFontDict(fontDict *entity.Dict, fontSize float6
 
 // getFontFromDict creates a Font instance from a font dictionary
 func (e *Evaluator) getFontFromDict(dict *entity.Dict, baseFont string) (entity.Font, error) {
+	font, _, _, err := e.getFontFromDictDetailed(dict, baseFont, false)
+	return font, err
+}
+
+func (e *Evaluator) getFontFromDictDetailed(dict *entity.Dict, baseFont string, deferMetrics bool) (entity.Font, []byte, error, error) {
 	if dict == nil {
-		return nil, fmt.Errorf("font dictionary is nil")
+		return nil, nil, nil, fmt.Errorf("font dictionary is nil")
 	}
 
 	// Check font subtype
 	subtypeObj := dict.Get(pdfNameSubtype)
 	if subtypeObj == nil {
-		return nil, fmt.Errorf("font dictionary missing Subtype")
+		return nil, nil, nil, fmt.Errorf("font dictionary missing Subtype")
 	}
 
 	subtypeStr := ""
@@ -335,13 +363,17 @@ func (e *Evaluator) getFontFromDict(dict *entity.Dict, baseFont string) (entity.
 		subtypeStr = name.Value()
 	}
 
-	embeddedFontData, embeddedErr := e.getEmbeddedFontData(dict)
+	var embeddedFontData []byte
+	var embeddedErr error
+	if subtypeStr != "Type0" && subtypeStr != "Type3" {
+		embeddedFontData, embeddedErr = e.getEmbeddedFontData(dict)
+	}
 	candidateFont := e.fontResolver.ResolveCandidate(e, dict, subtypeStr, baseFont, embeddedFontData, embeddedErr)
 
 	if candidateFont == nil {
 		font, err := e.fontFallback.ResolveMissingCandidate(e, dict, subtypeStr, baseFont)
 		if err != nil {
-			return nil, err
+			return nil, embeddedFontData, embeddedErr, err
 		}
 		candidateFont = font
 	}
@@ -352,10 +384,12 @@ func (e *Evaluator) getFontFromDict(dict *entity.Dict, baseFont string) (entity.
 	}
 
 	candidateFont = e.applyFontEncodingFromDictWithEmbeddedData(dict, candidateFont, embeddedFontData)
-	candidateFont = e.applyFontMetricsFromDict(dict, candidateFont)
+	if !deferMetrics {
+		candidateFont = e.applyFontMetricsFromDict(dict, candidateFont)
+	}
 	candidateFont = e.applyEmbeddedType1CGlyphSourceFromDict(dict, candidateFont, embeddedFontData)
 	candidateFont = e.applyEmbeddedSimpleFontBBoxFromDict(dict, candidateFont, embeddedFontData)
-	return candidateFont, nil
+	return candidateFont, embeddedFontData, embeddedErr, nil
 }
 
 // parseEncodingDifferences parses an Encoding /Differences array.
@@ -373,6 +407,10 @@ func parseEncodingDifferences(arr *entity.Array, encoding map[uint32]string) {
 	}
 }
 
+type renderableCheckFont interface {
+	IsRenderable() bool
+}
+
 func (e *Evaluator) isRenderableFont(font entity.Font) bool {
 	if font == nil {
 		return false
@@ -383,6 +421,18 @@ func (e *Evaluator) isRenderableFont(font entity.Font) bool {
 	// because the Type3Font may be buried under several layers.
 	if unwrapType3Font(font) != nil {
 		return true
+	}
+
+	// Standard 14 fonts are backed by embedded Go fonts and always renderable.
+	if _, ok := font.(*standard.StandardFont); ok {
+		return true
+	}
+
+	// Fonts that cache their own renderability probe (e.g. *truetype.Font) avoid
+	// repeated outline parsing across resolutions while preserving exact failure
+	// semantics for corrupt glyf or OpenType-CFF (OTTO) streams.
+	if rc, ok := font.(renderableCheckFont); ok {
+		return rc.IsRenderable()
 	}
 
 	// CID fonts (e.g., CIDFontType2 with Identity CIDToGIDMap) are subsetted TrueType fonts.

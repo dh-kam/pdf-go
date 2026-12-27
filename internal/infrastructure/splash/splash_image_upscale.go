@@ -2,6 +2,7 @@ package splash
 
 import (
 	"math"
+	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
@@ -692,12 +693,35 @@ func expandRow(srcBuf, dstBuf []byte, srcWidth, scaledWidth, nComps int) {
 	expandRowWithPlan(srcBuf, dstBuf, nComps, newExpandRowPlan(srcWidth, scaledWidth))
 }
 
+type expandTap struct {
+	srcIndex int32
+	frac     float64
+	weight0  float64
+}
+
 type expandRowPlan struct {
 	srcWidth    int
 	scaledWidth int
-	srcIndex    []int
-	frac        []float64
-	weight0     []float64
+	taps        []expandTap
+	pooled      bool
+}
+
+const maxPooledExpandPlanTaps = 16384
+
+var expandRowPlanPool = sync.Pool{
+	New: func() any { return new([]expandTap) },
+}
+
+func (p *expandRowPlan) release() {
+	if p == nil || !p.pooled || p.taps == nil {
+		return
+	}
+	if cap(p.taps) <= maxPooledExpandPlanTaps {
+		buf := p.taps[:0]
+		expandRowPlanPool.Put(&buf)
+	}
+	p.taps = nil
+	p.pooled = false
 }
 
 func newExpandRowPlan(srcWidth, scaledWidth int) expandRowPlan {
@@ -717,12 +741,18 @@ func newExpandRowPlanWithStart(srcWidth, scaledWidth int, xSrc float64) expandRo
 		return expandRowPlan{}
 	}
 	xStep := float64(srcWidth) / float64(scaledWidth)
-	plan := expandRowPlan{
-		srcWidth:    srcWidth,
-		scaledWidth: scaledWidth,
-		srcIndex:    make([]int, scaledWidth),
-		frac:        make([]float64, scaledWidth),
-		weight0:     make([]float64, scaledWidth),
+	var taps []expandTap
+	pooled := false
+	if scaledWidth <= maxPooledExpandPlanTaps {
+		bp := expandRowPlanPool.Get().(*[]expandTap)
+		if cap(*bp) >= scaledWidth {
+			taps = (*bp)[:scaledWidth]
+		} else {
+			taps = make([]expandTap, scaledWidth)
+		}
+		pooled = true
+	} else {
+		taps = make([]expandTap, scaledWidth)
 	}
 	for x := 0; x < scaledWidth; x++ {
 		xSrcClamped := xSrc
@@ -730,12 +760,19 @@ func newExpandRowPlanWithStart(srcWidth, scaledWidth int, xSrc float64) expandRo
 			xSrcClamped = 0
 		}
 		xInt, xFrac := math.Modf(xSrcClamped)
-		plan.srcIndex[x] = int(xInt)
-		plan.frac[x] = xFrac
-		plan.weight0[x] = 1.0 - xFrac
+		taps[x] = expandTap{
+			srcIndex: int32(xInt),
+			frac:     xFrac,
+			weight0:  1.0 - xFrac,
+		}
 		xSrc += xStep
 	}
-	return plan
+	return expandRowPlan{
+		srcWidth:    srcWidth,
+		scaledWidth: scaledWidth,
+		taps:        taps,
+		pooled:      pooled,
+	}
 }
 
 func expandRowWithPlan(srcBuf, dstBuf []byte, nComps int, plan expandRowPlan) {
@@ -748,41 +785,55 @@ func expandRowWithPlan(srcBuf, dstBuf []byte, nComps int, plan expandRowPlan) {
 	for i := 0; i < nComps; i++ {
 		srcBuf[srcWidth*nComps+i] = srcBuf[(srcWidth-1)*nComps+i]
 	}
-	srcIndex := plan.srcIndex[:scaledWidth]
-	frac := plan.frac[:scaledWidth]
-	weight0 := plan.weight0[:scaledWidth]
+	taps := plan.taps[:scaledWidth]
 	switch nComps {
 	case 1:
 		dst := dstBuf[:scaledWidth]
+		prevIdx := int32(-1)
+		var f0, f1 float64
 		for x := 0; x < scaledWidth; x++ {
-			p := srcIndex[x]
-			xFrac := frac[x]
-			xWeight0 := weight0[x]
-			dst[x] = byte(float64(srcBuf[p])*xWeight0 + float64(srcBuf[p+1])*xFrac)
+			tap := taps[x]
+			if tap.srcIndex != prevIdx {
+				prevIdx = tap.srcIndex
+				p := int(prevIdx)
+				f0 = float64(srcBuf[p])
+				f1 = float64(srcBuf[p+1])
+			}
+			dst[x] = byte(f0*tap.weight0 + f1*tap.frac)
 		}
 	case 3:
 		dst := dstBuf[:scaledWidth*3]
 		_ = dst[scaledWidth*3-1]
 		dstOff := 0
+		prevIdx := int32(-1)
+		var r0, g0, b0, r1, g1, b1 float64
 		for x := 0; x < scaledWidth; x++ {
-			xFrac := frac[x]
-			xWeight0 := weight0[x]
-			srcOff := srcIndex[x] * 3
-			nextOff := srcOff + 3
-			dst[dstOff] = byte(float64(srcBuf[srcOff])*xWeight0 + float64(srcBuf[nextOff])*xFrac)
-			dst[dstOff+1] = byte(float64(srcBuf[srcOff+1])*xWeight0 + float64(srcBuf[nextOff+1])*xFrac)
-			dst[dstOff+2] = byte(float64(srcBuf[srcOff+2])*xWeight0 + float64(srcBuf[nextOff+2])*xFrac)
+			tap := taps[x]
+			if tap.srcIndex != prevIdx {
+				prevIdx = tap.srcIndex
+				srcOff := int(prevIdx) * 3
+				r0 = float64(srcBuf[srcOff])
+				g0 = float64(srcBuf[srcOff+1])
+				b0 = float64(srcBuf[srcOff+2])
+				r1 = float64(srcBuf[srcOff+3])
+				g1 = float64(srcBuf[srcOff+4])
+				b1 = float64(srcBuf[srcOff+5])
+			}
+			w0 := tap.weight0
+			xf := tap.frac
+			dst[dstOff] = byte(r0*w0 + r1*xf)
+			dst[dstOff+1] = byte(g0*w0 + g1*xf)
+			dst[dstOff+2] = byte(b0*w0 + b1*xf)
 			dstOff += 3
 		}
 	default:
 		for x := 0; x < scaledWidth; x++ {
-			xFrac := frac[x]
-			xWeight0 := weight0[x]
-			srcOff := nComps * srcIndex[x]
+			tap := taps[x]
+			srcOff := nComps * int(tap.srcIndex)
 			dstOff := nComps * x
 			nextOff := srcOff + nComps
 			for c := 0; c < nComps; c++ {
-				dstBuf[dstOff+c] = byte(float64(srcBuf[srcOff+c])*xWeight0 + float64(srcBuf[nextOff+c])*xFrac)
+				dstBuf[dstOff+c] = byte(float64(srcBuf[srcOff+c])*tap.weight0 + float64(srcBuf[nextOff+c])*tap.frac)
 			}
 		}
 	}
@@ -808,23 +859,28 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 
 	srcBuf := acquireGroupBuf((srcW+1)*nComps, false)
 	defer releaseGroupBuf(srcBuf)
-	lineBuf1 := acquireGroupBuf(dstW*nComps, false)
-	defer releaseGroupBuf(lineBuf1)
-	lineBuf2 := acquireGroupBuf(dstW*nComps, false)
-	defer releaseGroupBuf(lineBuf2)
-	var alphaSrcBuf, alphaLineBuf1, alphaLineBuf2 []byte
+	origLineBuf1 := acquireGroupBuf(dstW*nComps, false)
+	defer releaseGroupBuf(origLineBuf1)
+	origLineBuf2 := acquireGroupBuf(dstW*nComps, false)
+	defer releaseGroupBuf(origLineBuf2)
+	lineBuf1 := origLineBuf1
+	lineBuf2 := origLineBuf2
+	var alphaSrcBuf, origAlphaBuf1, origAlphaBuf2, alphaLineBuf1, alphaLineBuf2 []byte
 	if hasAlpha {
 		alphaSrcBuf = acquireGroupBuf(srcW+1, false)
 		defer releaseGroupBuf(alphaSrcBuf)
-		alphaLineBuf1 = acquireGroupBuf(dstW, false)
-		defer releaseGroupBuf(alphaLineBuf1)
-		alphaLineBuf2 = acquireGroupBuf(dstW, false)
-		defer releaseGroupBuf(alphaLineBuf2)
+		origAlphaBuf1 = acquireGroupBuf(dstW, false)
+		defer releaseGroupBuf(origAlphaBuf1)
+		origAlphaBuf2 = acquireGroupBuf(dstW, false)
+		defer releaseGroupBuf(origAlphaBuf2)
+		alphaLineBuf1 = origAlphaBuf1
+		alphaLineBuf2 = origAlphaBuf2
 	}
 	// Poppler's scaleImageYupXupBilinear uses origin phase (Splash.cc:4700/4747:
 	// xSrc=0, ySrc=0). Center phase (0.5*step-0.5) diverges for non-trivial
 	// scales, so origin phase is the unconditional default.
 	expandPlan := newPopplerOriginExpandRowPlan(srcW, dstW)
+	defer expandPlan.release()
 
 	yStep := float64(srcH) / float64(dstH)
 	ySrc := 0.0
@@ -840,6 +896,7 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 		expandRowWithPlan(alphaSrcBuf, alphaLineBuf2, 1, expandPlan)
 	}
 
+	var w0LUT, w1LUT [256]float64
 	for y := 0; y < dstH; y++ {
 		ySrcClamped := ySrc
 		if ySrcClamped < 0 {
@@ -848,16 +905,15 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 		yInt, yFrac := math.Modf(ySrcClamped)
 		for int(yInt) > currentSrcRow {
 			currentSrcRow++
-			// promote line2 → line1
-			copy(lineBuf1, lineBuf2)
-			if hasAlpha {
-				copy(alphaLineBuf1, alphaLineBuf2)
-			}
-			// last-row clamp: only fetch the next row if we are not yet at the
-			// final source row. Otherwise lineBuf2 keeps its current values
-			// (= lineBuf1 after the copy above), giving a clamp-to-last-row
-			// pad. Splash.cc:4771; memory bilinear_lastrow_clamp_2026_04_26.
+			// last-row clamp: only swap and fetch the next row when not yet at
+			// the final source row. At srcH-1, alias lineBuf1 = lineBuf2 (zero
+			// copy) so both rows point to the final valid row without reviving
+			// srcH-2. Splash.cc:4771; memory bilinear_lastrow_clamp_2026_04_26.
 			if currentSrcRow < srcH-1 {
+				lineBuf1, lineBuf2 = lineBuf2, lineBuf1
+				if hasAlpha {
+					alphaLineBuf1, alphaLineBuf2 = alphaLineBuf2, alphaLineBuf1
+				}
 				if err := s.readImageRow(src, srcW, srcBuf[:srcW*nComps], alphaSrcBuf, rowIdx); err != nil {
 					return err
 				}
@@ -865,6 +921,11 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 				expandRowWithPlan(srcBuf, lineBuf2, nComps, expandPlan)
 				if hasAlpha {
 					expandRowWithPlan(alphaSrcBuf, alphaLineBuf2, 1, expandPlan)
+				}
+			} else {
+				lineBuf1 = lineBuf2
+				if hasAlpha {
+					alphaLineBuf1 = alphaLineBuf2
 				}
 			}
 		}
@@ -877,6 +938,51 @@ func (s *Splash) scaleImageYupXupBilinearWithOptions(src ImageSource, srcW, srcH
 				copy(dstRow, lineBuf1[:rowBytes])
 				if hasAlpha {
 					copy(dest.alpha[y*dstW:y*dstW+dstW], alphaLineBuf1[:dstW])
+				}
+			} else if dstW >= 64 {
+				// Precompute 256-entry float64 product tables once per row: replaces
+				// 2x CVTSI2SD + 2x MULSD per byte with 2x L1 loads + 1x ADDSD and
+				// keeps IEEE-754 rounding bit-identical to x86-64 Poppler (non-FMA).
+				for i := 0; i < 256; i++ {
+					fi := float64(i)
+					w0LUT[i] = fi * yWeight0
+					w1LUT[i] = fi * yFrac
+				}
+				l1 := lineBuf1[:rowBytes]
+				l2 := lineBuf2[:rowBytes]
+				_ = l1[rowBytes-1]
+				_ = l2[rowBytes-1]
+				_ = dstRow[rowBytes-1]
+				if !hasAlpha {
+					off := 0
+					for ; off+12 <= rowBytes; off += 12 {
+						dstRow[off+0] = byte(w0LUT[l1[off+0]] + w1LUT[l2[off+0]])
+						dstRow[off+1] = byte(w0LUT[l1[off+1]] + w1LUT[l2[off+1]])
+						dstRow[off+2] = byte(w0LUT[l1[off+2]] + w1LUT[l2[off+2]])
+						dstRow[off+3] = byte(w0LUT[l1[off+3]] + w1LUT[l2[off+3]])
+						dstRow[off+4] = byte(w0LUT[l1[off+4]] + w1LUT[l2[off+4]])
+						dstRow[off+5] = byte(w0LUT[l1[off+5]] + w1LUT[l2[off+5]])
+						dstRow[off+6] = byte(w0LUT[l1[off+6]] + w1LUT[l2[off+6]])
+						dstRow[off+7] = byte(w0LUT[l1[off+7]] + w1LUT[l2[off+7]])
+						dstRow[off+8] = byte(w0LUT[l1[off+8]] + w1LUT[l2[off+8]])
+						dstRow[off+9] = byte(w0LUT[l1[off+9]] + w1LUT[l2[off+9]])
+						dstRow[off+10] = byte(w0LUT[l1[off+10]] + w1LUT[l2[off+10]])
+						dstRow[off+11] = byte(w0LUT[l1[off+11]] + w1LUT[l2[off+11]])
+					}
+					for ; off < rowBytes; off++ {
+						dstRow[off] = byte(w0LUT[l1[off]] + w1LUT[l2[off]])
+					}
+				} else {
+					aDst := dest.alpha[y*dstW : y*dstW+dstW]
+					_ = aDst[dstW-1]
+					off := 0
+					for x := 0; x < dstW; x++ {
+						dstRow[off] = byte(w0LUT[l1[off]] + w1LUT[l2[off]])
+						dstRow[off+1] = byte(w0LUT[l1[off+1]] + w1LUT[l2[off+1]])
+						dstRow[off+2] = byte(w0LUT[l1[off+2]] + w1LUT[l2[off+2]])
+						aDst[x] = byte(w0LUT[alphaLineBuf1[x]] + w1LUT[alphaLineBuf2[x]])
+						off += 3
+					}
 				}
 			} else if !hasAlpha {
 				l1 := lineBuf1[:rowBytes]

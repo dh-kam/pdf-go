@@ -18,25 +18,32 @@ import (
 
 // Font represents a Type1 font.
 type Font struct {
-	mu                 sync.RWMutex
-	file               *FontFile
-	glyphs             map[uint32]*Glyph
-	glyphIDByName      map[string]uint32
-	encoding           map[byte]string
-	chars              map[string]*Glyph
-	fontName           string
-	subrs              [][]Command
-	private            [][]Command
-	fontInfo           FontInfo
-	bbox               [4]float64
-	ascent             float64
-	descent            float64
-	capHeight          float64
-	sfntFont           *sfnt.Font // CFF-based OTF for sfnt rendering
-	otfData            []byte     // OTF binary for FreeType rendering
-	ftFaces            []*ftcgo.FaceHandle
-	ftGlyphIndexByCode map[uint32]freeTypeGlyphIndex
-	ftNameLookupCache  map[string]ftNameLookupResult
+	mu                sync.RWMutex
+	file              *FontFile
+	glyphs            map[uint32]*Glyph
+	glyphIDByName     map[string]uint32
+	encoding          map[byte]string
+	chars             map[string]*Glyph
+	fontName          string
+	subrs             [][]Command
+	private           [][]Command
+	fontInfo          FontInfo
+	bbox              [4]float64
+	ascent            float64
+	descent           float64
+	capHeight         float64
+	otfOnce           sync.Once
+	sfntFont          *sfnt.Font // CFF-based OTF for sfnt rendering (lazy)
+	otfData           []byte     // OTF binary for FreeType rendering (lazy)
+	rawFaceOnce       sync.Once
+	rawFTFace         *ftcgo.FaceHandle
+	otfFaceOnce       sync.Once
+	otfFTFace         *ftcgo.FaceHandle
+	rawNameIndexOnce  sync.Once
+	rawNameIndex      map[uint32]uint32
+	otfNameIndexOnce  sync.Once
+	otfNameIndex      map[uint32]uint32
+	ftNameLookupCache map[string]ftNameLookupResult
 }
 
 type ftNameLookupResult struct {
@@ -130,11 +137,6 @@ func NewFontFromFile(file *FontFile) (*Font, error) {
 
 	// Extract font metrics
 	font.extractMetrics()
-
-	// Build OTF and load via sfnt for high-quality rendering
-	font.buildSfntFont()
-	font.initFreeTypeFaces()
-	font.buildFreeTypeNameIndex()
 
 	return font, nil
 }
@@ -475,19 +477,6 @@ func (f *Font) extractMetrics() {
 
 // CharCodeToGlyph maps a character code to a glyph ID.
 func (f *Font) CharCodeToGlyph(code uint32) (uint32, error) {
-	f.mu.RLock()
-	_, ok := f.glyphs[code]
-	f.mu.RUnlock()
-	if ok {
-		return code, nil
-	}
-
-	// Try to create a default glyph
-	f.mu.Lock()
-	if _, ok := f.glyphs[code]; !ok {
-		f.createDefaultGlyph(code)
-	}
-	f.mu.Unlock()
 	return code, nil
 }
 
@@ -545,14 +534,21 @@ func (f *Font) GlyphIDByName(name string) (uint32, bool) {
 	// because the actual symbol at that char code has a different name in the charmap.
 	result := ftNameLookupResult{}
 	if ftcgo.IsAvailable() {
-		for _, face := range f.freeTypeFaces() {
+		tryFace := func(face *ftcgo.FaceHandle) bool {
+			if face == nil {
+				return false
+			}
 			if ftIdx, found := face.GlyphIndexByName(name); found {
 				buf, bw, bh, _, _, err := face.RenderGlyphBitmapByIndex(ftIdx, 12.0, 72)
 				if err == nil && bw > 0 && bh > 0 && len(buf) > 0 {
 					result = ftNameLookupResult{glyphID: ftNamedGlyphBase | ftIdx, found: true}
-					break
+					return true
 				}
 			}
+			return false
+		}
+		if !tryFace(f.rawFreeTypeFace()) {
+			tryFace(f.otfFreeTypeFace())
 		}
 	}
 
@@ -593,13 +589,18 @@ func (f *Font) GetBoundingBox() (float64, float64, float64, float64) {
 
 // RenderGlyph renders a glyph to a path.
 func (f *Font) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPath, error) {
+	rawData := f.rawSourceData()
 	// For glyphs found via FT_Get_Name_Index (unencoded glyphs), use RenderGlyphByIndex.
 	if glyph >= ftNamedGlyphBase {
 		ftIdx := glyph - ftNamedGlyphBase
 		if ftcgo.IsAvailable() {
-			for _, fontData := range f.freeTypeSourceData() {
-				path, err := ftcgo.RenderGlyphByIndex(fontData, ftIdx, size, 72)
-				if err == nil && len(path.Commands) > 0 {
+			if len(rawData) > 0 {
+				if path, err := ftcgo.RenderGlyphByIndex(rawData, ftIdx, size, 72); err == nil && len(path.Commands) > 0 {
+					return path, nil
+				}
+			}
+			if otfData := f.OTFData(); len(otfData) > 0 {
+				if path, err := ftcgo.RenderGlyphByIndex(otfData, ftIdx, size, 72); err == nil && len(path.Commands) > 0 {
 					return path, nil
 				}
 			}
@@ -610,17 +611,21 @@ func (f *Font) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPath, error
 	// Try FreeType rendering first using the original Type1 bytes when available.
 	// This avoids outline drift introduced by the synthetic Type1->OTF conversion.
 	if ftcgo.IsAvailable() {
-		for _, fontData := range f.freeTypeSourceData() {
-			path, err := ftcgo.RenderGlyph(fontData, glyph, size, 72)
-			if err == nil && len(path.Commands) > 0 {
+		if len(rawData) > 0 {
+			if path, err := ftcgo.RenderGlyph(rawData, glyph, size, 72); err == nil && len(path.Commands) > 0 {
+				return path, nil
+			}
+		}
+		if otfData := f.OTFData(); len(otfData) > 0 {
+			if path, err := ftcgo.RenderGlyph(otfData, glyph, size, 72); err == nil && len(path.Commands) > 0 {
 				return path, nil
 			}
 		}
 	}
 
 	// Try sfnt-based rendering (same coordinate system as standard fonts)
-	if f.sfntFont != nil {
-		path, err := f.renderGlyphViaSfnt(glyph, size)
+	if sf := f.sfntFontSafe(); sf != nil {
+		path, err := f.renderGlyphViaSfnt(sf, glyph, size)
 		if err == nil && len(path.Commands) > 0 {
 			return path, nil
 		}
@@ -648,13 +653,42 @@ func (f *Font) RenderGlyph(glyph uint32, size float64) (*entity.GlyphPath, error
 	}, nil
 }
 
+func (f *Font) ensureOTF() {
+	if f == nil {
+		return
+	}
+	f.otfOnce.Do(func() {
+		f.buildSfntFont()
+	})
+}
+
+func (f *Font) sfntFontSafe() *sfnt.Font {
+	if f == nil {
+		return nil
+	}
+	f.ensureOTF()
+	return f.sfntFont
+}
+
+func (f *Font) rawSourceData() []byte {
+	if f == nil || f.file == nil {
+		return nil
+	}
+	return f.file.rawData
+}
+
 // buildSfntFont builds an OTF binary from the parsed Type1 data and loads it via sfnt.
 func (f *Font) buildSfntFont() {
-	if len(f.glyphs) == 0 {
+	f.mu.RLock()
+	glyphCount := len(f.glyphs)
+	f.mu.RUnlock()
+	if glyphCount == 0 {
 		return
 	}
 
+	f.mu.RLock()
 	otfData, err := BuildOTF(f.fontName, f.glyphs, f.encoding, f.fontInfo)
+	f.mu.RUnlock()
 	if err != nil || len(otfData) == 0 {
 		return
 	}
@@ -669,90 +703,104 @@ func (f *Font) buildSfntFont() {
 	f.sfntFont = sfntFont
 }
 
-func (f *Font) initFreeTypeFaces() {
+func (f *Font) rawFreeTypeFace() *ftcgo.FaceHandle {
 	if f == nil || !ftcgo.IsAvailable() {
-		return
+		return nil
 	}
-	sources := f.freeTypeSourceData()
-	if len(sources) == 0 {
-		return
-	}
-	faces := make([]*ftcgo.FaceHandle, 0, len(sources))
-	for _, data := range sources {
-		if h := ftcgo.OpenFace(data); h != nil {
-			faces = append(faces, h)
+	f.rawFaceOnce.Do(func() {
+		if raw := f.rawSourceData(); len(raw) > 0 {
+			f.rawFTFace = ftcgo.OpenFace(raw)
 		}
-	}
-	f.ftFaces = faces
+	})
+	return f.rawFTFace
 }
 
-func (f *Font) freeTypeFaces() []*ftcgo.FaceHandle {
-	if f == nil {
+func (f *Font) otfFreeTypeFace() *ftcgo.FaceHandle {
+	if f == nil || !ftcgo.IsAvailable() {
+		return nil
+	}
+	f.otfFaceOnce.Do(func() {
+		if otf := f.OTFData(); len(otf) > 0 {
+			f.otfFTFace = ftcgo.OpenFace(otf)
+		}
+	})
+	return f.otfFTFace
+}
+
+func (f *Font) buildNameIndexForFace(face *ftcgo.FaceHandle) map[uint32]uint32 {
+	if face == nil {
 		return nil
 	}
 	f.mu.RLock()
-	faces := f.ftFaces
-	f.mu.RUnlock()
-	if faces != nil {
-		return faces
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.ftFaces == nil {
-		f.initFreeTypeFaces()
-	}
-	return f.ftFaces
-}
-
-func (f *Font) buildFreeTypeNameIndex() {
-	if f == nil || !ftcgo.IsAvailable() {
-		return
-	}
-	faces := f.freeTypeFaces()
-	if len(faces) == 0 {
-		return
-	}
-
-	indexByCode := make(map[uint32]freeTypeGlyphIndex, len(f.glyphs))
-	for code := range f.glyphs {
-		name := f.GlyphName(code)
-		if name == "" || name == ".notdef" {
+	indexByCode := make(map[uint32]uint32, len(f.glyphs))
+	for code, g := range f.glyphs {
+		if g == nil || g.Name == "" || g.Name == ".notdef" {
 			continue
 		}
-		for sourceIdx, face := range faces {
-			ftIdx, ok := face.GlyphIndexByName(name)
-			if !ok {
-				continue
-			}
-			indexByCode[code] = freeTypeGlyphIndex{
-				source: sourceIdx,
-				index:  ftIdx,
-			}
-			break
+		if ftIdx, ok := face.GlyphIndexByName(g.Name); ok {
+			indexByCode[code] = ftIdx
 		}
 	}
-	if len(indexByCode) > 0 {
-		f.ftGlyphIndexByCode = indexByCode
+	f.mu.RUnlock()
+	if len(indexByCode) == 0 {
+		return nil
 	}
+	return indexByCode
+}
+
+func (f *Font) rawNameIndexMap() map[uint32]uint32 {
+	if f == nil {
+		return nil
+	}
+	f.rawNameIndexOnce.Do(func() {
+		if face := f.rawFreeTypeFace(); face != nil {
+			f.rawNameIndex = f.buildNameIndexForFace(face)
+		}
+	})
+	return f.rawNameIndex
+}
+
+func (f *Font) otfNameIndexMap() map[uint32]uint32 {
+	if f == nil {
+		return nil
+	}
+	f.otfNameIndexOnce.Do(func() {
+		if face := f.otfFreeTypeFace(); face != nil {
+			f.otfNameIndex = f.buildNameIndexForFace(face)
+		}
+	})
+	return f.otfNameIndex
 }
 
 func (f *Font) freeTypeNameFaceForGlyph(glyph uint32) (*ftcgo.FaceHandle, uint32, bool) {
-	if f == nil || f.ftGlyphIndexByCode == nil {
+	if f == nil {
 		return nil, 0, false
 	}
-	idx, ok := f.ftGlyphIndexByCode[glyph]
-	if !ok {
+	if idxMap := f.rawNameIndexMap(); idxMap != nil {
+		if ftIdx, ok := idxMap[glyph]; ok {
+			return f.rawFreeTypeFace(), ftIdx, true
+		}
+	}
+	// Only lazily synthesize the OTF fallback face when this glyph code has a
+	// real name in f.glyphs that was absent from rawData (e.g. standard fallback).
+	name := f.GlyphName(glyph)
+	if name == "" || name == ".notdef" {
 		return nil, 0, false
 	}
-	faces := f.freeTypeFaces()
-	if idx.source < 0 || idx.source >= len(faces) {
-		return nil, 0, false
+	if idxMap := f.otfNameIndexMap(); idxMap != nil {
+		if ftIdx, ok := idxMap[glyph]; ok {
+			return f.otfFreeTypeFace(), ftIdx, true
+		}
 	}
-	return faces[idx.source], idx.index, true
+	return nil, 0, false
 }
 
 // OTFData returns the generated OTF binary for external renderers (e.g., FreeType).
 func (f *Font) OTFData() []byte {
+	if f == nil {
+		return nil
+	}
+	f.ensureOTF()
 	return f.otfData
 }
 
@@ -762,22 +810,31 @@ func (f *Font) RenderGlyphBitmap(glyph uint32, sizePt float64, dpi int) ([]byte,
 	if !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("FreeType bitmap rendering not available")
 	}
-	faces := f.freeTypeFaces()
 	// For FreeType-indexed glyphs (unencoded), use RenderGlyphBitmapByIndex.
 	if glyph >= ftNamedGlyphBase {
 		ftIdx := glyph - ftNamedGlyphBase
-		for _, face := range faces {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndex(ftIdx, sizePt, dpi)
-			if err == nil {
+		if face := f.rawFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndex(ftIdx, sizePt, dpi); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+		if face := f.otfFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndex(ftIdx, sizePt, dpi); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
 		return nil, 0, 0, 0, 0, fmt.Errorf("FreeType bitmap rendering failed for index %d", ftIdx)
 	}
-	for _, face := range faces {
+	if face := f.rawFreeTypeFace(); face != nil {
 		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndex(glyphIndex, sizePt, dpi)
-			if err == nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndex(glyphIndex, sizePt, dpi); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+	}
+	if face := f.otfFreeTypeFace(); face != nil {
+		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndex(glyphIndex, sizePt, dpi); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -791,12 +848,15 @@ func (f *Font) RenderGlyphBitmapPhased(glyph uint32, sizePt float64, dpi int, ph
 	if !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("FreeType bitmap rendering not available")
 	}
-	faces := f.freeTypeFaces()
 	if glyph >= ftNamedGlyphBase {
 		ftIdx := glyph - ftNamedGlyphBase
-		for _, face := range faces {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexPhased(ftIdx, sizePt, dpi, phaseX, phaseY)
-			if err == nil {
+		if face := f.rawFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexPhased(ftIdx, sizePt, dpi, phaseX, phaseY); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+		if face := f.otfFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexPhased(ftIdx, sizePt, dpi, phaseX, phaseY); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -808,10 +868,16 @@ func (f *Font) RenderGlyphBitmapPhased(glyph uint32, sizePt float64, dpi int, ph
 			return buf, bw, bh, bleft, btop, nil
 		}
 	}
-	for _, face := range faces {
+	if face := f.rawFreeTypeFace(); face != nil {
 		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexPhased(glyphIndex, sizePt, dpi, phaseX, phaseY)
-			if err == nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexPhased(glyphIndex, sizePt, dpi, phaseX, phaseY); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+	}
+	if face := f.otfFreeTypeFace(); face != nil {
+		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexPhased(glyphIndex, sizePt, dpi, phaseX, phaseY); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -825,12 +891,15 @@ func (f *Font) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, 
 	if !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("FreeType bitmap rendering not available")
 	}
-	faces := f.freeTypeFaces()
 	if glyph >= ftNamedGlyphBase {
 		ftIdx := glyph - ftNamedGlyphBase
-		for _, face := range faces {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexTransformedPhased(ftIdx, sizePt, scaleX, scaleY, phaseX, phaseY)
-			if err == nil {
+		if face := f.rawFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexTransformedPhased(ftIdx, sizePt, scaleX, scaleY, phaseX, phaseY); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+		if face := f.otfFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexTransformedPhased(ftIdx, sizePt, scaleX, scaleY, phaseX, phaseY); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -842,10 +911,16 @@ func (f *Font) RenderGlyphBitmapTransformedPhased(glyph uint32, sizePt, scaleX, 
 			return buf, bw, bh, bleft, btop, nil
 		}
 	}
-	for _, face := range faces {
+	if face := f.rawFreeTypeFace(); face != nil {
 		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexTransformedPhased(glyphIndex, sizePt, scaleX, scaleY, phaseX, phaseY)
-			if err == nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexTransformedPhased(glyphIndex, sizePt, scaleX, scaleY, phaseX, phaseY); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+	}
+	if face := f.otfFreeTypeFace(); face != nil {
+		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexTransformedPhased(glyphIndex, sizePt, scaleX, scaleY, phaseX, phaseY); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -859,12 +934,15 @@ func (f *Font) RenderGlyphBitmapMatrixPhased(glyph uint32, sizePt float64, matri
 	if !ftcgo.IsAvailable() {
 		return nil, 0, 0, 0, 0, fmt.Errorf("FreeType bitmap rendering not available")
 	}
-	faces := f.freeTypeFaces()
 	if glyph >= ftNamedGlyphBase {
 		ftIdx := glyph - ftNamedGlyphBase
-		for _, face := range faces {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexMatrixPhased(ftIdx, sizePt, matrix, phaseX, phaseY)
-			if err == nil {
+		if face := f.rawFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexMatrixPhased(ftIdx, sizePt, matrix, phaseX, phaseY); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+		if face := f.otfFreeTypeFace(); face != nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexMatrixPhased(ftIdx, sizePt, matrix, phaseX, phaseY); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -876,10 +954,16 @@ func (f *Font) RenderGlyphBitmapMatrixPhased(glyph uint32, sizePt float64, matri
 			return buf, bw, bh, bleft, btop, nil
 		}
 	}
-	for _, face := range faces {
+	if face := f.rawFreeTypeFace(); face != nil {
 		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
-			buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexMatrixPhased(glyphIndex, sizePt, matrix, phaseX, phaseY)
-			if err == nil {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexMatrixPhased(glyphIndex, sizePt, matrix, phaseX, phaseY); err == nil {
+				return buf, bw, bh, bleft, btop, nil
+			}
+		}
+	}
+	if face := f.otfFreeTypeFace(); face != nil {
+		if glyphIndex, ok := face.GlyphIndexByCharCode(glyph); ok {
+			if buf, bw, bh, bleft, btop, err := face.RenderGlyphBitmapByIndexMatrixPhased(glyphIndex, sizePt, matrix, phaseX, phaseY); err == nil {
 				return buf, bw, bh, bleft, btop, nil
 			}
 		}
@@ -893,28 +977,28 @@ func (f *Font) freeTypeSourceData() [][]byte {
 	}
 
 	sources := make([][]byte, 0, 2)
-	if f.file != nil && len(f.file.rawData) > 0 {
-		sources = append(sources, f.file.rawData)
+	if raw := f.rawSourceData(); len(raw) > 0 {
+		sources = append(sources, raw)
 	}
-	if len(f.otfData) > 0 {
-		sources = append(sources, f.otfData)
+	if otf := f.OTFData(); len(otf) > 0 {
+		sources = append(sources, otf)
 	}
 	return sources
 }
 
 // renderGlyphViaSfnt renders a glyph using the sfnt library (same path as standard fonts).
-func (f *Font) renderGlyphViaSfnt(glyph uint32, size float64) (*entity.GlyphPath, error) {
-	glyphIndex, err := f.sfntFont.GlyphIndex(nil, rune(glyph))
+func (f *Font) renderGlyphViaSfnt(sf *sfnt.Font, glyph uint32, size float64) (*entity.GlyphPath, error) {
+	glyphIndex, err := sf.GlyphIndex(nil, rune(glyph))
 	if err != nil || glyphIndex == 0 {
 		return nil, fmt.Errorf("glyph not found: %d", glyph)
 	}
 
-	segments, err := f.sfntFont.LoadGlyph(nil, glyphIndex, fixed.I(int(f.sfntFont.UnitsPerEm())), nil)
+	segments, err := sf.LoadGlyph(nil, glyphIndex, fixed.I(int(sf.UnitsPerEm())), nil)
 	if err != nil {
 		return nil, err
 	}
 
-	scale := size / float64(f.sfntFont.UnitsPerEm())
+	scale := size / float64(sf.UnitsPerEm())
 	commands := make([]entity.PathCommand, 0, len(segments))
 	const pointScale = 1.0 / 64.0
 	minX, minY := math.MaxFloat64, math.MaxFloat64

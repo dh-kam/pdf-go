@@ -9,6 +9,7 @@ import (
 
 	domaincanvas "github.com/dh-kam/pdf-go/internal/domain/canvas"
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
+	"github.com/dh-kam/pdf-go/internal/domain/graphics"
 	"github.com/dh-kam/pdf-go/internal/domain/renderer"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
@@ -80,6 +81,7 @@ type splashCanvas struct {
 	// Splash::fillGlyph is hot in text-heavy pages; without this every Tj
 	// rasterizes from scratch (Splash.cc:2603 callers in SplashOutputDev).
 	glyphCache map[glyphCacheKey]glyphCacheEntry
+	textRun    textRunGlyphCache
 
 	// glyphTransform mirrors ImageCanvas.glyphTransform — the linear part
 	// [a,b,c,d] of the text rendering matrix (TRM = CTM × textMatrix). The
@@ -103,7 +105,16 @@ type splashCanvas struct {
 	pendingSoftMaskClip   clipBoundsSnapshot
 	pendingSoftMaskClipOK bool
 	softMaskClipStack     []softMaskClipStackEntry
+	paperCleared          bool
+	hasPaperBg            bool
+	paperBg               Color
 }
+
+var (
+	splashMirrorStrokeNormalsDefault = os.Getenv("PDF_SPLASH_DISABLE_MIRROR_STROKE_NORMALS") == ""
+	splashDebugGTDefault             = os.Getenv("SPLASH_DEBUG_GT") != ""
+	splashUseFTFastPathDefault       = os.Getenv("SPLASH_DISABLE_FT_GLYPH") == ""
+)
 
 type softMaskClipStackEntry struct {
 	clip   clipBoundsSnapshot
@@ -129,8 +140,9 @@ func NewBackend(width, height int) domaincanvas.Canvas {
 	// The evaluator feeds path coordinates already flipped into Splash's Y-down
 	// device space. Poppler builds stroke outlines before applying that mirrored
 	// CTM, so compensate the stroke normal only for this canvas adapter.
-	sp.SetMirrorStrokeNormals(os.Getenv("PDF_SPLASH_DISABLE_MIRROR_STROKE_NORMALS") == "")
-	bm.ClearWithAlpha(paperColor(bm.Mode()), 0)
+	sp.SetMirrorStrokeNormals(splashMirrorStrokeNormalsDefault)
+	paper := paperColor(bm.Mode())
+	bm.clearTransparentPaper(paper)
 	return &splashCanvas{
 		s:              sp,
 		path:           xpath.NewPath(),
@@ -138,8 +150,11 @@ func NewBackend(width, height int) domaincanvas.Canvas {
 		height:         height,
 		glyphTransform: [4]float64{1, 0, 0, 1},
 		pooledBitmap:   true,
-		debugGT:        os.Getenv("SPLASH_DEBUG_GT") != "",
-		useFTFastPath:  os.Getenv("SPLASH_DISABLE_FT_GLYPH") == "",
+		debugGT:        splashDebugGTDefault,
+		useFTFastPath:  splashUseFTFastPathDefault,
+		paperCleared:   true,
+		hasPaperBg:     true,
+		paperBg:        paper,
 	}
 }
 
@@ -147,8 +162,9 @@ func newAnnotationMaskBackend(width, height int) *splashCanvas {
 	bm := acquireTransientGroupBitmap(width, height, ModeRGB8, true, false, false)
 	sp, _ := newSplash(bm, true, true)
 	sp.SetStrokeAdjust(true)
-	sp.SetMirrorStrokeNormals(os.Getenv("PDF_SPLASH_DISABLE_MIRROR_STROKE_NORMALS") == "")
-	bm.ClearWithAlpha(paperColor(bm.Mode()), 0)
+	sp.SetMirrorStrokeNormals(splashMirrorStrokeNormalsDefault)
+	paper := paperColor(bm.Mode())
+	bm.clearTransparentPaper(paper)
 	return &splashCanvas{
 		s:              sp,
 		path:           xpath.NewPath(),
@@ -157,8 +173,11 @@ func newAnnotationMaskBackend(width, height int) *splashCanvas {
 		glyphTransform: [4]float64{1, 0, 0, 1},
 		annotationMask: true,
 		pooledBitmap:   true,
-		debugGT:        os.Getenv("SPLASH_DEBUG_GT") != "",
-		useFTFastPath:  os.Getenv("SPLASH_DISABLE_FT_GLYPH") == "",
+		debugGT:        splashDebugGTDefault,
+		useFTFastPath:  splashUseFTFastPathDefault,
+		paperCleared:   true,
+		hasPaperBg:     true,
+		paperBg:        paper,
 	}
 }
 
@@ -174,7 +193,14 @@ func (c *splashCanvas) SetOpaquePaperBackground(bg color.Color) {
 		return
 	}
 	paper, _ := convertColorAndAlpha(bg, c.s.bitmap.mode)
-	c.s.bitmap.ClearWithAlpha(paper, 0)
+	if c.paperCleared && c.hasPaperBg && c.paperBg == paper {
+		c.paperCleared = false
+		return
+	}
+	c.paperCleared = false
+	c.hasPaperBg = true
+	c.paperBg = paper
+	c.s.bitmap.clearTransparentPaper(paper)
 }
 
 // paperColor returns the paper-white pixel for the given Splash mode.
@@ -731,6 +757,36 @@ func (c *splashCanvas) EoClip() {
 	c.resetCurrentPath()
 }
 
+// SetClipPathObject intersects the active clip directly from an evaluator
+// *renderer.Path without per-vertex interface calls through replayPathObjectToCanvas.
+func (c *splashCanvas) SetClipPathObject(path *renderer.Path, fillRule graphics.FillRule) {
+	if c == nil || path == nil {
+		return
+	}
+	n := path.ElementCount()
+	for i := 0; i < n; i++ {
+		typ, x1, y1, x2, y2, x, y, ok := path.ElementAt(i)
+		if !ok {
+			continue
+		}
+		switch typ {
+		case renderer.PathMoveTo:
+			c.MoveTo(x, y)
+		case renderer.PathLineTo:
+			c.LineTo(x, y)
+		case renderer.PathCurveTo:
+			c.CurveTo(x1, y1, x2, y2, x, y)
+		case renderer.PathClose:
+			c.ClosePath()
+		}
+	}
+	if fillRule == graphics.FillRuleEvenOdd {
+		c.EoClip()
+	} else {
+		c.Clip()
+	}
+}
+
 func (c *splashCanvas) intersectCurrentPathVectorClipBounds() {
 	if c == nil || c.s == nil || c.path == nil || c.path.Length() == 0 {
 		return
@@ -760,7 +816,7 @@ func (c *splashCanvas) intersectPathVectorClipBounds(path *xpath.Path) {
 			yMax = pt.Y
 		}
 	}
-	c.s.ensureClip().IntersectVectorBounds(xMin, yMin, xMax, yMax)
+	c.s.ensureWritableClip().IntersectVectorBounds(xMin, yMin, xMax, yMax)
 }
 
 func (c *splashCanvas) Save() { c.s.SaveState() }
@@ -939,7 +995,7 @@ func (c *splashCanvas) SetBlendMode(name string) {
 	case "", "Normal", "Compatible":
 		c.s.SetBlendFunc(nil)
 	case "Multiply":
-		c.s.SetBlendFunc(BlendMultiply)
+		c.s.setBlendFuncWithKind(BlendMultiply, blendKindMultiply)
 	case "Screen":
 		c.s.SetBlendFunc(BlendScreen)
 	case "Overlay":

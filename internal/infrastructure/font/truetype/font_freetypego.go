@@ -92,7 +92,7 @@ func (f *Font) RenderGlyphPathTextMatrix(glyph uint32, sizePt float64, matrix [4
 	return ftcgo.RenderGlyphPathByIndexTextMatrix(f.data, glyph, sizePt, matrix)
 }
 
-func freeTypeGoBitmapAdapterEnabled() bool {
+var ttFreeTypeGoBitmapAdapterEnabled = func() bool {
 	switch os.Getenv("PDF_FREETYPE_GO") {
 	case "0", "false", "FALSE", "no", "NO", "off", "OFF":
 		return false
@@ -101,4 +101,8 @@ func freeTypeGoBitmapAdapterEnabled() bool {
 	default:
 		return true
 	}
+}()
+
+func freeTypeGoBitmapAdapterEnabled() bool {
+	return ttFreeTypeGoBitmapAdapterEnabled
 }

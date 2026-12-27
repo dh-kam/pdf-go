@@ -2,7 +2,6 @@
 package xref
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -36,6 +35,7 @@ func (p *parsedObjectStream) cacheBytes() int {
 
 type Table struct {
 	mu                  sync.RWMutex
+	recoveryMu          sync.Mutex
 	entries             []*repository.XRefEntry
 	trailer             *entity.Dict
 	catalog             *entity.Dict
@@ -352,8 +352,7 @@ func (x *Table) parseXRefAt(offset uint64) error {
 		return fmt.Errorf("xref offset out of bounds")
 	}
 
-	reader := bufio.NewReader(bytes.NewReader(x.stream[offset:]))
-	lexer := parser.NewLexer(reader)
+	lexer := parser.NewLexerBytesNoNumberValue(x.stream[offset:])
 
 	// Check if this is a traditional XRef table or XRef stream
 	token, err := lexer.NextToken()
@@ -390,7 +389,7 @@ func (x *Table) parseTraditionalXRef(lexer *parser.Lexer) error {
 			break
 		}
 
-		startNum := parseInt64(startToken.Value)
+		startNum := tokenInt64(startToken)
 
 		// Read count number
 		countToken, err := lexer.NextToken()
@@ -400,7 +399,7 @@ func (x *Table) parseTraditionalXRef(lexer *parser.Lexer) error {
 		if countToken.Type != parser.TokenNumber {
 			return fmt.Errorf("expected count number, got %s", countToken.Type)
 		}
-		count := parseInt64(countToken.Value)
+		count := tokenInt64(countToken)
 		if startNum < 0 || count < 0 || startNum > maxXRefObjectNum || count > maxXRefObjectNum || startNum+count > maxXRefObjectNum+1 {
 			return fmt.Errorf("xref subsection out of bounds: start=%d count=%d", startNum, count)
 		}
@@ -452,6 +451,13 @@ func parseInt64(s string) int64 {
 	return sign * result
 }
 
+func tokenInt64(tok parser.Token) int64 {
+	if tok.HasNumberValue {
+		return tok.IntValue
+	}
+	return parseInt64(tok.Value)
+}
+
 // readXRefEntryFromLexer reads a single XRef entry using the lexer.
 // Format: "offset generation [f/n]" (18 bytes + EOL)
 func (x *Table) readXRefEntryFromLexer(lexer *parser.Lexer) (*repository.XRefEntry, error) {
@@ -463,7 +469,7 @@ func (x *Table) readXRefEntryFromLexer(lexer *parser.Lexer) (*repository.XRefEnt
 	if offsetToken.Type != parser.TokenNumber {
 		return nil, fmt.Errorf("expected offset number, got %s", offsetToken.Type)
 	}
-	offset := uint64(parseInt64(offsetToken.Value))
+	offset := uint64(tokenInt64(offsetToken))
 
 	// Read generation (next 5 digits)
 	genToken, err := lexer.NextToken()
@@ -473,7 +479,7 @@ func (x *Table) readXRefEntryFromLexer(lexer *parser.Lexer) (*repository.XRefEnt
 	if genToken.Type != parser.TokenNumber {
 		return nil, fmt.Errorf("expected generation number, got %s", genToken.Type)
 	}
-	gen := uint16(parseInt64(genToken.Value))
+	gen := uint16(tokenInt64(genToken))
 
 	// Read type ('f' or 'n')
 	typeToken, err := lexer.NextToken()
@@ -682,18 +688,24 @@ func (x *Table) Cache(ref entity.Ref, obj entity.Object) {
 
 // GetCatalog returns the catalog dictionary.
 func (x *Table) GetCatalog() (*entity.Dict, error) {
-	if x.catalog == nil {
+	x.mu.RLock()
+	catalog := x.catalog
+	x.mu.RUnlock()
+	if catalog == nil {
 		return nil, errors.NotFound("get_catalog", fmt.Errorf("catalog not resolved"))
 	}
-	return x.catalog, nil
+	return catalog, nil
 }
 
 // GetTrailer returns the trailer dictionary.
 func (x *Table) GetTrailer() (*entity.Dict, error) {
-	if x.trailer == nil {
+	x.mu.RLock()
+	trailer := x.trailer
+	x.mu.RUnlock()
+	if trailer == nil {
 		return nil, errors.NotFound("get_trailer", fmt.Errorf("trailer not parsed"))
 	}
-	return x.trailer, nil
+	return trailer, nil
 }
 
 // GetNumObjects returns the number of objects in the XRef table.
@@ -758,7 +770,8 @@ func (x *Table) parseObjectAt(offset uint64, ref entity.Ref) (entity.Object, err
 	// If this is a stream object, extract raw stream bytes and wrap as entity.Stream.
 	// The parser returns the dictionary part first; stream data lives in the raw PDF bytes.
 	if dict, ok := obj.(*entity.Dict); ok {
-		if streamData, streamErr := x.extractStreamDataFromDict(dict, offset); streamErr == nil {
+		dictEnd := offset + uint64(lexer.Pos())
+		if streamData, streamErr := x.extractStreamDataFromDictAfter(dict, offset, dictEnd); streamErr == nil {
 			obj = entity.NewStream(dict, streamData)
 		}
 	}

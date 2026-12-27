@@ -20,19 +20,22 @@ import (
 )
 
 const (
-	defaultDPI           = 144.0
-	defaultScale         = 1.0
-	defaultMaxPagePixels = int64(80_000_000)
-	defaultTimeout       = 60 * time.Second
-	defaultBackend       = pdf.RendererBackendSplash
+	defaultDPI               = 144.0
+	defaultScale             = 1.0
+	defaultMaxPagePixels     = int64(80_000_000)
+	defaultTimeout           = 60 * time.Second
+	defaultBackend           = pdf.RendererBackendSplash
+	maxRetainedWASMRGBABytes = 64 << 20
 )
 
 type wasmDocument struct {
-	mu       sync.RWMutex
-	closed   bool
-	doc      *pdf.Document
-	renderer *pdf.Renderer
-	backend  string
+	mu          sync.RWMutex
+	closed      bool
+	doc         *pdf.Document
+	renderer    *pdf.Renderer
+	backend     string
+	scratchMu   sync.Mutex
+	rgbaScratch []byte
 }
 
 var documentStore = struct {
@@ -59,7 +62,9 @@ func registerAPI() {
 	setFunc(api, "renderPage", renderPage)
 	setFunc(api, "version", apiVersion)
 	js.Global().Set("pdfgo", api)
-	log.Printf("pdfwasm: API registered with default backend %s", defaultBackend)
+	if onReady := js.Global().Get("__pdfgoOnReady"); onReady.Type() == js.TypeFunction {
+		onReady.Invoke(api)
+	}
 }
 
 func setFunc(target js.Value, name string, fn func(js.Value, []js.Value) (any, error)) {
@@ -108,9 +113,12 @@ func openDocument(_ js.Value, args []js.Value) (any, error) {
 	backend := stringOption(options, "backend", defaultBackend)
 	maxWorkers := intOption(options, "maxWorkers", 1)
 	cacheSize := intOption(options, "cacheSize", 4)
+	debugLog := boolOption(options, "debug", false)
 
 	startedAt := time.Now()
-	log.Printf("pdfwasm: openDocument start bytes=%d backend=%s maxWorkers=%d cacheSize=%d password=%t", len(data), backend, maxWorkers, cacheSize, password != "")
+	if debugLog {
+		log.Printf("pdfwasm: openDocument start bytes=%d backend=%s maxWorkers=%d cacheSize=%d password=%t", len(data), backend, maxWorkers, cacheSize, password != "")
+	}
 
 	doc, err := openPDF(data, password)
 	if err != nil {
@@ -134,7 +142,9 @@ func openDocument(_ js.Value, args []js.Value) (any, error) {
 	documentStore.docs[id] = &wasmDocument{doc: doc, renderer: renderer, backend: backend}
 	documentStore.Unlock()
 
-	log.Printf("pdfwasm: openDocument done id=%d pages=%d backend=%s elapsed=%s", id, pageCount, backend, time.Since(startedAt))
+	if debugLog {
+		log.Printf("pdfwasm: openDocument done id=%d pages=%d backend=%s elapsed=%s", id, pageCount, backend, time.Since(startedAt))
+	}
 
 	return map[string]any{
 		"id":        id,
@@ -149,7 +159,6 @@ func closeDocument(_ js.Value, args []js.Value) (any, error) {
 		return nil, fmt.Errorf("closeDocument requires a document id")
 	}
 	id := args[0].Int()
-	log.Printf("pdfwasm: closeDocument start id=%d", id)
 
 	documentStore.Lock()
 	entry, ok := documentStore.docs[id]
@@ -167,6 +176,9 @@ func closeDocument(_ js.Value, args []js.Value) (any, error) {
 		return map[string]any{"id": id, "closed": true}, nil
 	}
 	entry.closed = true
+	entry.scratchMu.Lock()
+	entry.rgbaScratch = nil
+	entry.scratchMu.Unlock()
 	if entry.renderer != nil {
 		_ = entry.renderer.Close()
 	}
@@ -175,7 +187,6 @@ func closeDocument(_ js.Value, args []js.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("pdfwasm: closeDocument done id=%d", id)
 	return map[string]any{"id": id, "closed": true}, nil
 }
 
@@ -196,7 +207,6 @@ func pageInfo(_ js.Value, args []js.Value) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("pdfwasm: pageInfo id=%d page=%d backend=%s", args[0].Int(), args[1].Int(), entry.backend)
 	return pageInfoResult(page), nil
 }
 
@@ -224,11 +234,14 @@ func renderPage(_ js.Value, args []js.Value) (any, error) {
 	scale := numberOption(options, "scale", defaultScale)
 	timeout := durationOption(options, "timeoutMs", defaultTimeout)
 	maxPagePixels := int64Option(options, "maxPagePixels", defaultMaxPagePixels)
-	enableCache := boolOption(options, "enableCache", true)
+	enableCache := boolOption(options, "enableCache", false)
+	debugLog := boolOption(options, "debug", false)
 	imageSamplingMode := stringOption(options, "imageSamplingMode", pdf.DefaultRenderOptions().ImageSamplingMode)
 
 	startedAt := time.Now()
-	log.Printf("pdfwasm: renderPage start id=%d page=%d dpi=%.2f scale=%.2f backend=%s timeout=%s maxPagePixels=%d cache=%t sampling=%s", args[0].Int(), pageIndex, dpi, scale, entry.backend, timeout, maxPagePixels, enableCache, imageSamplingMode)
+	if debugLog {
+		log.Printf("pdfwasm: renderPage start id=%d page=%d dpi=%.2f scale=%.2f backend=%s timeout=%s maxPagePixels=%d cache=%t sampling=%s", args[0].Int(), pageIndex, dpi, scale, entry.backend, timeout, maxPagePixels, enableCache, imageSamplingMode)
+	}
 
 	if math.IsNaN(dpi) || math.IsInf(dpi, 0) || dpi <= 0 {
 		return nil, fmt.Errorf("dpi must be a finite positive number")
@@ -241,7 +254,6 @@ func renderPage(_ js.Value, args []js.Value) (any, error) {
 		if estErr != nil {
 			return nil, estErr
 		}
-		log.Printf("pdfwasm: renderPage estimate id=%d page=%d pixels=%d", args[0].Int(), pageIndex, estimatedPixels)
 		if estimatedPixels > maxPagePixels {
 			return nil, fmt.Errorf("estimated page size %d pixels exceeds maxPagePixels %d", estimatedPixels, maxPagePixels)
 		}
@@ -254,29 +266,62 @@ func renderPage(_ js.Value, args []js.Value) (any, error) {
 	}
 	defer cancel()
 
-	img, err := entry.renderer.RenderPage(ctx, page, pdf.RenderOptions{
+	renderOpts := pdf.RenderOptions{
 		DPI:               dpi,
 		Scale:             scale,
 		EnableCache:       enableCache,
 		ImageSamplingMode: imageSamplingMode,
-	})
-	if err != nil {
-		return nil, err
-	}
-	renderElapsed := time.Since(startedAt)
-
-	bounds := img.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-	if maxPagePixels > 0 && int64(width)*int64(height) > maxPagePixels {
-		return nil, fmt.Errorf("rendered page size %d pixels exceeds maxPagePixels %d", int64(width)*int64(height), maxPagePixels)
 	}
 
-	copyStartedAt := time.Now()
-	pixels := imageToRGBABytes(img)
-	data := js.Global().Get("Uint8ClampedArray").New(len(pixels))
-	js.CopyBytesToJS(data, pixels)
-	log.Printf("pdfwasm: renderPage done id=%d page=%d size=%dx%d rgbaBytes=%d render=%s copy=%s total=%s", args[0].Int(), pageIndex, width, height, len(pixels), renderElapsed, time.Since(copyStartedAt), time.Since(startedAt))
+	var width, height int
+	var data js.Value
+	var renderElapsed time.Duration
+	var copyStartedAt time.Time
+
+	if !enableCache {
+		// Direct RGBA path avoids allocating an intermediate 8+ MB *image.RGBA per page.
+		entry.scratchMu.Lock()
+		pix, w, h, renderErr := entry.renderer.RenderPageRGBA(ctx, page, renderOpts, entry.rgbaScratch)
+		if renderErr != nil {
+			entry.scratchMu.Unlock()
+			return nil, renderErr
+		}
+		if cap(pix) <= maxRetainedWASMRGBABytes {
+			entry.rgbaScratch = pix
+		} else {
+			entry.rgbaScratch = nil
+		}
+		renderElapsed = time.Since(startedAt)
+		width, height = w, h
+		if maxPagePixels > 0 && int64(width)*int64(height) > maxPagePixels {
+			entry.scratchMu.Unlock()
+			return nil, fmt.Errorf("rendered page size %d pixels exceeds maxPagePixels %d", int64(width)*int64(height), maxPagePixels)
+		}
+		copyStartedAt = time.Now()
+		data = js.Global().Get("Uint8ClampedArray").New(len(pix))
+		js.CopyBytesToJS(data, pix)
+		entry.scratchMu.Unlock()
+	} else {
+		img, renderErr := entry.renderer.RenderPage(ctx, page, renderOpts)
+		if renderErr != nil {
+			return nil, renderErr
+		}
+		renderElapsed = time.Since(startedAt)
+		bounds := img.Bounds()
+		width = bounds.Dx()
+		height = bounds.Dy()
+		if maxPagePixels > 0 && int64(width)*int64(height) > maxPagePixels {
+			return nil, fmt.Errorf("rendered page size %d pixels exceeds maxPagePixels %d", int64(width)*int64(height), maxPagePixels)
+		}
+		copyStartedAt = time.Now()
+		pixels := imageToRGBABytes(img)
+		data = js.Global().Get("Uint8ClampedArray").New(len(pixels))
+		js.CopyBytesToJS(data, pixels)
+	}
+
+	if debugLog {
+		log.Printf("pdfwasm: renderPage done id=%d page=%d size=%dx%d render=%s copy=%s total=%s", args[0].Int(), pageIndex, width, height, renderElapsed, time.Since(copyStartedAt), time.Since(startedAt))
+	}
 
 	return map[string]any{
 		"pageIndex": pageIndex,

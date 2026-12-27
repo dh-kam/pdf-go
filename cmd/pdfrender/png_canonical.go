@@ -10,6 +10,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"compress/zlib"
 	"encoding/binary"
 	"fmt"
@@ -17,7 +19,107 @@ import (
 	"hash/crc32"
 	"image"
 	"io"
+	"sync"
 )
+
+const (
+	pngStreamBufSize     = 64 << 10
+	maxPooledPNGRowBytes = 128 << 10 // Cap pooled filter scratch rows at 128 KB
+)
+
+var (
+	pngBufioWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(io.Discard, pngStreamBufSize) },
+	}
+	pngZlibBestPool  sync.Pool
+	pngZlibSpeedPool sync.Pool
+	pngFilterBufPool sync.Pool
+)
+
+type pngFilterScratch struct {
+	prev      []byte
+	curr      []byte
+	upZeroRow []byte
+	cands     [5][]byte
+}
+
+func acquirePNGFilterScratch(rowLen int) *pngFilterScratch {
+	var s *pngFilterScratch
+	if v := pngFilterBufPool.Get(); v != nil {
+		s = v.(*pngFilterScratch)
+	} else {
+		s = &pngFilterScratch{}
+	}
+	if cap(s.prev) < rowLen {
+		s.prev = make([]byte, rowLen)
+	} else {
+		s.prev = s.prev[:rowLen]
+		clear(s.prev)
+	}
+	if cap(s.curr) < rowLen {
+		s.curr = make([]byte, rowLen)
+	} else {
+		s.curr = s.curr[:rowLen]
+	}
+	if cap(s.upZeroRow) < rowLen+1 {
+		s.upZeroRow = make([]byte, rowLen+1)
+		s.upZeroRow[0] = 2 // PNG filter type Up, all delta bytes zero
+	} else {
+		s.upZeroRow = s.upZeroRow[:rowLen+1]
+		s.upZeroRow[0] = 2
+	}
+	for i := range s.cands {
+		if cap(s.cands[i]) < rowLen+1 {
+			s.cands[i] = make([]byte, rowLen+1)
+		} else {
+			s.cands[i] = s.cands[i][:rowLen+1]
+		}
+		s.cands[i][0] = byte(i)
+	}
+	return s
+}
+
+func releasePNGFilterScratch(s *pngFilterScratch) {
+	if s == nil || cap(s.prev) > maxPooledPNGRowBytes {
+		return
+	}
+	pngFilterBufPool.Put(s)
+}
+
+func acquireZlibWriter(w io.Writer, level int) (*zlib.Writer, error) {
+	var pool *sync.Pool
+	switch level {
+	case zlib.BestCompression:
+		pool = &pngZlibBestPool
+	case zlib.BestSpeed:
+		pool = &pngZlibSpeedPool
+	}
+	if pool != nil {
+		if v := pool.Get(); v != nil {
+			zw := v.(*zlib.Writer)
+			zw.Reset(w)
+			return zw, nil
+		}
+	}
+	return zlib.NewWriterLevel(w, level)
+}
+
+func releaseZlibWriter(zw *zlib.Writer, level int) {
+	if zw == nil {
+		return
+	}
+	var pool *sync.Pool
+	switch level {
+	case zlib.BestCompression:
+		pool = &pngZlibBestPool
+	case zlib.BestSpeed:
+		pool = &pngZlibSpeedPool
+	default:
+		return
+	}
+	zw.Reset(io.Discard)
+	pool.Put(zw)
+}
 
 func encodePNGCanonicalWithCompression(w io.Writer, img image.Image, compressionLevel int) error {
 	bounds := img.Bounds()
@@ -145,10 +247,10 @@ func writeChunk(w io.Writer, ctype string, data []byte) error {
 	if len(ctype) != 4 {
 		return fmt.Errorf("chunk type %q must be 4 bytes", ctype)
 	}
-	hdr := make([]byte, 8)
+	var hdr [8]byte
 	binary.BigEndian.PutUint32(hdr[0:4], uint32(len(data)))
 	copy(hdr[4:8], ctype)
-	if _, err := w.Write(hdr); err != nil {
+	if _, err := w.Write(hdr[:]); err != nil {
 		return err
 	}
 	if len(data) > 0 {
@@ -156,12 +258,13 @@ func writeChunk(w io.Writer, ctype string, data []byte) error {
 			return err
 		}
 	}
-	crc := crc32.NewIEEE()
-	_, _ = crc.Write([]byte(ctype))
-	_, _ = crc.Write(data)
-	tail := make([]byte, 4)
-	binary.BigEndian.PutUint32(tail, crc.Sum32())
-	_, err := w.Write(tail)
+	sum := crc32.Update(0, crc32.IEEETable, hdr[4:8])
+	if len(data) > 0 {
+		sum = crc32.Update(sum, crc32.IEEETable, data)
+	}
+	var tail [4]byte
+	binary.BigEndian.PutUint32(tail[:], sum)
+	_, err := w.Write(tail[:])
 	return err
 }
 
@@ -238,27 +341,41 @@ func writeFilteredRGB8Scanlines(w io.Writer, src rgb8ScanlineSource, width, heig
 	bounds := src.Bounds()
 	const bpp = 3
 	rowLen := width * bpp
-	prev := make([]byte, rowLen)
-	curr := make([]byte, rowLen)
-
-	var cands [5][]byte
-	for i := range cands {
-		cands[i] = make([]byte, rowLen+1)
-		cands[i][0] = byte(i)
-	}
+	scratch := acquirePNGFilterScratch(rowLen)
+	defer releasePNGFilterScratch(scratch)
+	prev := scratch.prev
+	curr := scratch.curr
+	cands := &scratch.cands
 
 	for y := 0; y < height; y++ {
 		if !src.RGB8Scanline(bounds.Min.Y+y, curr) {
 			return fmt.Errorf("read RGB8 scanline %d", bounds.Min.Y+y)
 		}
 
+		// Identical non-black consecutive row fast path:
+		// If curr == prev and the first pixel is non-zero, filters 0 (None) and
+		// 1 (Sub) both have sum >= 1 while filter 2 (Up) produces all-zero deltas
+		// (sum == 0), which cannot be beaten under strict '<' tie-breaking.
+		if rowLen >= bpp && (curr[0]|curr[1]|curr[2]) != 0 && bytes.Equal(curr, prev) {
+			if _, err := w.Write(scratch.upZeroRow); err != nil {
+				return err
+			}
+			prev, curr = curr, prev
+			continue
+		}
+
 		bestF := 0
 		bestSum := filterRowAndAbsSum(0, curr, prev, bpp, cands[0][1:], 1<<62)
-		for f := 1; f < 5; f++ {
-			s := filterRowAndAbsSum(f, curr, prev, bpp, cands[f][1:], bestSum)
-			if s < bestSum {
-				bestSum = s
-				bestF = f
+		if bestSum > 0 {
+			for f := 1; f < 5; f++ {
+				s := filterRowAndAbsSum(f, curr, prev, bpp, cands[f][1:], bestSum)
+				if s < bestSum {
+					bestSum = s
+					bestF = f
+					if bestSum == 0 {
+						break
+					}
+				}
 			}
 		}
 		if _, err := w.Write(cands[bestF]); err != nil {
@@ -318,7 +435,9 @@ func writeUnfilteredScanlines(w io.Writer, img image.Image, width, height int) e
 func writeUnfilteredRGB8Scanlines(w io.Writer, src rgb8ScanlineSource, width, height int) error {
 	bounds := src.Bounds()
 	rowLen := width * 3
-	out := make([]byte, rowLen+1)
+	scratch := acquirePNGFilterScratch(rowLen)
+	defer releasePNGFilterScratch(scratch)
+	out := scratch.cands[0]
 	out[0] = 0
 	for y := 0; y < height; y++ {
 		if !src.RGB8Scanline(bounds.Min.Y+y, out[1:]) {
@@ -546,36 +665,56 @@ func writeIDATChunkStreamingWith(w writeSeeker, level int, writePayload func(io.
 		return err
 	}
 
+	// Buffer writes inside the streaming IDAT path while keeping w as the
+	// underlying io.WriteSeeker. Always Flush() before Seek() to patch length.
+	bw := pngBufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	defer func() {
+		bw.Reset(io.Discard)
+		pngBufioWriterPool.Put(bw)
+	}()
+
 	var hdr [8]byte
 	copy(hdr[4:8], "IDAT")
-	if _, err := w.Write(hdr[:]); err != nil {
+	if _, err := bw.Write(hdr[:]); err != nil {
 		return err
 	}
 
 	crc := crc32.NewIEEE()
 	_, _ = crc.Write([]byte("IDAT"))
-	cw := &idatChunkDataWriter{w: w, crc: crc}
-	var zw io.WriteCloser
+	cw := &idatChunkDataWriter{w: bw, crc: crc}
 	if level == zlib.NoCompression {
-		zw = newZlibStoredWriter(cw)
+		zw := newZlibStoredWriter(cw)
+		if err := writePayload(zw); err != nil {
+			_ = zw.Close()
+			return err
+		}
+		if err := zw.Close(); err != nil {
+			return err
+		}
 	} else {
-		var err error
-		zw, err = zlib.NewWriterLevel(cw, level)
+		zw, err := acquireZlibWriter(cw, level)
 		if err != nil {
 			return err
 		}
-	}
-	if err := writePayload(zw); err != nil {
-		_ = zw.Close()
-		return err
-	}
-	if err := zw.Close(); err != nil {
-		return err
+		if err := writePayload(zw); err != nil {
+			_ = zw.Close()
+			releaseZlibWriter(zw, level)
+			return err
+		}
+		closeErr := zw.Close()
+		releaseZlibWriter(zw, level)
+		if closeErr != nil {
+			return closeErr
+		}
 	}
 
 	var tail [4]byte
 	binary.BigEndian.PutUint32(tail[:], crc.Sum32())
-	if _, err := w.Write(tail[:]); err != nil {
+	if _, err := bw.Write(tail[:]); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
 		return err
 	}
 

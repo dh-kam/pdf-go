@@ -17,14 +17,14 @@ func (e *Evaluator) applyFontMetricsFromDict(dict *entity.Dict, font entity.Font
 }
 
 func (e *Evaluator) applySimpleFontWidthsFromDict(dict *entity.Dict, font entity.Font) entity.Font {
-	widthsObj := dict.Get(entity.Name("Widths"))
+	widthsObj := dict.Get(pdfNameWidths)
 	widthsArray, ok := widthsObj.(*entity.Array)
 	if !ok || widthsArray.Len() == 0 {
 		return nil
 	}
 
-	firstChar, hasFirst := objectInt(dict.Get(entity.Name("FirstChar")))
-	lastChar, hasLast := objectInt(dict.Get(entity.Name("LastChar")))
+	firstChar, hasFirst := objectInt(dict.Get(pdfNameFirstChar))
+	lastChar, hasLast := objectInt(dict.Get(pdfNameLastChar))
 	if !hasFirst || !hasLast {
 		return nil
 	}
@@ -43,8 +43,12 @@ func (e *Evaluator) applySimpleFontWidthsFromDict(dict *entity.Dict, font entity
 	}
 	widthScale := upem / 1000.0
 
-	codeWidths := map[uint32]float64{}
-	widthsByCode := map[uint32]float64{}
+	hint := widthsArray.Len()
+	if span := lastChar - firstChar + 1; span < hint {
+		hint = span
+	}
+	codeWidths := make(map[uint32]float64, hint)
+	widthsByCode := make(map[uint32]float64, hint)
 	for i := 0; i < widthsArray.Len(); i++ {
 		width, ok := objectFloat(widthsArray.Get(i))
 		if !ok {
@@ -70,9 +74,9 @@ func (e *Evaluator) applySimpleFontWidthsFromDict(dict *entity.Dict, font entity
 	}
 
 	defaultWidth := 500.0
-	if dwObj, ok := dict.Get(entity.Name("DW")).(*entity.Integer); ok {
+	if dwObj, ok := dict.Get(pdfNameDW).(*entity.Integer); ok {
 		defaultWidth = float64(dwObj.Value())
-	} else if dwObj, ok := dict.Get(entity.Name("DW")).(*entity.Real); ok {
+	} else if dwObj, ok := dict.Get(pdfNameDW).(*entity.Real); ok {
 		defaultWidth = dwObj.Value()
 	}
 
@@ -85,7 +89,7 @@ func (e *Evaluator) applySimpleFontWidthsFromDict(dict *entity.Dict, font entity
 }
 
 func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Font) entity.Font {
-	widthsObj := dict.Get(entity.Name("W"))
+	widthsObj := dict.Get(pdfNameW)
 	widthsArray, ok := widthsObj.(*entity.Array)
 
 	// CIDFont /W widths are PDF text-space widths in 1/1000 em. The rest of
@@ -98,10 +102,10 @@ func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Fo
 	widthScale := upem / 1000.0
 	defaultWidth := 1000.0 * widthScale
 	hasDefaultWidth := false
-	if dwObj, ok := dict.Get(entity.Name("DW")).(*entity.Integer); ok {
+	if dwObj, ok := dict.Get(pdfNameDW).(*entity.Integer); ok {
 		defaultWidth = float64(dwObj.Value()) * widthScale
 		hasDefaultWidth = true
-	} else if dwObj, ok := dict.Get(entity.Name("DW")).(*entity.Real); ok {
+	} else if dwObj, ok := dict.Get(pdfNameDW).(*entity.Real); ok {
 		defaultWidth = dwObj.Value() * widthScale
 		hasDefaultWidth = true
 	}
@@ -116,8 +120,8 @@ func (e *Evaluator) applyCIDFontWidthsFromDict(dict *entity.Dict, font entity.Fo
 		return nil
 	}
 
-	codeWidths := map[uint32]float64{}
-	widthsByCode := map[uint32]float64{}
+	codeWidths := make(map[uint32]float64, widthsArray.Len())
+	widthsByCode := make(map[uint32]float64, widthsArray.Len())
 	for i := 0; i < widthsArray.Len(); {
 		firstCID, ok := objectInt(widthsArray.Get(i))
 		if !ok {

@@ -31,6 +31,10 @@ type Font struct {
 	data             []byte
 	ftFaceOnce       sync.Once
 	ftFace           *freetype.FaceHandle
+	ftBBoxOnce       sync.Once
+	ftBBox           [4]float64
+	ftBBoxUnits      uint16
+	ftBBoxOK         bool
 }
 
 // Header represents the CFF header.

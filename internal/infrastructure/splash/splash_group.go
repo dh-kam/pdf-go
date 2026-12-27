@@ -29,6 +29,7 @@ type groupState struct {
 	savedAaBuf        []byte
 	groupAaBuf        []byte
 	savedClip         any
+	savedClipShared   bool
 	groupClip         any
 	savedAlpha0       *Bitmap
 	savedAlpha0X      int
@@ -38,6 +39,7 @@ type groupState struct {
 	savedStrokeAlpha  float64
 	savedFillAlpha    float64
 	savedBlendFunc    BlendFunc
+	savedBlendKind    uint8
 	// savedSoftMask captures the parent's soft mask at BeginTransparencyGroup
 	// time. Poppler renders each group in a fresh child Splash (whose state has
 	// no soft mask) and composites via Splash::composite, whose pipe applies
@@ -80,9 +82,11 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 		// Poppler Splash::blitTransparent copies backdrop color but clears the
 		// group shape, then setInNonIsolatedGroup keeps the original backdrop
 		// alpha available to pipeRun via alpha0Ptr.
+		parent.materializeDeferredPaperData()
 		copy(gb.data, parent.data)
 	} else {
 		// Non-isolated: copy parent backdrop in (color + alpha).
+		parent.materializeDeferredPaperData()
 		copy(gb.data, parent.data)
 		if gb.alpha != nil && parent.alpha != nil {
 			copy(gb.alpha, parent.alpha)
@@ -109,6 +113,7 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 		savedBitmap:               parent,
 		savedAaBuf:                s.aaBuf,
 		savedClip:                 s.state.clip,
+		savedClipShared:           s.state.clipShared,
 		savedAlpha0:               s.nonIsoAlpha0,
 		savedAlpha0X:              s.nonIsoAlpha0X,
 		savedAlpha0Y:              s.nonIsoAlpha0Y,
@@ -120,6 +125,7 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 		savedPatternFillAlpha:     s.state.patternFillAlpha,
 		savedMultiplyPatternAlpha: s.state.multiplyPatternAlpha,
 		savedBlendFunc:            s.state.blendFunc,
+		savedBlendKind:            s.state.blendKind,
 		savedSoftMask:             s.captureSoftMaskState(),
 	}
 	s.groupStack = append(s.groupStack, gs)
@@ -153,6 +159,7 @@ func (s *Splash) BeginTransparencyGroup(bbox [4]float64, isolated, knockout bool
 	groupClip := xpath.NewClip(cb[0], cb[1], cb[2]-1, cb[3]-1, s.vectorAA)
 	gs.groupClip = groupClip
 	s.state.clip = groupClip
+	s.state.clipShared = false
 	// SplashState defaults strokeAdjust to false and SplashOutputDev does not
 	// copy the page-level setting into the group renderer.
 	s.state.strokeAdjust = false
@@ -181,6 +188,7 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 	useAlpha0 := !isolated && usePopplerNonIsolatedAlpha0()
 	gb := acquireTransientGroupBitmap(w, h, parent.mode, true, isolated, isolated || useAlpha0)
 	if !isolated {
+		parent.materializeDeferredPaperData()
 		copyBitmapRect(parent, gb, tx, ty, 0, 0, w, h, !useAlpha0)
 	}
 
@@ -208,6 +216,7 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 		savedBitmap:               parent,
 		savedAaBuf:                s.aaBuf,
 		savedClip:                 s.state.clip,
+		savedClipShared:           s.state.clipShared,
 		savedAlpha0:               s.nonIsoAlpha0,
 		savedAlpha0X:              s.nonIsoAlpha0X,
 		savedAlpha0Y:              s.nonIsoAlpha0Y,
@@ -219,6 +228,7 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 		savedPatternFillAlpha:     s.state.patternFillAlpha,
 		savedMultiplyPatternAlpha: s.state.multiplyPatternAlpha,
 		savedBlendFunc:            s.state.blendFunc,
+		savedBlendKind:            s.state.blendKind,
 		savedSoftMask:             s.captureSoftMaskState(),
 	}
 	s.groupStack = append(s.groupStack, gs)
@@ -247,6 +257,7 @@ func (s *Splash) BeginCroppedTransparencyGroup(bbox [4]float64, isolated, knocko
 	groupClip := xpath.NewClip(0, 0, w-1, h-1, s.vectorAA)
 	gs.groupClip = groupClip
 	s.state.clip = groupClip
+	s.state.clipShared = false
 	s.state.strokeAdjust = false
 	return tx, ty, nil
 }
@@ -576,6 +587,7 @@ func (s *Splash) restoreTransparencyGroupState(top *groupState, clip any) {
 	s.aaBuf = top.savedAaBuf
 	s.state.strokeAdjust = top.savedStrokeAdjust
 	s.state.clip = clip
+	s.state.clipShared = top.savedClipShared
 	s.nonIsoAlpha0 = top.savedAlpha0
 	s.nonIsoAlpha0X = top.savedAlpha0X
 	s.nonIsoAlpha0Y = top.savedAlpha0Y
@@ -603,6 +615,7 @@ func (s *Splash) restoreTransparencyGroupState(top *groupState, clip any) {
 	// (or the group reset itself) mutates s.state.blendFunc; restore it so
 	// PaintTransparencyGroup reads the true parent blend.
 	s.state.blendFunc = top.savedBlendFunc
+	s.state.blendKind = top.savedBlendKind
 	// Restore the parent's soft mask. Poppler's Gfx::drawForm restores the parent
 	// GfxState before paintTransparencyGroup, and Splash::composite applies
 	// state->softMask through its pipe (Splash.cc:475), so the soft mask active at
@@ -1165,6 +1178,7 @@ func cloneBitmapForKnockoutShape(src *Bitmap) *Bitmap {
 	if src == nil || src.width <= 0 || src.height <= 0 {
 		return nil
 	}
+	src.materializeDeferredPaperData()
 	hasAlpha := src.alpha != nil
 	cp := acquireTransientGroupBitmap(src.width, src.height, src.mode, hasAlpha, false, false)
 	copy(cp.data, src.data)
@@ -1178,6 +1192,7 @@ func releaseTransientGroupBitmap(b *Bitmap) {
 	if b == nil {
 		return
 	}
+	b.deferredPaperData = false
 	if b.data != nil {
 		releaseGroupBuf(b.data)
 		b.data = nil

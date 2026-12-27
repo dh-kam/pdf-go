@@ -627,6 +627,22 @@ func (r *Renderer) RenderPage(ctx context.Context, page *Page, options RenderOpt
 	return r.renderer.RenderPage(ctx, page.page, opts)
 }
 
+// RenderPageRGBA renders a single page directly into dst as tightly packed
+// RGBA8 bytes (width*height*4), reusing dst's capacity when large enough.
+func (r *Renderer) RenderPageRGBA(ctx context.Context, page *Page, options RenderOptions, dst []byte) ([]byte, int, int, error) {
+	opts := toDomainRenderOptions(options)
+
+	return r.renderer.RenderPageRGBA(ctx, page.page, opts, dst)
+}
+
+// RenderPageRGB8 renders a single page directly into dst as tightly packed
+// RGB8 bytes (width*height*3), reusing dst's capacity when large enough.
+func (r *Renderer) RenderPageRGB8(ctx context.Context, page *Page, options RenderOptions, dst []byte) ([]byte, int, int, error) {
+	opts := toDomainRenderOptions(options)
+
+	return r.renderer.RenderPageRGB8(ctx, page.page, opts, dst)
+}
+
 // RenderResult represents a rendered page result.
 type RenderResult struct {
 	Image   image.Image

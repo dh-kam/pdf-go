@@ -85,10 +85,15 @@ func (cs *CalGray) ConvertToRGBA(values []float64) color.RGBA {
 
 // CalRGB represents a calibrated RGB color space
 type CalRGB struct {
-	whitePoint [3]float64 // XW, YW, ZW
-	blackPoint [3]float64 // XB, YB, ZB
-	gamma      [3]float64 // GR, GG, GB
-	matrix     [9]float64 // 3x3 matrix for RGB to XYZ conversion
+	whitePoint   [3]float64 // XW, YW, ZW
+	blackPoint   [3]float64 // XB, YB, ZB
+	gamma        [3]float64 // GR, GG, GB
+	matrix       [9]float64 // 3x3 matrix for RGB to XYZ conversion
+	isD65        bool
+	refRho       float64
+	refGamma     float64
+	refBeta      float64
+	gammaByteLUT [3][256]float64
 }
 
 // Bradford chromatic adaptation matrices
@@ -140,12 +145,32 @@ func NewCalRGB(whitePoint, blackPoint, gamma [3]float64, matrix [9]float64) (*Ca
 		matrix = [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1}
 	}
 
-	return &CalRGB{
+	const (
+		d65X = 0.9505
+		d65Y = 1.0
+		d65Z = 1.0890
+	)
+	cs := &CalRGB{
 		whitePoint: whitePoint,
 		blackPoint: blackPoint,
 		gamma:      gamma,
 		matrix:     matrix,
-	}, nil
+		isD65:      whitePoint[0] == d65X && whitePoint[1] == d65Y && whitePoint[2] == d65Z,
+		refRho:     0.8951000*whitePoint[0] + 0.2664000*whitePoint[1] - 0.1614000*whitePoint[2],
+		refGamma:   -0.7502000*whitePoint[0] + 1.7135000*whitePoint[1] + 0.0367000*whitePoint[2],
+		refBeta:    0.0389000*whitePoint[0] - 0.0685000*whitePoint[1] + 1.0296000*whitePoint[2],
+	}
+	for i := 0; i < 256; i++ {
+		v := popplerDblToColToDbl(float64(i) / 255.0)
+		for ch := 0; ch < 3; ch++ {
+			if v == 1 {
+				cs.gammaByteLUT[ch][i] = 1
+			} else {
+				cs.gammaByteLUT[ch][i] = math.Pow(v, gamma[ch])
+			}
+		}
+	}
+	return cs, nil
 }
 
 // Type returns ColorSpaceCalRGB
@@ -169,27 +194,37 @@ func (cs *CalRGB) ConvertToRGBA(values []float64) color.RGBA {
 		return color.RGBA{0, 0, 0, 255}
 	}
 
-	// Poppler stores color components as fixed-point GfxColorComp values.
-	A := popplerDblToColToDbl(values[0])
-	B := popplerDblToColToDbl(values[1])
-	C := popplerDblToColToDbl(values[2])
-
-	// Apply gamma correction
+	// Apply gamma correction, using exact precomputed LUT for 8-bit sample inputs.
 	var AGR, BGG, CGB float64
-	if A == 1 {
-		AGR = 1
+	if bi := int(values[0]*255.0 + 0.5); bi >= 0 && bi <= 255 && values[0] == float64(bi)/255.0 {
+		AGR = cs.gammaByteLUT[0][bi]
 	} else {
-		AGR = math.Pow(A, cs.gamma[0])
+		A := popplerDblToColToDbl(values[0])
+		if A == 1 {
+			AGR = 1
+		} else {
+			AGR = math.Pow(A, cs.gamma[0])
+		}
 	}
-	if B == 1 {
-		BGG = 1
+	if bi := int(values[1]*255.0 + 0.5); bi >= 0 && bi <= 255 && values[1] == float64(bi)/255.0 {
+		BGG = cs.gammaByteLUT[1][bi]
 	} else {
-		BGG = math.Pow(B, cs.gamma[1])
+		B := popplerDblToColToDbl(values[1])
+		if B == 1 {
+			BGG = 1
+		} else {
+			BGG = math.Pow(B, cs.gamma[1])
+		}
 	}
-	if C == 1 {
-		CGB = 1
+	if bi := int(values[2]*255.0 + 0.5); bi >= 0 && bi <= 255 && values[2] == float64(bi)/255.0 {
+		CGB = cs.gammaByteLUT[2][bi]
 	} else {
-		CGB = math.Pow(C, cs.gamma[2])
+		C := popplerDblToColToDbl(values[2])
+		if C == 1 {
+			CGB = 1
+		} else {
+			CGB = math.Pow(C, cs.gamma[2])
+		}
 	}
 
 	// Poppler applies the CalRGB Matrix in PDF column order.
@@ -197,7 +232,19 @@ func (cs *CalRGB) ConvertToRGBA(values []float64) color.RGBA {
 	Y := cs.matrix[1]*AGR + cs.matrix[4]*BGG + cs.matrix[7]*CGB
 	Z := cs.matrix[2]*AGR + cs.matrix[5]*BGG + cs.matrix[8]*CGB
 
-	XYZD65 := bradfordTransformToD65([3]float64{X, Y, Z}, cs.whitePoint)
+	var XYZD65 [3]float64
+	if cs.isD65 {
+		XYZD65 = [3]float64{X, Y, Z}
+	} else {
+		rho := (0.8951000*X + 0.2664000*Y - 0.1614000*Z) / cs.refRho
+		gamma := (-0.7502000*X + 1.7135000*Y + 0.0367000*Z) / cs.refGamma
+		beta := (0.0389000*X - 0.0685000*Y + 1.0296000*Z) / cs.refBeta
+		XYZD65 = [3]float64{
+			0.92918329*rho - 0.15299782*gamma + 0.17428453*beta,
+			0.40698452*rho + 0.53931108*gamma + 0.05370440*beta,
+			-0.00802913*rho + 0.04166125*gamma + 1.05519788*beta,
+		}
+	}
 
 	// Convert XYZ to sRGB
 	SRGB := matrixProduct(srgbD65XYZToRGBMatrix, XYZD65)

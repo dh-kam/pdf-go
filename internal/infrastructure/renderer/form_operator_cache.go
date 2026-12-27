@@ -27,6 +27,15 @@ type formOperatorCacheStats struct {
 	Sets   int64
 }
 
+type cachedFormOperatorSlice struct {
+	ops  []domainrenderer.Operator
+	size int64
+}
+
+func (s cachedFormOperatorSlice) CacheSizeBytes() int64 {
+	return s.size
+}
+
 func newFormOperatorCache(maxSize int, ttl time.Duration) *formOperatorCache {
 	if maxSize <= 0 {
 		maxSize = 32
@@ -38,6 +47,7 @@ func newFormOperatorCache(maxSize int, ttl time.Duration) *formOperatorCache {
 	return &formOperatorCache{
 		cache: cache.NewLRUCache(domaincache.CacheConfig{
 			MaxSize:         maxSize,
+			MaxBytes:        32 << 20, // 32 MiB byte cap prevents huge Form XObject graphs from bloating RSS
 			TTL:             ttl,
 			CleanupInterval: -1, // Lazy expiration avoids leaking background cleanup tickers.
 		}),
@@ -66,14 +76,37 @@ func (c *formOperatorCache) Get(xobj *entity.Stream) ([]domainrenderer.Operator,
 		return nil, false
 	}
 
-	ops, ok := value.([]domainrenderer.Operator)
+	entry, ok := value.(cachedFormOperatorSlice)
 	if !ok {
 		c.misses.Add(1)
 		return nil, false
 	}
 
 	c.hits.Add(1)
-	return append([]domainrenderer.Operator(nil), ops...), true
+	return append([]domainrenderer.Operator(nil), entry.ops...), true
+}
+
+// GetReadOnly retrieves cached operators without allocating a copy. Callers
+// must treat the returned slice and its elements as immutable.
+func (c *formOperatorCache) GetReadOnly(xobj *entity.Stream) ([]domainrenderer.Operator, bool) {
+	if c == nil || xobj == nil {
+		return nil, false
+	}
+
+	value, ok := c.cache.Get(context.Background(), formOperatorCacheKey(xobj))
+	if !ok {
+		c.misses.Add(1)
+		return nil, false
+	}
+
+	entry, ok := value.(cachedFormOperatorSlice)
+	if !ok {
+		c.misses.Add(1)
+		return nil, false
+	}
+
+	c.hits.Add(1)
+	return entry.ops, true
 }
 
 // Set sets the target value.
@@ -83,7 +116,12 @@ func (c *formOperatorCache) Set(xobj *entity.Stream, ops []domainrenderer.Operat
 	}
 
 	copied := append([]domainrenderer.Operator(nil), ops...)
-	if err := c.cache.Set(context.Background(), formOperatorCacheKey(xobj), copied); err != nil {
+	copied = copied[:len(copied):len(copied)]
+	entry := cachedFormOperatorSlice{
+		ops:  copied,
+		size: domainrenderer.EstimateFormOperatorsBytes(copied),
+	}
+	if err := c.cache.Set(context.Background(), formOperatorCacheKey(xobj), entry); err != nil {
 		return
 	}
 	c.sets.Add(1)

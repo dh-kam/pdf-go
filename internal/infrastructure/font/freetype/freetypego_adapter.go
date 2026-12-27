@@ -10,36 +10,47 @@ import (
 
 	ftapi "github.com/dh-kam/freetype-go/api"
 	ftcore "github.com/dh-kam/freetype-go/core"
-	fthelper "github.com/dh-kam/freetype-go/helper"
 	ftraster "github.com/dh-kam/freetype-go/raster"
 	ftsfnt "github.com/dh-kam/freetype-go/sfnt"
 	fttype1 "github.com/dh-kam/freetype-go/type1"
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
 
+var (
+	freeTypeGoAdapterEnabledFlag = func() bool {
+		switch os.Getenv("PDF_FREETYPE_GO") {
+		case "0", "false", "FALSE", "no", "NO", "off", "OFF":
+			return false
+		case "1", "true", "TRUE", "yes", "YES", "on", "ON":
+			return true
+		default:
+			return true
+		}
+	}()
+	freeTypeGoType1AdapterEnabledFlag = func() bool {
+		switch os.Getenv("PDF_FREETYPE_GO_TYPE1") {
+		case "0", "false", "FALSE", "no", "NO", "off", "OFF":
+			return false
+		case "1", "true", "TRUE", "yes", "YES", "on", "ON":
+			return true
+		default:
+			return true
+		}
+	}()
+)
+
 func useFreeTypeGoAdapter() bool {
-	switch os.Getenv("PDF_FREETYPE_GO") {
-	case "0", "false", "FALSE", "no", "NO", "off", "OFF":
-		return false
-	case "1", "true", "TRUE", "yes", "YES", "on", "ON":
-		return true
-	default:
-		return true
-	}
+	return freeTypeGoAdapterEnabledFlag
 }
 
 func useFreeTypeGoType1Adapter() bool {
-	switch os.Getenv("PDF_FREETYPE_GO_TYPE1") {
-	case "0", "false", "FALSE", "no", "NO", "off", "OFF":
-		return false
-	case "1", "true", "TRUE", "yes", "YES", "on", "ON":
-		return true
-	default:
-		return true
-	}
+	return freeTypeGoType1AdapterEnabledFlag
 }
 
-const maxCachedFreeTypeGoGlyphBitmaps = 4096
+const (
+	glyphBitmapCacheShardCount     = 32
+	glyphBitmapCacheShardMaxActive = 256 // 32 * 256 = 8,192 active entries (2-gen = up to 16,384)
+)
 
 type freeTypeGoGlyphBitmapCacheKey struct {
 	faceKey    freeTypeGoFaceCacheKey
@@ -61,10 +72,62 @@ type freeTypeGoGlyphBitmapEntry struct {
 	top  int
 }
 
-var (
-	freeTypeGoGlyphBitmapCacheMu sync.RWMutex
-	freeTypeGoGlyphBitmapCache   = make(map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry, maxCachedFreeTypeGoGlyphBitmaps)
-)
+type glyphBitmapCacheShard struct {
+	mu   sync.RWMutex
+	cur  map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry
+	prev map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry
+}
+
+var freeTypeGoGlyphBitmapShards [glyphBitmapCacheShardCount]glyphBitmapCacheShard
+
+func glyphBitmapShardFor(key freeTypeGoGlyphBitmapCacheKey) *glyphBitmapCacheShard {
+	h := key.faceKey.hash ^ uint64(key.glyphIndex)*0x9e3779b97f4a7c15 ^ uint64(uint32(key.sizePx))*0xbf58476d1ce4e5b9 ^ uint64(uint32(key.phaseX26))
+	return &freeTypeGoGlyphBitmapShards[h&(glyphBitmapCacheShardCount-1)]
+}
+
+func lookupFreeTypeGoGlyphBitmap(key freeTypeGoGlyphBitmapCacheKey) (freeTypeGoGlyphBitmapEntry, bool) {
+	shard := glyphBitmapShardFor(key)
+	shard.mu.RLock()
+	if shard.cur != nil {
+		if entry, ok := shard.cur[key]; ok {
+			shard.mu.RUnlock()
+			return entry, true
+		}
+	}
+	if shard.prev != nil {
+		if entry, ok := shard.prev[key]; ok {
+			shard.mu.RUnlock()
+			// Promote hot entry from previous generation into active generation.
+			shard.mu.Lock()
+			if shard.cur == nil {
+				shard.cur = make(map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry, glyphBitmapCacheShardMaxActive)
+			}
+			if len(shard.cur) >= glyphBitmapCacheShardMaxActive {
+				shard.prev = shard.cur
+				shard.cur = make(map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry, glyphBitmapCacheShardMaxActive)
+			}
+			shard.cur[key] = entry
+			shard.mu.Unlock()
+			return entry, true
+		}
+	}
+	shard.mu.RUnlock()
+	return freeTypeGoGlyphBitmapEntry{}, false
+}
+
+func storeFreeTypeGoGlyphBitmap(key freeTypeGoGlyphBitmapCacheKey, entry freeTypeGoGlyphBitmapEntry) {
+	shard := glyphBitmapShardFor(key)
+	shard.mu.Lock()
+	if shard.cur == nil {
+		shard.cur = make(map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry, glyphBitmapCacheShardMaxActive)
+	}
+	if len(shard.cur) >= glyphBitmapCacheShardMaxActive {
+		shard.prev = shard.cur
+		shard.cur = make(map[freeTypeGoGlyphBitmapCacheKey]freeTypeGoGlyphBitmapEntry, glyphBitmapCacheShardMaxActive)
+	}
+	shard.cur[key] = entry
+	shard.mu.Unlock()
+}
 
 func renderGlyphBitmapByIndexFreeTypeGo(fontData []byte, glyphIndex uint32, sizePt float64, matrix [4]float64, phaseX, phaseY float64, dpi int, normalizeMatrix bool, floorPhase bool) ([]byte, int, int, int, int, bool, error) {
 	if !useFreeTypeGoAdapter() {
@@ -101,10 +164,7 @@ func renderGlyphBitmapByIndexFreeTypeGoEntry(entry *freeTypeGoFaceEntry, glyphIn
 		phaseX26:   freeTypeGoPhase26Dot6(phaseX, floorPhase),
 		phaseY26:   freeTypeGoPhase26Dot6(-phaseY, floorPhase),
 	}
-	freeTypeGoGlyphBitmapCacheMu.RLock()
-	cached, ok := freeTypeGoGlyphBitmapCache[bmpKey]
-	freeTypeGoGlyphBitmapCacheMu.RUnlock()
-	if ok {
+	if cached, ok := lookupFreeTypeGoGlyphBitmap(bmpKey); ok {
 		return cached.buf, cached.w, cached.h, cached.left, cached.top, true, nil
 	}
 
@@ -122,24 +182,14 @@ func renderGlyphBitmapByIndexFreeTypeGoEntry(entry *freeTypeGoFaceEntry, glyphIn
 	fillRule := useFreeTypeGoFillRule(entry.face)
 	entry.mu.Unlock()
 	if outline == nil || len(outline.Points) == 0 {
-		freeTypeGoGlyphBitmapCacheMu.Lock()
-		if len(freeTypeGoGlyphBitmapCache) >= maxCachedFreeTypeGoGlyphBitmaps {
-			clear(freeTypeGoGlyphBitmapCache)
-		}
-		freeTypeGoGlyphBitmapCache[bmpKey] = freeTypeGoGlyphBitmapEntry{}
-		freeTypeGoGlyphBitmapCacheMu.Unlock()
+		storeFreeTypeGoGlyphBitmap(bmpKey, freeTypeGoGlyphBitmapEntry{})
 		return nil, 0, 0, 0, 0, true, nil
 	}
 	transformFreeTypeGoOutline(outline, rasterMatrix, phaseX, phaseY, floorPhase)
 
 	renderOutline, bitmap, _, ok := ftcore.PrepareBitmapForOutline(outline, -1, ftapi.RenderModeNormal)
 	if !ok || bitmap == nil {
-		freeTypeGoGlyphBitmapCacheMu.Lock()
-		if len(freeTypeGoGlyphBitmapCache) >= maxCachedFreeTypeGoGlyphBitmaps {
-			clear(freeTypeGoGlyphBitmapCache)
-		}
-		freeTypeGoGlyphBitmapCache[bmpKey] = freeTypeGoGlyphBitmapEntry{}
-		freeTypeGoGlyphBitmapCacheMu.Unlock()
+		storeFreeTypeGoGlyphBitmap(bmpKey, freeTypeGoGlyphBitmapEntry{})
 		return nil, 0, 0, 0, 0, true, nil
 	}
 	if renderOutline != nil {
@@ -153,18 +203,13 @@ func renderGlyphBitmapByIndexFreeTypeGoEntry(entry *freeTypeGoFaceEntry, glyphIn
 	}
 	buf := copyFreeTypeGoGrayBitmap(bitmap)
 	w, h, left, top := bitmap.GetWidth(), bitmap.GetRows(), bitmap.GetLeft(), bitmap.GetTop()
-	freeTypeGoGlyphBitmapCacheMu.Lock()
-	if len(freeTypeGoGlyphBitmapCache) >= maxCachedFreeTypeGoGlyphBitmaps {
-		clear(freeTypeGoGlyphBitmapCache)
-	}
-	freeTypeGoGlyphBitmapCache[bmpKey] = freeTypeGoGlyphBitmapEntry{
+	storeFreeTypeGoGlyphBitmap(bmpKey, freeTypeGoGlyphBitmapEntry{
 		buf:  buf,
 		w:    w,
 		h:    h,
 		left: left,
 		top:  top,
-	}
-	freeTypeGoGlyphBitmapCacheMu.Unlock()
+	})
 	return buf, w, h, left, top, true, nil
 }
 
@@ -446,11 +491,17 @@ func (e *freeTypeGoFaceEntry) ensurePixelSizeLocked(sizePx int) error {
 	return nil
 }
 
+type freeTypeGoFaceFlight struct {
+	done  chan struct{}
+	entry *freeTypeGoFaceEntry
+}
+
 var (
-	freeTypeGoFaceCacheSeed  = maphash.MakeSeed()
-	freeTypeGoFaceCacheMu    sync.RWMutex
-	freeTypeGoFaceCache      = make(map[freeTypeGoFaceCacheKey]*freeTypeGoFaceEntry, maxCachedFreeTypeGoFaces)
-	freeTypeGoFaceCacheOrder = make([]freeTypeGoFaceCacheKey, 0, maxCachedFreeTypeGoFaces)
+	freeTypeGoFaceCacheSeed     = maphash.MakeSeed()
+	freeTypeGoFaceCacheMu       sync.RWMutex
+	freeTypeGoFaceCache         = make(map[freeTypeGoFaceCacheKey]*freeTypeGoFaceEntry, maxCachedFreeTypeGoFaces)
+	freeTypeGoFaceCacheOrder    = make([]freeTypeGoFaceCacheKey, 0, maxCachedFreeTypeGoFaces)
+	freeTypeGoFaceCacheInflight = make(map[freeTypeGoFaceCacheKey]*freeTypeGoFaceFlight)
 )
 
 func computeFreeTypeGoFaceCacheKey(fontData []byte, allowType1 bool) freeTypeGoFaceCacheKey {
@@ -471,44 +522,70 @@ func computeFreeTypeGoFaceCacheKey(fontData []byte, allowType1 bool) freeTypeGoF
 	return key
 }
 
+func touchFreeTypeGoFaceOrderLocked(key freeTypeGoFaceCacheKey) {
+	n := len(freeTypeGoFaceCacheOrder)
+	if n > 0 && freeTypeGoFaceCacheOrder[n-1] == key {
+		return
+	}
+	for i := n - 2; i >= 0; i-- {
+		if freeTypeGoFaceCacheOrder[i] == key {
+			copy(freeTypeGoFaceCacheOrder[i:], freeTypeGoFaceCacheOrder[i+1:])
+			freeTypeGoFaceCacheOrder[n-1] = key
+			return
+		}
+	}
+}
+
 func acquireFreeTypeGoFace(fontData []byte) (*freeTypeGoFaceEntry, error) {
 	if len(fontData) == 0 {
 		return nil, fmt.Errorf("empty font data")
 	}
 	key := computeFreeTypeGoFaceCacheKey(fontData, useFreeTypeGoType1Adapter())
-	freeTypeGoFaceCacheMu.RLock()
+	freeTypeGoFaceCacheMu.Lock()
 	if entry, ok := freeTypeGoFaceCache[key]; ok {
-		freeTypeGoFaceCacheMu.RUnlock()
+		touchFreeTypeGoFaceOrderLocked(key)
+		freeTypeGoFaceCacheMu.Unlock()
 		if entry.err != nil {
 			return nil, entry.err
 		}
 		return entry, nil
 	}
-	freeTypeGoFaceCacheMu.RUnlock()
+	if flight, ok := freeTypeGoFaceCacheInflight[key]; ok {
+		freeTypeGoFaceCacheMu.Unlock()
+		<-flight.done
+		if flight.entry.err != nil {
+			return nil, flight.entry.err
+		}
+		return flight.entry, nil
+	}
+	flight := &freeTypeGoFaceFlight{done: make(chan struct{})}
+	freeTypeGoFaceCacheInflight[key] = flight
+	freeTypeGoFaceCacheMu.Unlock()
 
 	face, err := loadFreeTypeGoFace(fontData)
 	entry := &freeTypeGoFaceEntry{key: key, face: face, err: err}
 
 	freeTypeGoFaceCacheMu.Lock()
+	delete(freeTypeGoFaceCacheInflight, key)
 	if existing, ok := freeTypeGoFaceCache[key]; ok {
-		freeTypeGoFaceCacheMu.Unlock()
-		if existing.err != nil {
-			return nil, existing.err
+		touchFreeTypeGoFaceOrderLocked(key)
+		entry = existing
+	} else {
+		if len(freeTypeGoFaceCacheOrder) >= maxCachedFreeTypeGoFaces {
+			evict := freeTypeGoFaceCacheOrder[0]
+			copy(freeTypeGoFaceCacheOrder, freeTypeGoFaceCacheOrder[1:])
+			freeTypeGoFaceCacheOrder = freeTypeGoFaceCacheOrder[:len(freeTypeGoFaceCacheOrder)-1]
+			delete(freeTypeGoFaceCache, evict)
 		}
-		return existing, nil
+		freeTypeGoFaceCache[key] = entry
+		freeTypeGoFaceCacheOrder = append(freeTypeGoFaceCacheOrder, key)
 	}
-	if len(freeTypeGoFaceCacheOrder) >= maxCachedFreeTypeGoFaces {
-		evict := freeTypeGoFaceCacheOrder[0]
-		copy(freeTypeGoFaceCacheOrder, freeTypeGoFaceCacheOrder[1:])
-		freeTypeGoFaceCacheOrder = freeTypeGoFaceCacheOrder[:len(freeTypeGoFaceCacheOrder)-1]
-		delete(freeTypeGoFaceCache, evict)
-	}
-	freeTypeGoFaceCache[key] = entry
-	freeTypeGoFaceCacheOrder = append(freeTypeGoFaceCacheOrder, key)
+	flight.entry = entry
+	close(flight.done)
 	freeTypeGoFaceCacheMu.Unlock()
 
-	if err != nil {
-		return nil, err
+	if entry.err != nil {
+		return nil, entry.err
 	}
 	return entry, nil
 }
@@ -519,9 +596,13 @@ func resetFreeTypeGoFaceCacheForTesting() {
 	freeTypeGoFaceCacheOrder = freeTypeGoFaceCacheOrder[:0]
 	freeTypeGoFaceCacheMu.Unlock()
 
-	freeTypeGoGlyphBitmapCacheMu.Lock()
-	clear(freeTypeGoGlyphBitmapCache)
-	freeTypeGoGlyphBitmapCacheMu.Unlock()
+	for i := range freeTypeGoGlyphBitmapShards {
+		shard := &freeTypeGoGlyphBitmapShards[i]
+		shard.mu.Lock()
+		shard.cur = nil
+		shard.prev = nil
+		shard.mu.Unlock()
+	}
 }
 
 func loadFreeTypeGoFace(fontData []byte) (ftapi.Face, error) {
@@ -666,14 +747,6 @@ func normalizeTruncatedSFNTHmtx(fontData []byte) []byte {
 		binary.BigEndian.PutUint16(out[hheaOff+34:hheaOff+36], uint16(effNumHMetrics))
 	}
 	return out
-}
-
-func freeTypeGoStream(fontData []byte) ftapi.Stream {
-	var stream ftapi.Stream = ftcore.NewMemoryStream(fontData)
-	if decoded, err := fthelper.DecodeWOFFIfNeeded(stream); err == nil {
-		return decoded
-	}
-	return stream
 }
 
 func cloneFreeTypeGoOutline(outline ftapi.Outline) *ftcore.Outline {

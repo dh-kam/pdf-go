@@ -9,7 +9,6 @@ import (
 
 	"github.com/dh-kam/pdf-go/internal/domain/colorspace"
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
-	"github.com/dh-kam/pdf-go/internal/infrastructure/pdf/stream"
 )
 
 // Color Operators
@@ -85,11 +84,35 @@ func (e *Evaluator) resolveGraphicsColorSpaceDetails(name entity.Name) (string, 
 	return "DeviceRGB", "", nil
 }
 
+// defaultColorSpaceRegistry is a read-only registry of standard device color
+// spaces shared safely across evaluators (ParseColorSpace only reads colorSpaces).
+var defaultColorSpaceRegistry = colorspace.NewRegistry()
+
 func (e *Evaluator) resolveTypedGraphicsColorSpace(obj entity.Object) (colorspace.ColorSpace, bool) {
-	resolved := e.resolveColorSpaceObjectForRegistry(obj, 0)
-	parsed, err := colorspace.NewRegistry().ParseColorSpace(resolved)
-	if err != nil || parsed == nil {
+	if obj == nil {
 		return nil, false
+	}
+	if e != nil && e.parsedCSCache != nil {
+		if cached, ok := e.parsedCSCache[obj]; ok {
+			return cached, cached != nil
+		}
+	}
+	resolved := e.resolveColorSpaceObjectForRegistry(obj, 0)
+	parsed, err := defaultColorSpaceRegistry.ParseColorSpace(resolved)
+	if err != nil || parsed == nil {
+		if e != nil {
+			if e.parsedCSCache == nil {
+				e.parsedCSCache = make(map[entity.Object]colorspace.ColorSpace, 8)
+			}
+			e.parsedCSCache[obj] = nil
+		}
+		return nil, false
+	}
+	if e != nil {
+		if e.parsedCSCache == nil {
+			e.parsedCSCache = make(map[entity.Object]colorspace.ColorSpace, 8)
+		}
+		e.parsedCSCache[obj] = parsed
 	}
 	return parsed, true
 }
@@ -494,7 +517,7 @@ func (e *Evaluator) resolvePattern(name entity.Name) (entity.Pattern, error) {
 	switch patternValue := patternObj.(type) {
 	case *entity.Stream:
 		patternDict = patternValue.Dict()
-		decoded, err := stream.NewFromEntity(patternValue).Decode()
+		decoded, err := e.decodeEntityStream(patternValue)
 		if err != nil {
 			streamContent = patternValue.RawBytes()
 		} else {
@@ -940,26 +963,72 @@ func cmykToRGB(c, m, y, k float64) (float64, float64, float64) {
 		float64(rgba.B) / 255.0
 }
 
+type canvasColorSyncSnapshot struct {
+	valid       bool
+	fillColor   *ColorSpace
+	strokeColor *ColorSpace
+	fillAlpha   float64
+	strokeAlpha float64
+	lineWidth   float64
+	lineCap     int
+	lineJoin    int
+	miterLimit  float64
+	transform   [6]float64
+}
+
+func (e *Evaluator) invalidateCanvasSync() {
+	if e != nil {
+		e.canvasSync.valid = false
+	}
+}
+
 func (e *Evaluator) syncCanvasColors() {
 	if e.canvas == nil {
 		return
 	}
-	type colorTransferSetter interface {
-		SetColorTransfer(red, green, blue, gray [256]uint8, active bool)
+	g := e.graphics
+	st := g.currentState
+	dashArray := st.GetDashArray()
+	lineCap := st.GetLineCap()
+	lineJoin := st.GetLineJoin()
+	miterLimit := st.GetMiterLimit()
+
+	// Fast path: when no transfer function, pattern, or dash array is active and
+	// every synced scalar/color/CTM field matches the last push to this canvas,
+	// skip all redundant virtual calls, color conversions, and math.Sqrt.
+	simpleState := !g.transferActive && !e.everUsedTransfer &&
+		g.fillPattern == nil && g.strokePattern == nil && len(dashArray) == 0
+	if simpleState && e.canvasSync.valid &&
+		e.canvasSync.fillColor == g.fillColor &&
+		e.canvasSync.strokeColor == g.strokeColor &&
+		e.canvasSync.fillAlpha == g.fillAlpha &&
+		e.canvasSync.strokeAlpha == g.strokeAlpha &&
+		e.canvasSync.lineWidth == g.lineWidth &&
+		e.canvasSync.lineCap == lineCap &&
+		e.canvasSync.lineJoin == lineJoin &&
+		e.canvasSync.miterLimit == miterLimit &&
+		e.canvasSync.transform == g.transform {
+		return
 	}
-	if setter, ok := e.canvas.(colorTransferSetter); ok {
-		setter.SetColorTransfer(
-			e.graphics.transferRed,
-			e.graphics.transferGreen,
-			e.graphics.transferBlue,
-			e.graphics.transferGray,
-			e.graphics.transferActive,
-		)
+
+	if e.everUsedTransfer || g.transferActive {
+		type colorTransferSetter interface {
+			SetColorTransfer(red, green, blue, gray [256]uint8, active bool)
+		}
+		if setter, ok := e.canvas.(colorTransferSetter); ok {
+			setter.SetColorTransfer(
+				g.transferRed,
+				g.transferGreen,
+				g.transferBlue,
+				g.transferGray,
+				g.transferActive,
+			)
+		}
 	}
-	e.canvas.SetFillColor(colorFromGraphicsState(e.graphics.fillColor, e.graphics.fillAlpha))
-	e.canvas.SetStrokeColor(colorFromGraphicsState(e.graphics.strokeColor, e.graphics.strokeAlpha))
-	e.canvas.SetFillPattern(e.patternForCanvas(e.graphics.fillPattern))
-	e.canvas.SetStrokePattern(e.patternForCanvas(e.graphics.strokePattern))
+	e.canvas.SetFillColor(colorFromGraphicsState(g.fillColor, g.fillAlpha))
+	e.canvas.SetStrokeColor(colorFromGraphicsState(g.strokeColor, g.strokeAlpha))
+	e.canvas.SetFillPattern(e.patternForCanvas(g.fillPattern))
+	e.canvas.SetStrokePattern(e.patternForCanvas(g.strokePattern))
 	// Re-assert the ExtGState (/ca, /CA) opacities after the color setters. The
 	// splash canvas derives stroke/fill alpha from the color.Color's alpha channel
 	// (quantized through the color-component byte conversion), which clobbers the
@@ -970,19 +1039,34 @@ func (e *Evaluator) syncCanvasColors() {
 	e.syncCanvasFillAlpha()
 	e.syncCanvasStrokeAlpha()
 	strokeScale := e.ctmStrokeScale()
-	e.canvas.SetLineWidth(e.graphics.lineWidth * strokeScale)
-	e.canvas.SetLineCap(e.graphics.currentState.GetLineCap())
-	e.canvas.SetLineJoin(e.graphics.currentState.GetLineJoin())
-	e.canvas.SetMiterLimit(e.graphics.currentState.GetMiterLimit())
-	dashArray := e.graphics.currentState.GetDashArray()
+	e.canvas.SetLineWidth(g.lineWidth * strokeScale)
+	e.canvas.SetLineCap(lineCap)
+	e.canvas.SetLineJoin(lineJoin)
+	e.canvas.SetMiterLimit(miterLimit)
 	if len(dashArray) > 0 {
 		scaled := make([]float64, len(dashArray))
 		for i, v := range dashArray {
 			scaled[i] = v * strokeScale
 		}
-		e.canvas.SetDashPattern(scaled, e.graphics.currentState.GetDashPhase()*strokeScale)
+		e.canvas.SetDashPattern(scaled, st.GetDashPhase()*strokeScale)
 	} else {
 		e.canvas.SetDashPattern(nil, 0)
+	}
+	if simpleState {
+		e.canvasSync = canvasColorSyncSnapshot{
+			valid:       true,
+			fillColor:   g.fillColor,
+			strokeColor: g.strokeColor,
+			fillAlpha:   g.fillAlpha,
+			strokeAlpha: g.strokeAlpha,
+			lineWidth:   g.lineWidth,
+			lineCap:     lineCap,
+			lineJoin:    lineJoin,
+			miterLimit:  miterLimit,
+			transform:   g.transform,
+		}
+	} else {
+		e.canvasSync.valid = false
 	}
 }
 

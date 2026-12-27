@@ -8,6 +8,7 @@ import (
 	"fmt"
 	stdimage "image"
 	"image/color"
+	"os"
 	"strings"
 	"sync"
 
@@ -32,60 +33,72 @@ var graphicsStatePool = sync.Pool{
 
 // Evaluator evaluates PDF content streams and builds an operator list.
 type Evaluator struct {
-	xref                 entity.XRef
-	canvas               canvas.Canvas
-	fontResolver         fontCandidateResolver
-	fontFallback         fontFallbackResolver
-	textPolicy           textRenderPolicy
-	textPlacement        textPlacement
-	textRenderer         textRenderer
-	graphics             *GraphicsState
-	type3PendingTemp     *type3PendingTemp
-	initialTransform     [6]float64
-	textMatrix           [6]float64
-	textLineMatrix       [6]float64
-	textBaseMatrix       [6]float64
-	textLineX            float64
-	textLineY            float64
-	textCurrentX         float64
-	textCurrentY         float64
-	textUserCurrentX     float64
-	textUserCurrentY     float64
-	resources            *entity.Dict
-	resourceStack        []*entity.Dict
-	inlineImageDict      *entity.Dict
-	textBuffer           strings.Builder
-	operators            []Operator
-	recordOperators      bool
-	stateStack           []*GraphicsState
-	stateStackFloor      int // Poppler Gfx::saveStateStack boundary for Form XObjects/Annots
-	inlineImageData      []byte
-	formOperatorCache    map[*entity.Stream][]Operator
-	formStreamUseCount   map[*entity.Stream]int
-	charProcCache        map[*entity.Stream][]Operator
-	decodedStreamCache   map[*entity.Stream][]byte
-	softMaskDetailsCache map[*entity.Stream]softMaskDetails
-	rawRGBMatteCache     map[packedRawRGBMatteImageCacheKey]stdimage.Image
-	imageDecoder         *image.Decoder
-	fontCache            map[*entity.Dict]entity.Font
-	type1FontCache       map[embeddedFontCacheKey]entity.Font
-	trueTypeFontCache    map[embeddedFontCacheKey]entity.Font
-	sharedFormCache      FormOperatorCache
-	imageSamplingMode    string
-	debugDocumentID      string
-	debugPageNumber      int
-	debugImageSampling   bool
-	textCodeUnitScratch  []textCodeUnit
-	inInlineImage        bool
-	textCurrentValid     bool
-	textUserCurrentValid bool
-	formDepth            int
-	activeForms          map[*entity.Stream]struct{}
-	type3Depth           int
-	activeType3Procs     map[*entity.Stream]struct{}
-	ocConfig             *optionalContentConfig
-	ocConfigLoaded       bool
-	mcOCSuppressed       []bool
+	xref                         entity.XRef
+	canvas                       canvas.Canvas
+	fontResolver                 fontCandidateResolver
+	fontFallback                 fontFallbackResolver
+	textPolicy                   textRenderPolicy
+	textPlacement                textPlacement
+	textRenderer                 textRenderer
+	graphics                     *GraphicsState
+	type3PendingTemp             *type3PendingTemp
+	initialTransform             [6]float64
+	textMatrix                   [6]float64
+	textLineMatrix               [6]float64
+	textBaseMatrix               [6]float64
+	textLineX                    float64
+	textLineY                    float64
+	textCurrentX                 float64
+	textCurrentY                 float64
+	textUserCurrentX             float64
+	textUserCurrentY             float64
+	resources                    *entity.Dict
+	resourceStack                []*entity.Dict
+	inlineImageDict              *entity.Dict
+	textBuffer                   strings.Builder
+	operators                    []Operator
+	recordOperators              bool
+	extractText                  bool
+	stateStack                   []*GraphicsState
+	stateStackFloor              int // Poppler Gfx::saveStateStack boundary for Form XObjects/Annots
+	inlineImageData              []byte
+	formOperatorCache            map[*entity.Stream][]Operator
+	formStreamUseCount           map[*entity.Stream]int
+	charProcCache                map[*entity.Stream][]Operator
+	decodedStreamCache           map[*entity.Stream][]byte
+	softMaskDetailsCache         map[*entity.Stream]softMaskDetails
+	rawRGBMatteCache             map[packedRawRGBMatteImageCacheKey]stdimage.Image
+	imageDecoder                 *image.Decoder
+	fontCache                    map[*entity.Dict]entity.Font
+	type1FontCache               map[embeddedFontCacheKey]entity.Font
+	trueTypeFontCache            map[embeddedFontCacheKey]entity.Font
+	sharedFormCache              FormOperatorCache
+	docCache                     *DocumentRenderCache
+	parsedCSCache                map[entity.Object]colorspace.ColorSpace
+	everUsedTransfer             bool
+	canvasSync                   canvasColorSyncSnapshot
+	imageSamplingMode            string
+	debugDocumentID              string
+	debugPageNumber              int
+	debugImageSampling           bool
+	textCodeUnitScratch          []textCodeUnit
+	inInlineImage                bool
+	textCurrentValid             bool
+	textUserCurrentValid         bool
+	formDepth                    int
+	activeForms                  map[*entity.Stream]struct{}
+	type3Depth                   int
+	activeType3Procs             map[*entity.Stream]struct{}
+	ocConfig                     *optionalContentConfig
+	ocConfigLoaded               bool
+	mcOCSuppressed               []bool
+	envPopplerOrderStroke        bool
+	envPopplerOrderFill          bool
+	envExtGStateSoftMask         bool
+	envExtGStateSoftMaskCropped  bool
+	envFormTransparencyGroup     bool
+	envFormTransparencyGroupCrop bool
+	envType3TempBitmap           bool
 }
 
 type textCodeUnit struct {
@@ -114,19 +127,27 @@ const (
 func NewEvaluator(xref entity.XRef) *Evaluator {
 	identity := [6]float64{1, 0, 0, 1, 0, 0}
 	return &Evaluator{
-		xref:              xref,
-		fontResolver:      defaultFontCandidateResolver{},
-		fontFallback:      defaultFontFallbackResolver{},
-		textPolicy:        newDefaultTextRenderPolicy(),
-		textPlacement:     defaultTextPlacement{},
-		textRenderer:      defaultTextRenderer{},
-		recordOperators:   true,
-		graphics:          NewGraphicsState(),
-		initialTransform:  identity,
-		textMatrix:        identity,
-		textLineMatrix:    identity,
-		textBaseMatrix:    identity,
-		imageSamplingMode: ImageSamplingModeLegacy,
+		xref:                         xref,
+		fontResolver:                 defaultFontCandidateResolver{},
+		fontFallback:                 defaultFontFallbackResolver{},
+		textPolicy:                   newDefaultTextRenderPolicy(),
+		textPlacement:                defaultTextPlacement{},
+		textRenderer:                 defaultTextRenderer{},
+		recordOperators:              true,
+		extractText:                  true,
+		graphics:                     NewGraphicsState(),
+		initialTransform:             identity,
+		textMatrix:                   identity,
+		textLineMatrix:               identity,
+		textBaseMatrix:               identity,
+		imageSamplingMode:            ImageSamplingModeLegacy,
+		envPopplerOrderStroke:        os.Getenv("PDF_DISABLE_SPLASH_POPPLER_ORDER_STROKE_PATH") != "1",
+		envPopplerOrderFill:          os.Getenv("PDF_DISABLE_SPLASH_POPPLER_ORDER_FILL_PATH") != "1",
+		envExtGStateSoftMask:         enableExtGStateSoftMask(),
+		envExtGStateSoftMaskCropped:  enableExtGStateSoftMaskCroppedGroup(),
+		envFormTransparencyGroup:     enableFormTransparencyGroup(),
+		envFormTransparencyGroupCrop: enableFormTransparencyGroupCropped(),
+		envType3TempBitmap:           os.Getenv("PDF_TYPE3_TEMPBITMAP") != "0",
 	}
 }
 
@@ -206,6 +227,15 @@ func (e *Evaluator) decodeEntityStreamWithSizeHint(entityStream *entity.Stream, 
 			return data, nil
 		}
 	}
+	cacheInDoc := e.docCache != nil && streamHasFilter(entityStream)
+	if cacheInDoc {
+		if data, ok := e.docCache.GetStream(entityStream.CacheID()); ok {
+			if len(data) <= maxCachedDecodedStreamBytes {
+				e.ensureDecodedStreamCache()[entityStream] = data
+			}
+			return data, nil
+		}
+	}
 	infra := stream.NewFromEntity(entityStream)
 	if sizeHint > 0 {
 		infra.SetDecodeSizeHint(sizeHint)
@@ -214,8 +244,12 @@ func (e *Evaluator) decodeEntityStreamWithSizeHint(entityStream *entity.Stream, 
 	if err != nil {
 		return nil, err
 	}
+	decoded = decoded[:len(decoded):len(decoded)]
 	if len(decoded) <= maxCachedDecodedStreamBytes {
 		e.ensureDecodedStreamCache()[entityStream] = decoded
+		if cacheInDoc {
+			e.docCache.SetStream(entityStream.CacheID(), decoded)
+		}
 	}
 	return decoded, nil
 }
@@ -375,7 +409,7 @@ func (e *Evaluator) executeOperator(op Operator) error {
 	case "ET":
 		// End text object
 		e.endTextObject()
-		if e.textBuffer.Len() > 0 && !strings.HasSuffix(e.textBuffer.String(), "\n") {
+		if e.extractText && e.textBuffer.Len() > 0 && !strings.HasSuffix(e.textBuffer.String(), "\n") {
 			e.textBuffer.WriteByte('\n')
 		}
 	case "Tj":
@@ -616,6 +650,7 @@ func (e *Evaluator) saveState() error {
 	if e.canvas != nil {
 		e.canvas.Save()
 	}
+	e.invalidateCanvasSync()
 
 	// Recycle GraphicsState from pool to reduce heap allocations.
 	stateCopy := gsPool.Get().(*GraphicsState)
@@ -714,6 +749,7 @@ func (e *Evaluator) restoreState() error {
 	if e.canvas != nil {
 		e.canvas.Restore()
 	}
+	e.invalidateCanvasSync()
 
 	return nil
 }

@@ -554,7 +554,11 @@ func (e *Evaluator) renderImageToCanvas(
 	softMask := domainimage.ImageMask(nil)
 	explicitImageMask := false
 	var err error
-	img, fastRawRGB := newStreamingRawImageForCanvas(data, imgData, sourceICCBased, colorKeyMask, maskMatte)
+	allowStreamingSoftMask := mask != nil && !explicitMask && len(maskMatte) == 0 && canvasSupportsSoftMaskedImages(e.canvas)
+	img, fastRawRGB := newStreamingRawImageForCanvasWithOptions(data, imgData, sourceICCBased, colorKeyMask, maskMatte, allowStreamingSoftMask)
+	if fastRawRGB && allowStreamingSoftMask {
+		softMask = mask
+	}
 	if !fastRawRGB && mask != nil && !explicitMask && len(maskMatte) > 0 && canvasSupportsSoftMaskedImages(e.canvas) {
 		img, fastRawRGB = e.packedRawRGBMatteImageForCanvas(
 			imageStream,
@@ -986,9 +990,9 @@ func (i *packedRawRGBMatteImage) RGB8Row(y int, dst []byte) bool {
 	return true
 }
 
-// newStreamingRawImageForCanvas wraps raw 8-bit DeviceRGB, DeviceGray,
-// DeviceCMYK, and Indexed streams in row-streaming image.Image adapters so
-// Splash can downscale scanline-by-scanline without allocating a full-resolution
+// newStreamingRawImageForCanvas wraps raw DeviceRGB, DeviceGray, DeviceCMYK,
+// and Indexed streams in row-streaming image.Image adapters so Splash can
+// downscale scanline-by-scanline without allocating a full-resolution
 // intermediate image.RGBA buffer (saving 4*W*H peak RSS on large 300 DPI images).
 func newStreamingRawImageForCanvas(
 	data []byte,
@@ -997,18 +1001,27 @@ func newStreamingRawImageForCanvas(
 	colorKeyMask *image.ColorKeyMask,
 	maskMatte []float64,
 ) (stdimage.Image, bool) {
-	if img, ok := newPackedRawRGBImageForCanvas(data, imgData, sourceICCBased, colorKeyMask, maskMatte); ok {
-		return img, true
+	return newStreamingRawImageForCanvasWithOptions(data, imgData, sourceICCBased, colorKeyMask, maskMatte, false)
+}
+
+func newStreamingRawImageForCanvasWithOptions(
+	data []byte,
+	imgData *domainimage.ImageData,
+	sourceICCBased bool,
+	colorKeyMask *image.ColorKeyMask,
+	maskMatte []float64,
+	allowSoftMask bool,
+) (stdimage.Image, bool) {
+	if !allowSoftMask {
+		if img, ok := newPackedRawRGBImageForCanvas(data, imgData, sourceICCBased, colorKeyMask, maskMatte); ok {
+			return img, true
+		}
 	}
 	if imgData == nil ||
 		imgData.Filter != domainimage.FilterNone ||
-		imgData.BitsPerComponent != 8 ||
-		sourceICCBased ||
-		len(imgData.ICCProfile) != 0 ||
-		imgData.ICCComponents != 0 ||
 		colorKeyMask != nil ||
 		len(maskMatte) != 0 ||
-		imgData.Mask != nil ||
+		(!allowSoftMask && imgData.Mask != nil) ||
 		imgData.Width <= 0 || imgData.Height <= 0 {
 		return nil, false
 	}
@@ -1016,8 +1029,30 @@ func newStreamingRawImageForCanvas(
 	rect := stdimage.Rect(0, 0, w, h)
 
 	switch imgData.ColorSpace {
+	case domainimage.ColorSpaceDeviceRGB:
+		if imgData.BitsPerComponent != 8 ||
+			imgData.IndexedBase != "" ||
+			len(imgData.IndexedLookup) != 0 ||
+			!isDefaultRawRGBDecodeArray(imgData.Decode) {
+			return nil, false
+		}
+		if (sourceICCBased || len(imgData.ICCProfile) != 0) &&
+			!image.HasIdentityOrNoICCToneCurve(imgData.ICCProfile, 3) {
+			return nil, false
+		}
+		stride := w * 3
+		needed := stride * h
+		if needed <= 0 || len(data) < needed {
+			return nil, false
+		}
+		return image.NewRGBImage(rect, data[:needed], stride), true
+
 	case domainimage.ColorSpaceDeviceGray:
-		if !isDefaultRawChannelDecodeArray(imgData.Decode, 1) {
+		if imgData.BitsPerComponent != 8 || !isDefaultRawChannelDecodeArray(imgData.Decode, 1) {
+			return nil, false
+		}
+		if (sourceICCBased || len(imgData.ICCProfile) != 0) &&
+			!image.HasIdentityOrNoICCToneCurve(imgData.ICCProfile, 1) {
 			return nil, false
 		}
 		needed := w * h
@@ -1027,7 +1062,11 @@ func newStreamingRawImageForCanvas(
 		return &stdimage.Gray{Pix: data[:needed], Stride: w, Rect: rect}, true
 
 	case domainimage.ColorSpaceDeviceCMYK:
-		if !isDefaultRawChannelDecodeArray(imgData.Decode, 4) {
+		if imgData.BitsPerComponent != 8 || !isDefaultRawChannelDecodeArray(imgData.Decode, 4) {
+			return nil, false
+		}
+		if (sourceICCBased || len(imgData.ICCProfile) != 0) &&
+			!image.HasIdentityOrNoICCToneCurve(imgData.ICCProfile, 4) {
 			return nil, false
 		}
 		stride := w * 4
@@ -1043,47 +1082,54 @@ func newStreamingRawImageForCanvas(
 		}, true
 
 	case domainimage.ColorSpaceIndexed:
-		if len(imgData.Decode) != 0 || len(imgData.IndexedLookup) == 0 {
+		bpc := imgData.BitsPerComponent
+		if bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 {
+			return nil, false
+		}
+		if len(imgData.IndexedLookup) == 0 {
 			return nil, false
 		}
 		if imgData.IndexedBase != domainimage.ColorSpaceDeviceRGB &&
-			imgData.IndexedBase != domainimage.ColorSpaceDeviceGray {
+			imgData.IndexedBase != domainimage.ColorSpaceDeviceGray &&
+			imgData.IndexedBase != domainimage.ColorSpaceDeviceCMYK {
 			return nil, false
 		}
-		needed := w * h
-		if needed <= 0 || len(data) < needed {
+		palette, err := image.BuildIndexedPaletteRGB(
+			bpc,
+			imgData.IndexedBase,
+			imgData.IndexedLookup,
+			imgData.ICCProfile,
+			imgData.Decode,
+			imgData.CMYKConversionMode,
+		)
+		if err != nil {
 			return nil, false
 		}
-		s := &streamingRawIndexed8Image{
-			pix:    data[:needed],
-			stride: w,
-			rect:   rect,
-		}
-		lookup := imgData.IndexedLookup
-		if imgData.IndexedBase == domainimage.ColorSpaceDeviceRGB {
-			if len(lookup) < 3 {
+		if bpc == 8 {
+			needed := w * h
+			if needed <= 0 || len(data) < needed {
 				return nil, false
 			}
-			maxIdx := len(lookup)/3 - 1
-			for i := 0; i < 256; i++ {
-				idx := i
-				if idx > maxIdx {
-					idx = maxIdx
-				}
-				s.palette[i] = [3]byte{lookup[idx*3], lookup[idx*3+1], lookup[idx*3+2]}
-			}
-		} else {
-			maxIdx := len(lookup) - 1
-			for i := 0; i < 256; i++ {
-				idx := i
-				if idx > maxIdx {
-					idx = maxIdx
-				}
-				v := lookup[idx]
-				s.palette[i] = [3]byte{v, v, v}
-			}
+			return &streamingRawIndexed8Image{
+				pix:     data[:needed],
+				stride:  w,
+				rect:    rect,
+				palette: palette,
+			}, true
 		}
-		return s, true
+		stride := (w*bpc + 7) / 8
+		needed := stride * h
+		if stride <= 0 || needed <= 0 || len(data) < needed {
+			return nil, false
+		}
+		return &streamingRawIndexedSubByteImage{
+			pix:     data[:needed],
+			stride:  stride,
+			bpc:     bpc,
+			mask:    byte((1 << uint(bpc)) - 1),
+			rect:    rect,
+			palette: palette,
+		}, true
 	}
 	return nil, false
 }
@@ -1194,6 +1240,63 @@ func (i *streamingRawIndexed8Image) RGB8Row(y int, dst []byte) bool {
 		dst[di] = rgb[0]
 		dst[di+1] = rgb[1]
 		dst[di+2] = rgb[2]
+	}
+	return true
+}
+
+type streamingRawIndexedSubByteImage struct {
+	pix     []byte
+	stride  int
+	bpc     int
+	mask    byte
+	rect    stdimage.Rectangle
+	palette [256][3]byte
+}
+
+func (i *streamingRawIndexedSubByteImage) ColorModel() color.Model { return color.RGBAModel }
+func (i *streamingRawIndexedSubByteImage) Bounds() stdimage.Rectangle {
+	if i == nil {
+		return stdimage.Rectangle{}
+	}
+	return i.rect
+}
+func (i *streamingRawIndexedSubByteImage) At(x, y int) color.Color {
+	if i == nil || !stdimage.Pt(x, y).In(i.rect) {
+		return color.RGBA{}
+	}
+	bitOffset := (x - i.rect.Min.X) * i.bpc
+	off := (y-i.rect.Min.Y)*i.stride + (bitOffset >> 3)
+	if off < 0 || off >= len(i.pix) {
+		return color.RGBA{}
+	}
+	idx := (i.pix[off] >> uint(8-i.bpc-(bitOffset&7))) & i.mask
+	rgb := i.palette[idx]
+	return color.RGBA{R: rgb[0], G: rgb[1], B: rgb[2], A: 0xff}
+}
+func (i *streamingRawIndexedSubByteImage) RGB8Row(y int, dst []byte) bool {
+	if i == nil || y < i.rect.Min.Y || y >= i.rect.Max.Y {
+		return false
+	}
+	w := i.rect.Dx()
+	if w <= 0 || len(dst) < w*3 {
+		return false
+	}
+	srcOff := (y - i.rect.Min.Y) * i.stride
+	if srcOff < 0 || srcOff+i.stride > len(i.pix) {
+		return false
+	}
+	row := i.pix[srcOff : srcOff+i.stride]
+	_ = dst[w*3-1]
+	bpc := i.bpc
+	mask := i.mask
+	bitOffset := 0
+	for x, di := 0, 0; x < w; x, di = x+1, di+3 {
+		idx := (row[bitOffset>>3] >> uint(8-bpc-(bitOffset&7))) & mask
+		rgb := i.palette[idx]
+		dst[di] = rgb[0]
+		dst[di+1] = rgb[1]
+		dst[di+2] = rgb[2]
+		bitOffset += bpc
 	}
 	return true
 }

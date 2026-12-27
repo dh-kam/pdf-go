@@ -57,18 +57,25 @@ func BlendNormal(src, dst Color, mode ColorMode) Color {
 // BlendMultiply mirrors Poppler's splashOutBlendMultiply. RGB uses truncating
 // /255, and subtractive modes blend in additive space before converting back.
 func BlendMultiply(src, dst Color, mode ColorMode) Color {
+	if mode == ModeRGB8 {
+		var blend Color
+		blend[0] = div255Trunc(int(src[0]) * int(dst[0]))
+		blend[1] = div255Trunc(int(src[1]) * int(dst[1]))
+		blend[2] = div255Trunc(int(src[2]) * int(dst[2]))
+		return blend
+	}
 	var blend Color
 	n := nComps(mode)
 	if mode == ModeCMYK8 || mode == ModeDeviceN8 {
 		for i := 0; i < n; i++ {
 			cs := 255 - int(src[i])
 			cb := 255 - int(dst[i])
-			blend[i] = byte(255 - (cs*cb)/255)
+			blend[i] = byte(255 - int(div255Trunc(cs*cb)))
 		}
 		return blendCopyExtra(src, blend, n)
 	}
 	for i := 0; i < n; i++ {
-		blend[i] = byte((int(src[i]) * int(dst[i])) / 255)
+		blend[i] = div255Trunc(int(src[i]) * int(dst[i]))
 	}
 	return blendCopyExtra(src, blend, n)
 }

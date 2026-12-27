@@ -6,8 +6,36 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"unicode"
 )
+
+const (
+	pdfCharWhitespace uint8 = 1 << iota
+	pdfCharDelimiter
+	pdfCharDigit
+	pdfCharHex
+)
+
+// pdfCharClass classifies bytes per ISO 32000-1 §7.2.2 Table 1 (6 whitespace
+// bytes: NUL, HT, LF, FF, CR, SP) and delimiter/digit/hex sets.
+var pdfCharClass = func() [256]uint8 {
+	var tbl [256]uint8
+	for _, b := range []byte{0x00, 0x09, 0x0A, 0x0C, 0x0D, 0x20} {
+		tbl[b] |= pdfCharWhitespace | pdfCharDelimiter
+	}
+	for _, b := range []byte{'(', ')', '<', '>', '[', ']', '/', '%'} {
+		tbl[b] |= pdfCharDelimiter
+	}
+	for b := byte('0'); b <= '9'; b++ {
+		tbl[b] |= pdfCharDigit | pdfCharHex
+	}
+	for b := byte('a'); b <= 'f'; b++ {
+		tbl[b] |= pdfCharHex
+	}
+	for b := byte('A'); b <= 'F'; b++ {
+		tbl[b] |= pdfCharHex
+	}
+	return tbl
+}()
 
 // TokenType represents the type of a token.
 type TokenType int
@@ -98,6 +126,8 @@ func (t Token) String() string {
 	return fmt.Sprintf("%s(%q)", t.Type, t.Value)
 }
 
+const maxLexerNameIntern = 256
+
 // Lexer performs lexical analysis of PDF content.
 type Lexer struct {
 	reader          *bufio.Reader
@@ -107,8 +137,7 @@ type Lexer struct {
 	bytesMode       bool
 	omitNumberValue bool
 	pos             int
-	line            int
-	column          int
+	nameIntern      map[string]string
 }
 
 // NewLexer creates a new PDF lexer.
@@ -116,8 +145,6 @@ func NewLexer(r io.Reader) *Lexer {
 	return &Lexer{
 		reader: bufio.NewReader(r),
 		pos:    0,
-		line:   1,
-		column: 1,
 	}
 }
 
@@ -127,8 +154,6 @@ func NewLexerBytes(data []byte) *Lexer {
 		data:      data,
 		bytesMode: true,
 		pos:       0,
-		line:      1,
-		column:    1,
 	}
 }
 
@@ -138,6 +163,18 @@ func NewLexerBytesNoNumberValue(data []byte) *Lexer {
 	lexer := NewLexerBytes(data)
 	lexer.omitNumberValue = true
 	return lexer
+}
+
+// ResetBytesNoNumberValue reinitializes l to scan a new byte slice in
+// no-number-value mode while retaining its per-stream name intern table.
+func (l *Lexer) ResetBytesNoNumberValue(data []byte) {
+	l.reader = nil
+	l.peeked = Token{}
+	l.hasPeeked = false
+	l.data = data
+	l.bytesMode = true
+	l.omitNumberValue = true
+	l.pos = 0
 }
 
 // NextToken reads and returns the next token.
@@ -151,19 +188,47 @@ func (l *Lexer) NextToken() (Token, error) {
 	}
 
 	// Skip whitespace and comments
-	for {
-		if err := l.skipWhitespace(); err != nil {
-			return Token{}, err
+	if l.bytesMode {
+		data := l.data
+		pos := l.pos
+		n := len(data)
+		for pos < n {
+			b := data[pos]
+			if pdfCharClass[b]&pdfCharWhitespace != 0 {
+				pos++
+				continue
+			}
+			if b == '%' {
+				pos++
+				for pos < n && data[pos] != '\n' && data[pos] != '\r' {
+					pos++
+				}
+				if pos < n {
+					pos++
+				}
+				continue
+			}
+			break
 		}
-
-		// Check for comment
-		if ch, err := l.peekByte(); err == nil && ch == '%' {
-			if err := l.skipComment(); err != nil {
+		l.pos = pos
+		if pos >= n {
+			return Token{Type: TokenEOF, Pos: pos}, nil
+		}
+	} else {
+		for {
+			if err := l.skipWhitespace(); err != nil {
 				return Token{}, err
 			}
-			continue
+
+			// Check for comment
+			if ch, err := l.peekByte(); err == nil && ch == '%' {
+				if err := l.skipComment(); err != nil {
+					return Token{}, err
+				}
+				continue
+			}
+			break
 		}
-		break
 	}
 
 	ch, err := l.peekByte()
@@ -237,7 +302,7 @@ func (l *Lexer) NextToken() (Token, error) {
 	}
 
 	// Number (starts with digit, +/- sign, or leading decimal point).
-	if ch == '+' || ch == '-' || ch == '.' || unicode.IsDigit(rune(ch)) {
+	if ch == '+' || ch == '-' || ch == '.' || pdfCharClass[ch]&pdfCharDigit != 0 {
 		return l.scanNumber()
 	}
 
@@ -265,6 +330,12 @@ func (l *Lexer) Pos() int {
 
 // skipWhitespace skips whitespace characters.
 func (l *Lexer) skipWhitespace() error {
+	if l.bytesMode {
+		for l.pos < len(l.data) && pdfCharClass[l.data[l.pos]]&pdfCharWhitespace != 0 {
+			l.pos++
+		}
+		return nil
+	}
 	for {
 		ch, err := l.peekByte()
 		if err != nil {
@@ -278,14 +349,6 @@ func (l *Lexer) skipWhitespace() error {
 
 		if _, err := l.readByte(); err != nil {
 			return err
-		}
-
-		// Track line/column
-		if ch == '\n' {
-			l.line++
-			l.column = 1
-		} else {
-			l.column++
 		}
 	}
 }
@@ -321,25 +384,41 @@ func (l *Lexer) scanName() (Token, error) {
 		valueStart := l.pos
 		for l.pos < len(l.data) {
 			ch = l.data[l.pos]
-			if isPDFDelimiter(ch) {
+			if pdfCharClass[ch]&pdfCharDelimiter != 0 {
 				break
 			}
 			if ch == '#' {
 				return l.scanEscapedName(startPos, valueStart)
 			}
 			l.pos++
-			l.column++
 		}
-		if value, ok := internPDFNameBytes(l.data[valueStart:l.pos]); ok {
+		raw := l.data[valueStart:l.pos]
+		if value, ok := internPDFNameBytes(raw); ok {
 			return Token{
 				Type:  TokenKeyword,
 				Value: value,
 				Pos:   startPos,
 			}, nil
 		}
+		if l.nameIntern != nil {
+			if cached, ok := l.nameIntern[string(raw)]; ok {
+				return Token{
+					Type:  TokenKeyword,
+					Value: cached,
+					Pos:   startPos,
+				}, nil
+			}
+		}
+		s := string(raw)
+		if len(raw) <= 64 && len(l.nameIntern) < maxLexerNameIntern {
+			if l.nameIntern == nil {
+				l.nameIntern = make(map[string]string, 16)
+			}
+			l.nameIntern[s] = s
+		}
 		return Token{
 			Type:  TokenKeyword,
-			Value: string(l.data[valueStart:l.pos]),
+			Value: s,
 			Pos:   startPos,
 		}, nil
 	}
@@ -377,7 +456,6 @@ func (l *Lexer) scanName() (Token, error) {
 		} else {
 			value.WriteByte(ch)
 		}
-		l.column++
 	}
 
 	return Token{
@@ -412,11 +490,9 @@ func (l *Lexer) scanEscapedName(startPos, valueStart int) (Token, error) {
 				return Token{}, err
 			}
 			value.WriteByte(hexDecode(high, low))
-			l.column += 3
 			continue
 		}
 		value.WriteByte(ch)
-		l.column++
 	}
 
 	if interned, ok := internPDFNameBytes(value.Bytes()); ok {
@@ -1140,14 +1216,13 @@ func (l *Lexer) scanNumber() (Token, error) {
 			return Token{}, err
 		}
 		value.WriteByte(ch)
-		l.column++
 	}
 
 	// Integer part
 	hasDigit := false
 	for {
 		ch, err = l.peekByte()
-		if err != nil || !unicode.IsDigit(rune(ch)) {
+		if err != nil || pdfCharClass[ch]&pdfCharDigit == 0 {
 			break
 		}
 		if _, err := l.readByte(); err != nil {
@@ -1155,7 +1230,6 @@ func (l *Lexer) scanNumber() (Token, error) {
 		}
 		value.WriteByte(ch)
 		hasDigit = true
-		l.column++
 	}
 
 	// Check for real number
@@ -1166,18 +1240,16 @@ func (l *Lexer) scanNumber() (Token, error) {
 			return Token{}, err
 		}
 		value.WriteByte(ch)
-		l.column++
 
 		for {
 			ch, err = l.peekByte()
-			if err != nil || !unicode.IsDigit(rune(ch)) {
+			if err != nil || pdfCharClass[ch]&pdfCharDigit == 0 {
 				break
 			}
 			if _, err := l.readByte(); err != nil {
 				return Token{}, err
 			}
 			value.WriteByte(ch)
-			l.column++
 		}
 
 		return Token{
@@ -1207,7 +1279,6 @@ func (l *Lexer) scanNumberBytes(startPos int) (TokenType, int64, float64, error)
 			realSign = -1
 		}
 		l.pos++
-		l.column++
 	}
 
 	hasDigit := false
@@ -1218,19 +1289,16 @@ func (l *Lexer) scanNumberBytes(startPos int) (TokenType, int64, float64, error)
 		intValue = intValue*10 + digit
 		realValue = realValue*10 + float64(digit)
 		l.pos++
-		l.column++
 		hasDigit = true
 	}
 
 	if l.pos < len(l.data) && l.data[l.pos] == '.' {
 		l.pos++
-		l.column++
 		fraction := 0.1
 		for l.pos < len(l.data) && l.data[l.pos] >= '0' && l.data[l.pos] <= '9' {
 			realValue += float64(l.data[l.pos]-'0') * fraction
 			fraction *= 0.1
 			l.pos++
-			l.column++
 		}
 		return TokenReal, 0, realSign * realValue, nil
 	}
@@ -1264,7 +1332,6 @@ func (l *Lexer) scanString() (Token, error) {
 			if b == ')' {
 				end := l.pos
 				l.pos++
-				l.column += (end - valueStart) + 1
 				return Token{
 					Type:  TokenString,
 					Value: string(l.data[valueStart:end]),
@@ -1274,7 +1341,6 @@ func (l *Lexer) scanString() (Token, error) {
 			if b == '(' || b == '\\' {
 				if l.pos > valueStart {
 					buf = append(buf, l.data[valueStart:l.pos]...)
-					l.column += l.pos - valueStart
 				}
 				break
 			}
@@ -1292,7 +1358,6 @@ func (l *Lexer) scanString() (Token, error) {
 		if err != nil {
 			return Token{}, err
 		}
-		l.column++
 
 		switch ch {
 		case '(':
@@ -1382,7 +1447,6 @@ func (l *Lexer) scanString() (Token, error) {
 				if _, err := l.readByte(); err != nil {
 					return Token{}, err
 				}
-				l.column++
 				buf = append(buf, next)
 			}
 		default:
@@ -1402,7 +1466,6 @@ func (l *Lexer) scanHexString() (Token, error) {
 			if b == '>' {
 				end := l.pos
 				l.pos++
-				l.column += (end - valueStart) + 1
 				if allHex {
 					return Token{
 						Type:  TokenHexString,
@@ -1439,7 +1502,6 @@ func (l *Lexer) scanHexString() (Token, error) {
 		if err != nil {
 			return Token{}, err
 		}
-		l.column++
 
 		if ch == '>' {
 			break
@@ -1464,17 +1526,15 @@ func (l *Lexer) scanKeyword() (Token, error) {
 	if l.bytesMode {
 		for l.pos < len(l.data) {
 			ch := l.data[l.pos]
-			if isPDFDelimiter(ch) {
+			if pdfCharClass[ch]&pdfCharDelimiter != 0 {
 				break
 			}
 			l.pos++
-			l.column++
 		}
 		// Guarantee forward progress on stray delimiters (e.g. unmatched ')', '{', '}')
 		// just like Poppler Lexer::getObj, preventing zero-progress infinite loops.
 		if l.pos == startPos && l.pos < len(l.data) {
 			l.pos++
-			l.column++
 		}
 		if value, ok := internPDFKeywordBytes(l.data[startPos:l.pos]); ok {
 			return Token{
@@ -1512,7 +1572,6 @@ func (l *Lexer) scanKeyword() (Token, error) {
 			return Token{}, err
 		}
 		value.WriteByte(ch)
-		l.column++
 	}
 
 	return Token{
@@ -1793,13 +1852,11 @@ func internPDFKeywordBytes(data []byte) (string, bool) {
 // isPDFWhitespace reports whether ch is a PDF white-space character per
 // ISO 32000-1 §7.2.2 Table 1 (including NUL 0x00, matching Poppler Lexer.cc:45-48).
 func isPDFWhitespace(ch byte) bool {
-	return ch == 0x00 || unicode.IsSpace(rune(ch))
+	return pdfCharClass[ch]&pdfCharWhitespace != 0
 }
 
 func isPDFDelimiter(ch byte) bool {
-	return isPDFWhitespace(ch) ||
-		ch == '(' || ch == ')' || ch == '<' || ch == '>' ||
-		ch == '[' || ch == ']' || ch == '/' || ch == '%'
+	return pdfCharClass[ch]&pdfCharDelimiter != 0
 }
 
 // readByte reads a single byte.
@@ -1836,7 +1893,7 @@ func (l *Lexer) peekByte() (byte, error) {
 
 // isHexDigit returns true if b is a hexadecimal digit.
 func isHexDigit(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+	return pdfCharClass[b]&pdfCharHex != 0
 }
 
 // hexDecode decodes two hex digits to a byte.

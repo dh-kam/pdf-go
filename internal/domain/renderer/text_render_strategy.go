@@ -50,6 +50,10 @@ func (e *Evaluator) advanceTextWithoutRendering(codeUnits []textCodeUnit, font e
 }
 
 func (e *Evaluator) captureTextWithoutRendering(codeUnits []textCodeUnit, font entity.Font, fontSize float64) {
+	if !e.extractText {
+		e.advanceTextWithoutRendering(codeUnits, font, fontSize)
+		return
+	}
 	for _, codeUnit := range codeUnits {
 		x, y := e.textPlacement.CurrentPosition(e)
 		dx := e.textPlacement.GlyphAdvance(e, codeUnit.code, font, fontSize)

@@ -447,6 +447,8 @@ func (c *lruCache) estimateSize(value interface{}) int64 {
 			return 0
 		}
 		return int64(len(v.Pix))
+	case interface{ CacheSizeBytes() int64 }:
+		return v.CacheSizeBytes()
 	default:
 		// Default to 1KB for unknown types
 		return 1024
@@ -607,6 +609,8 @@ func (c *PageCache) Invalidate(ctx context.Context, pageNum int) error {
 		var keysToDelete []domaincache.CacheKey
 		for key := range lru.entries {
 			if pk, ok := key.(pageCacheKey); ok && pk.pageNum == pageNum {
+				keysToDelete = append(keysToDelete, key)
+			} else if pnk, ok := key.(interface{ PageNumber() int }); ok && pnk.PageNumber() == pageNum {
 				keysToDelete = append(keysToDelete, key)
 			}
 		}

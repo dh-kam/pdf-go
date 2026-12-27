@@ -31,10 +31,16 @@ func (f *Font) GlyphIDByName(name string) (uint32, bool) {
 
 // FreeTypeBoundingBox returns face bbox data through the pure Go FreeType adapter when possible.
 func (f *Font) FreeTypeBoundingBox() (float64, float64, float64, float64, uint16, bool) {
-	if !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
+	if f == nil || !freeTypeGoAdapterEnabled() || len(f.data) == 0 || !freetype.IsAvailable() {
 		return 0, 0, 0, 0, 0, false
 	}
-	return freetype.GetFaceBoundingBox(f.data)
+	f.ftBBoxOnce.Do(func() {
+		xMin, yMin, xMax, yMax, units, ok := freetype.GetFaceBoundingBox(f.data)
+		f.ftBBox = [4]float64{xMin, yMin, xMax, yMax}
+		f.ftBBoxUnits = units
+		f.ftBBoxOK = ok
+	})
+	return f.ftBBox[0], f.ftBBox[1], f.ftBBox[2], f.ftBBox[3], f.ftBBoxUnits, f.ftBBoxOK
 }
 
 // EncodingName returns the CFF built-in encoding name for a character code when available.
@@ -147,7 +153,7 @@ func (f *Font) RenderGlyphPathTextMatrix(glyph uint32, sizePt float64, matrix [4
 	return freetype.RenderGlyphPathByIndexTextMatrix(f.data, glyph, sizePt, matrix)
 }
 
-func freeTypeGoAdapterEnabled() bool {
+var cffFreeTypeGoAdapterEnabled = func() bool {
 	switch os.Getenv("PDF_FREETYPE_GO") {
 	case "0", "false", "FALSE", "no", "NO", "off", "OFF":
 		return false
@@ -156,4 +162,8 @@ func freeTypeGoAdapterEnabled() bool {
 	default:
 		return true
 	}
+}()
+
+func freeTypeGoAdapterEnabled() bool {
+	return cffFreeTypeGoAdapterEnabled
 }

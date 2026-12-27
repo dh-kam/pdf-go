@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 // Package stream provides PDF stream handling and filtering.
 package stream
 

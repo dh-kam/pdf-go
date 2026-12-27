@@ -9,6 +9,23 @@ import (
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
 )
 
+// allFFBytes is a 4 KiB L1-resident table of 0xFF bytes used to blast white
+// paper spans into RGBA8/RGB8 output rows via runtime.memmove (AVX2/SIMD).
+var allFFBytes = func() [4096]byte {
+	var b [4096]byte
+	for i := range b {
+		b[i] = 0xFF
+	}
+	return b
+}()
+
+func fillWhiteBytes(dst []byte) {
+	for len(dst) > 0 {
+		n := copy(dst, allFFBytes[:])
+		dst = dst[n:]
+	}
+}
+
 // Image returns the rendered bitmap as an *image.RGBA (SplashBitmap::getRGBLine).
 //
 // Splash's internal RGB8 bitmap is packed [R,G,B] per pixel, no alpha plane in
@@ -16,32 +33,64 @@ import (
 // (concurrent_renderer, PNG encoder) get a fully opaque visible image.
 func (c *splashCanvas) Image() image.Image {
 	img := image.NewRGBA(image.Rect(0, 0, c.width, c.height))
-	if c.s == nil || c.s.bitmap == nil {
-		return img
+	c.writeRGBAStride(img.Pix, img.Stride)
+	return img
+}
+
+// WriteRGBA writes the rendered bitmap directly into dst as tightly packed
+// RGBA8 bytes (4 bytes/pixel), reusing dst's backing array when its capacity
+// is sufficient so callers (WASM, RenderPageRGBA) avoid an 8+ MB allocation.
+func (c *splashCanvas) WriteRGBA(dst []byte) ([]byte, int, int) {
+	if c == nil || c.width <= 0 || c.height <= 0 {
+		return dst[:0], 0, 0
+	}
+	need := c.width * c.height * 4
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	c.writeRGBAStride(dst, c.width*4)
+	return dst, c.width, c.height
+}
+
+func (c *splashCanvas) writeRGBAStride(dst []byte, dstStride int) {
+	if c == nil || c.s == nil || c.s.bitmap == nil {
+		return
 	}
 	bm := c.s.bitmap
-	src := bm.Data()
-	if len(src) == 0 {
-		return img
+	if len(bm.data) == 0 {
+		return
 	}
 	bpp := bytesPerPixel(bm.mode)
 	rs := bm.rowSize
 	if rs == 0 {
 		rs = bm.width * bpp
 	}
-	dst := img.Pix
-	dstStride := img.Stride
 	w := bm.width
 	h := bm.height
 	if w <= 0 || h <= 0 {
-		return img
+		return
 	}
 	switch bm.mode {
 	case ModeRGB8:
 		alpha := bm.Alpha()
 		compositePaper := usePopplerTransparentPageAlpha() && len(alpha) >= w*h
 		if compositePaper {
-			const white8 = uint64(0xFFFFFFFFFFFFFFFF)
+			src := bm.data
+			const allFF = uint64(0xFFFFFFFFFFFFFFFF)
+			pR, pG, pB := 255, 255, 255
+			if c.hasPaperBg {
+				pR, pG, pB = int(c.paperBg[0]), int(c.paperBg[1]), int(c.paperBg[2])
+			}
+			whitePaper := pR == 255 && pG == 255 && pB == 255
+			var paper8 uint64
+			if whitePaper {
+				paper8 = allFF
+			} else {
+				px := uint64(uint32(pR) | uint32(pG)<<8 | uint32(pB)<<16 | 0xFF000000)
+				paper8 = px | px<<32
+			}
 			for y := 0; y < h; y++ {
 				srcRow := src[y*rs : y*rs+w*3]
 				dstRow := dst[y*dstStride : y*dstStride+w*4]
@@ -53,73 +102,87 @@ func (c *splashCanvas) Image() image.Image {
 				for x+8 <= w {
 					aw := binary.LittleEndian.Uint64(alphaRow[x : x+8])
 					if aw == 0 {
-						binary.LittleEndian.PutUint64(dstRow[di:di+8], white8)
-						binary.LittleEndian.PutUint64(dstRow[di+8:di+16], white8)
-						binary.LittleEndian.PutUint64(dstRow[di+16:di+24], white8)
-						binary.LittleEndian.PutUint64(dstRow[di+24:di+32], white8)
+						if whitePaper {
+							startDi := di
+							x += 8
+							for x+32 <= w &&
+								(binary.LittleEndian.Uint64(alphaRow[x:x+8])|
+									binary.LittleEndian.Uint64(alphaRow[x+8:x+16])|
+									binary.LittleEndian.Uint64(alphaRow[x+16:x+24])|
+									binary.LittleEndian.Uint64(alphaRow[x+24:x+32])) == 0 {
+								x += 32
+							}
+							for x+8 <= w && binary.LittleEndian.Uint64(alphaRow[x:x+8]) == 0 {
+								x += 8
+							}
+							si = x * 3
+							di = x * 4
+							span := dstRow[startDi:di]
+							if len(span) <= len(allFFBytes) {
+								copy(span, allFFBytes[:len(span)])
+							} else {
+								fillWhiteBytes(span)
+							}
+							continue
+						}
+						binary.LittleEndian.PutUint64(dstRow[di:di+8], paper8)
+						binary.LittleEndian.PutUint64(dstRow[di+8:di+16], paper8)
+						binary.LittleEndian.PutUint64(dstRow[di+16:di+24], paper8)
+						binary.LittleEndian.PutUint64(dstRow[di+24:di+32], paper8)
 						x += 8
 						si += 24
 						di += 32
 						continue
 					}
-					if aw == white8 {
+					if aw == allFF {
 						packRGB8ToOpaqueRGBA8(dstRow[di:di+32], srcRow[si:si+24])
 						x += 8
 						si += 24
 						di += 32
 						continue
 					}
-					for k := 0; k < 8; k++ {
-						a := alphaRow[x]
-						if a == 0 {
-							dstRow[di+0] = 255
-							dstRow[di+1] = 255
-							dstRow[di+2] = 255
-							dstRow[di+3] = 255
-						} else if a == 255 {
-							dstRow[di+0] = srcRow[si+0]
-							dstRow[di+1] = srcRow[si+1]
-							dstRow[di+2] = srcRow[si+2]
-							dstRow[di+3] = 255
-						} else {
-							ai := int(a)
+					// Branchless paper composite: Div255((255-a)*p + a*v) is bit-identical
+					// to p when a==0 and v when a==255 for all a, p, v in [0..255].
+					if whitePaper {
+						for k := 0; k < 8; k++ {
+							ai := int(alphaRow[x])
 							invA255 := (255 - ai) * 255
-							dstRow[di+0] = byte(Div255(invA255 + ai*int(srcRow[si+0])))
-							dstRow[di+1] = byte(Div255(invA255 + ai*int(srcRow[si+1])))
-							dstRow[di+2] = byte(Div255(invA255 + ai*int(srcRow[si+2])))
-							dstRow[di+3] = 255
+							r := uint32(Div255(invA255 + ai*int(srcRow[si+0])))
+							g := uint32(Div255(invA255 + ai*int(srcRow[si+1])))
+							b := uint32(Div255(invA255 + ai*int(srcRow[si+2])))
+							binary.LittleEndian.PutUint32(dstRow[di:di+4], r|g<<8|b<<16|0xFF000000)
+							x++
+							si += 3
+							di += 4
 						}
-						x++
-						si += 3
-						di += 4
+					} else {
+						for k := 0; k < 8; k++ {
+							ai := int(alphaRow[x])
+							invA := 255 - ai
+							r := uint32(Div255(invA*pR + ai*int(srcRow[si+0])))
+							g := uint32(Div255(invA*pG + ai*int(srcRow[si+1])))
+							b := uint32(Div255(invA*pB + ai*int(srcRow[si+2])))
+							binary.LittleEndian.PutUint32(dstRow[di:di+4], r|g<<8|b<<16|0xFF000000)
+							x++
+							si += 3
+							di += 4
+						}
 					}
 				}
 				for x < w {
-					a := alphaRow[x]
-					if a == 0 {
-						dstRow[di+0] = 255
-						dstRow[di+1] = 255
-						dstRow[di+2] = 255
-						dstRow[di+3] = 255
-					} else if a == 255 {
-						dstRow[di+0] = srcRow[si+0]
-						dstRow[di+1] = srcRow[si+1]
-						dstRow[di+2] = srcRow[si+2]
-						dstRow[di+3] = 255
-					} else {
-						ai := int(a)
-						invA255 := (255 - ai) * 255
-						dstRow[di+0] = byte(Div255(invA255 + ai*int(srcRow[si+0])))
-						dstRow[di+1] = byte(Div255(invA255 + ai*int(srcRow[si+1])))
-						dstRow[di+2] = byte(Div255(invA255 + ai*int(srcRow[si+2])))
-						dstRow[di+3] = 255
-					}
+					ai := int(alphaRow[x])
+					invA := 255 - ai
+					r := uint32(Div255(invA*pR + ai*int(srcRow[si+0])))
+					g := uint32(Div255(invA*pG + ai*int(srcRow[si+1])))
+					b := uint32(Div255(invA*pB + ai*int(srcRow[si+2])))
+					binary.LittleEndian.PutUint32(dstRow[di:di+4], r|g<<8|b<<16|0xFF000000)
 					x++
 					si += 3
 					di += 4
 				}
 			}
 		} else {
+			src := bm.Data()
 			for y := 0; y < h; y++ {
 				srcRow := src[y*rs : y*rs+w*3]
 				dstRow := dst[y*dstStride : y*dstStride+w*4]
@@ -147,6 +210,7 @@ func (c *splashCanvas) Image() image.Image {
 		alpha := bm.Alpha()
 		compositePaper := usePopplerTransparentPageAlpha() && len(alpha) >= w*h
 		if compositePaper {
+			src := bm.data
 			for y := 0; y < h; y++ {
 				srcRow := src[y*rs : y*rs+w]
 				dstRow := dst[y*dstStride : y*dstStride+w*4]
@@ -156,24 +220,14 @@ func (c *splashCanvas) Image() image.Image {
 				_ = alphaRow[w-1]
 				di := 0
 				for x := 0; x < w; x++ {
-					a := alphaRow[x]
-					var v byte
-					if a == 0 {
-						v = 255
-					} else if a == 255 {
-						v = srcRow[x]
-					} else {
-						ai := int(a)
-						v = byte(Div255((255-ai)*255 + ai*int(srcRow[x])))
-					}
-					dstRow[di+0] = v
-					dstRow[di+1] = v
-					dstRow[di+2] = v
-					dstRow[di+3] = 255
+					ai := int(alphaRow[x])
+					v := uint32(Div255((255-ai)*255 + ai*int(srcRow[x])))
+					binary.LittleEndian.PutUint32(dstRow[di:di+4], v|v<<8|v<<16|0xFF000000)
 					di += 4
 				}
 			}
 		} else {
+			src := bm.Data()
 			for y := 0; y < h; y++ {
 				srcRow := src[y*rs : y*rs+w]
 				dstRow := dst[y*dstStride : y*dstStride+w*4]
@@ -181,17 +235,13 @@ func (c *splashCanvas) Image() image.Image {
 				_ = dstRow[w*4-1]
 				di := 0
 				for x := 0; x < w; x++ {
-					v := srcRow[x]
-					dstRow[di+0] = v
-					dstRow[di+1] = v
-					dstRow[di+2] = v
-					dstRow[di+3] = 255
+					v := uint32(srcRow[x])
+					binary.LittleEndian.PutUint32(dstRow[di:di+4], v|v<<8|v<<16|0xFF000000)
 					di += 4
 				}
 			}
 		}
 	}
-	return img
 }
 
 // NewAnnotationMaskCanvas returns a Splash-backed temporary canvas for
@@ -280,8 +330,16 @@ func (c *splashCanvas) applyAnnotationMultiplyMaskSplash(mask *splashCanvas, fil
 		return
 	}
 	data := bm.Data()
-	maskData := maskBM.Data()
-	if len(data) == 0 || len(maskData) == 0 {
+	maskAlphaPlane := maskBM.Alpha()
+	useAlphaMask := mask.annotationMask && len(maskAlphaPlane) >= maskBM.width*maskBM.height
+	var maskData []byte
+	if !useAlphaMask {
+		maskData = maskBM.Data()
+		if len(maskData) == 0 {
+			return
+		}
+	}
+	if len(data) == 0 {
 		return
 	}
 	bounds := image.Rect(0, 0, bm.width, bm.height).Intersect(image.Rect(0, 0, maskBM.width, maskBM.height))
@@ -296,8 +354,6 @@ func (c *splashCanvas) applyAnnotationMultiplyMaskSplash(mask *splashCanvas, fil
 	if maskRS == 0 {
 		maskRS = maskBM.width * 3
 	}
-	maskAlphaPlane := maskBM.Alpha()
-	useAlphaMask := mask.annotationMask && len(maskAlphaPlane) >= maskBM.width*maskBM.height
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		row := y * rs
 		maskRow := y * maskRS
@@ -422,8 +478,7 @@ func (c *splashCanvas) RGB8Scanline(y int, dst []byte) bool {
 	if y < 0 || y >= h || w <= 0 || len(dst) < w*3 {
 		return false
 	}
-	src := bm.Data()
-	if len(src) == 0 {
+	if len(bm.data) == 0 {
 		return false
 	}
 	rs := bm.rowSize
@@ -433,12 +488,13 @@ func (c *splashCanvas) RGB8Scanline(y int, dst []byte) bool {
 	out := dst[:w*3]
 	switch bm.mode {
 	case ModeRGB8:
-		srcRow := src[y*rs : y*rs+w*3]
 		alpha := bm.Alpha()
 		if !usePopplerTransparentPageAlpha() || len(alpha) < w*h {
-			copy(out, srcRow)
+			src := bm.Data()
+			copy(out, src[y*rs:y*rs+w*3])
 			return true
 		}
+		srcRow := bm.data[y*rs : y*rs+w*3]
 		alphaRow := alpha[y*w : y*w+w]
 		_ = srcRow[w*3-1]
 		_ = out[w*3-1]
@@ -448,36 +504,50 @@ func (c *splashCanvas) RGB8Scanline(y int, dst []byte) bool {
 		for x+8 <= w {
 			aw := binary.LittleEndian.Uint64(alphaRow[x : x+8])
 			if aw == 0 {
-				binary.LittleEndian.PutUint64(out[off:off+8], allOpaque)
-				binary.LittleEndian.PutUint64(out[off+8:off+16], allOpaque)
-				binary.LittleEndian.PutUint64(out[off+16:off+24], allOpaque)
+				startOff := off
 				x += 8
-				off += 24
+				for x+32 <= w &&
+					(binary.LittleEndian.Uint64(alphaRow[x:x+8])|
+						binary.LittleEndian.Uint64(alphaRow[x+8:x+16])|
+						binary.LittleEndian.Uint64(alphaRow[x+16:x+24])|
+						binary.LittleEndian.Uint64(alphaRow[x+24:x+32])) == 0 {
+					x += 32
+				}
+				for x+8 <= w && binary.LittleEndian.Uint64(alphaRow[x:x+8]) == 0 {
+					x += 8
+				}
+				off = x * 3
+				span := out[startOff:off]
+				if len(span) <= len(allFFBytes) {
+					copy(span, allFFBytes[:len(span)])
+				} else {
+					fillWhiteBytes(span)
+				}
 				continue
 			}
 			if aw == allOpaque {
-				copy(out[off:off+24], srcRow[off:off+24])
+				startOff := off
 				x += 8
-				off += 24
+				for x+32 <= w &&
+					(binary.LittleEndian.Uint64(alphaRow[x:x+8])&
+						binary.LittleEndian.Uint64(alphaRow[x+8:x+16])&
+						binary.LittleEndian.Uint64(alphaRow[x+16:x+24])&
+						binary.LittleEndian.Uint64(alphaRow[x+24:x+32])) == allOpaque {
+					x += 32
+				}
+				for x+8 <= w && binary.LittleEndian.Uint64(alphaRow[x:x+8]) == allOpaque {
+					x += 8
+				}
+				off = x * 3
+				copy(out[startOff:off], srcRow[startOff:off])
 				continue
 			}
 			for k := 0; k < 8; k++ {
-				a := alphaRow[x]
-				if a == 0 {
-					out[off+0] = 255
-					out[off+1] = 255
-					out[off+2] = 255
-				} else if a == 255 {
-					out[off+0] = srcRow[off+0]
-					out[off+1] = srcRow[off+1]
-					out[off+2] = srcRow[off+2]
-				} else {
-					ai := int(a)
-					invA255 := (255 - ai) * 255
-					out[off+0] = byte(Div255(invA255 + ai*int(srcRow[off+0])))
-					out[off+1] = byte(Div255(invA255 + ai*int(srcRow[off+1])))
-					out[off+2] = byte(Div255(invA255 + ai*int(srcRow[off+2])))
-				}
+				ai := int(alphaRow[x])
+				invA255 := (255 - ai) * 255
+				out[off+0] = byte(Div255(invA255 + ai*int(srcRow[off+0])))
+				out[off+1] = byte(Div255(invA255 + ai*int(srcRow[off+1])))
+				out[off+2] = byte(Div255(invA255 + ai*int(srcRow[off+2])))
 				x++
 				off += 3
 			}
@@ -504,11 +574,11 @@ func (c *splashCanvas) RGB8Scanline(y int, dst []byte) bool {
 		}
 		return true
 	case ModeMono8:
-		srcRow := src[y*rs : y*rs+w]
 		alpha := bm.Alpha()
 		compositePaper := usePopplerTransparentPageAlpha() && len(alpha) >= w*h
 		off := 0
 		if compositePaper {
+			srcRow := bm.data[y*rs : y*rs+w]
 			alphaRow := alpha[y*w : y*w+w]
 			for x := 0; x < w; x++ {
 				a := alphaRow[x]
@@ -527,6 +597,7 @@ func (c *splashCanvas) RGB8Scanline(y int, dst []byte) bool {
 				off += 3
 			}
 		} else {
+			srcRow := bm.Data()[y*rs : y*rs+w]
 			for x := 0; x < w; x++ {
 				v := srcRow[x]
 				out[off+0] = v
@@ -551,6 +622,7 @@ func (c *splashCanvas) ReleaseTransientCaches() {
 		releaseGlyphCache(c.glyphCache)
 		c.glyphCache = nil
 	}
+	c.textRun = textRunGlyphCache{}
 	c.textClipPath = nil
 	c.pendingFillTilingPattern = nil
 	c.pendingFillShadingPattern = nil
@@ -582,6 +654,8 @@ func TrimMemoryPools() {
 		}
 	}
 	for glyphCachePool.Get() != nil {
+	}
+	for splashStatePool.Get() != nil {
 	}
 	xpath.TrimMemoryPools()
 }

@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 //revive:disable:exported
 //nolint:unused
 package canvas

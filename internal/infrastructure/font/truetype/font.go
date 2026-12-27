@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"sync"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -15,12 +16,22 @@ import (
 
 // Font represents a TrueType/OpenType font.
 type Font struct {
-	file       *FontFile
-	name       string
-	data       []byte
-	ftFaceOnce sync.Once
-	ftFace     *ftcgo.FaceHandle
+	file           *FontFile
+	name           string
+	data           []byte
+	ftFaceOnce     sync.Once
+	ftFace         *ftcgo.FaceHandle
+	renderableOnce sync.Once
+	renderable     bool
 }
+
+var ttPlaceholderGlyphNames = func() [256]string {
+	var names [256]string
+	for i := range names {
+		names[i] = "glyph" + strconv.Itoa(i)
+	}
+	return names
+}()
 
 // NewFont creates a new TrueType font from a file path.
 func NewFont(path string) (*Font, error) {
@@ -81,7 +92,52 @@ func (f *Font) CharCodeToGlyph(code uint32) (uint32, error) {
 func (f *Font) GlyphName(glyph uint32) string {
 	// For now, return a placeholder name
 	// A full implementation would use the post table
-	return fmt.Sprintf("glyph%d", glyph)
+	if glyph < uint32(len(ttPlaceholderGlyphNames)) {
+		return ttPlaceholderGlyphNames[glyph]
+	}
+	return "glyph" + strconv.FormatUint(uint64(glyph), 10)
+}
+
+// IsRenderable reports whether at least one standard probe glyph has a non-empty
+// renderable TrueType outline, memoizing the result across font resolutions.
+// Rejects OpenType-CFF (OTTO) and corrupt glyf tables identically to probing RenderGlyph.
+func (f *Font) IsRenderable() bool {
+	if f == nil || f.file == nil {
+		return false
+	}
+	f.renderableOnce.Do(func() {
+		f.renderable = f.probeRenderable()
+	})
+	return f.renderable
+}
+
+func (f *Font) probeRenderable() bool {
+	if f.file == nil || f.file.Glyf == nil {
+		return false
+	}
+	probeGlyph := func(ch uint32) bool {
+		glyph, err := f.CharCodeToGlyph(ch)
+		if err != nil {
+			return false
+		}
+		gd, err := f.file.GetGlyphData(uint16(glyph))
+		if err != nil || gd == nil || gd.NumberOfContours == 0 {
+			return false
+		}
+		path, err := f.RenderGlyph(glyph, 12)
+		return err == nil && path != nil && len(path.Commands) > 0
+	}
+	for _, ch := range [4]uint32{'A', 'a', '0', ' '} {
+		if probeGlyph(ch) {
+			return true
+		}
+	}
+	for ch := uint32(1); ch <= 10; ch++ {
+		if probeGlyph(ch) {
+			return true
+		}
+	}
+	return false
 }
 
 // GlyphIDByName resolves an Adobe glyph name to a TrueType glyph ID following

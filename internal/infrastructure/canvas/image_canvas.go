@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 // Package canvas provides canvas implementations for PDF rendering.
 //
 //revive:disable:exported
@@ -390,6 +392,39 @@ func (c *ImageCanvas) SetClipPathDirect(elements []interface{}, fillRule graphic
 			}
 		} else if cmd, ok := elem.(graphics.PathCommand); ok {
 			clipPath.AddCommand(cmd)
+		}
+	}
+	clipPath.SetFillRule(fillRule)
+	c.clipPath = clipPath
+	c.currentPath = graphics.NewPath()
+	c.updateClipMask(previousClipPath)
+}
+
+// SetClipPathObject sets a clipping path directly from an evaluator *renderer.Path
+// without boxing path elements into []interface{} or using reflection.
+func (c *ImageCanvas) SetClipPathObject(path *renderer.Path, fillRule graphics.FillRule) {
+	if path == nil {
+		return
+	}
+	previousClipPath := c.clipPath
+	clipPath := graphics.NewPath()
+	n := path.ElementCount()
+	for i := 0; i < n; i++ {
+		typ, x1, y1, x2, y2, x, y, ok := path.ElementAt(i)
+		if !ok {
+			continue
+		}
+		switch typ {
+		case renderer.PathMoveTo:
+			clipPath.AddCommand(&graphics.MoveTo{X: x, Y: y})
+		case renderer.PathLineTo:
+			clipPath.AddCommand(&graphics.LineTo{X: x, Y: y})
+		case renderer.PathCurveTo:
+			clipPath.AddCommand(&graphics.CurveTo{
+				X1: x1, Y1: y1, X2: x2, Y2: y2, X3: x, Y3: y,
+			})
+		case renderer.PathClose:
+			clipPath.AddCommand(&graphics.ClosePath{})
 		}
 	}
 	clipPath.SetFillRule(fillRule)

@@ -189,7 +189,19 @@ func (s *Splash) SetMirrorStrokeNormals(mirror bool) { s.mirrorStrokeNormals = m
 
 // SetBlendFunc installs the per-pixel blend formula (Splash.cc:1697-1700,
 // SplashState::blendFunc). Pass nil for the default Normal blend.
-func (s *Splash) SetBlendFunc(f BlendFunc) { s.state.blendFunc = f }
+func (s *Splash) SetBlendFunc(f BlendFunc) {
+	s.state.blendFunc = f
+	if f == nil {
+		s.state.blendKind = blendKindNormal
+	} else {
+		s.state.blendKind = blendKindOther
+	}
+}
+
+func (s *Splash) setBlendFuncWithKind(f BlendFunc, kind uint8) {
+	s.state.blendFunc = f
+	s.state.blendKind = kind
+}
 
 // SetSoftMask installs a single-channel ModeMono8 alpha mask consulted per
 // pixel inside the AA pipe (Splash.cc:1709-1712 + Splash.cc:475-485,
@@ -255,7 +267,7 @@ func (s *Splash) ResetTransfer() {
 
 // SaveState pushes the current state onto the stack (Splash.cc:1737).
 func (s *Splash) SaveState() {
-	clone := s.state.copy()
+	clone := s.state.copyPooledCoW()
 	clone.next = s.state
 	s.state = clone
 }
@@ -265,24 +277,38 @@ func (s *Splash) RestoreState() error {
 	if s.state == nil || s.state.next == nil {
 		return ErrNoSave
 	}
-	s.state = s.state.next
+	popped := s.state
+	s.state = popped.next
+	if !popped.clipShared && len(s.groupStack) == 0 {
+		if clip, ok := popped.clip.(*xpath.Clip); ok && clip != nil {
+			xpath.ReleaseClip(clip)
+		}
+	}
+	releaseSplashState(popped)
 	return nil
 }
 
 // ClipResetToRect destructively replaces the clip with a rectangle (Splash.cc:1694).
 func (s *Splash) ClipResetToRect(x0, y0, x1, y1 float64) {
-	s.ensureClip().ResetToRect(x0, y0, x1, y1)
+	if s.state.clipShared {
+		clip := xpath.NewClip(0, 0, s.bitmap.Width()-1, s.bitmap.Height()-1, s.vectorAA)
+		s.state.clip = clip
+		s.state.clipShared = false
+		clip.ResetToRect(x0, y0, x1, y1)
+		return
+	}
+	s.ensureWritableClip().ResetToRect(x0, y0, x1, y1)
 }
 
 // ClipToRect intersects the clip with a rectangle (Splash.cc:1699).
 func (s *Splash) ClipToRect(x0, y0, x1, y1 float64) error {
-	_ = s.ensureClip().ClipToRect(x0, y0, x1, y1)
+	_ = s.ensureWritableClip().ClipToRect(x0, y0, x1, y1)
 	return nil
 }
 
 // ClipToPath intersects the clip with a path (Splash.cc:1704).
 func (s *Splash) ClipToPath(p *xpath.Path, eo bool) error {
-	return s.ensureClip().ClipToPath(p, s.state.matrix, s.state.flatness, eo)
+	return s.ensureWritableClip().ClipToPath(p, s.state.matrix, s.state.flatness, eo)
 }
 
 func (s *Splash) ensureClip() *xpath.Clip {
@@ -291,6 +317,22 @@ func (s *Splash) ensureClip() *xpath.Clip {
 	}
 	clip := xpath.NewClip(0, 0, s.bitmap.Width()-1, s.bitmap.Height()-1, s.vectorAA)
 	s.state.clip = clip
+	s.state.clipShared = false
+	return clip
+}
+
+func (s *Splash) ensureWritableClip() *xpath.Clip {
+	if clip, ok := s.state.clip.(*xpath.Clip); ok && clip != nil {
+		if s.state.clipShared {
+			clip = clip.Clone()
+			s.state.clip = clip
+			s.state.clipShared = false
+		}
+		return clip
+	}
+	clip := xpath.NewClip(0, 0, s.bitmap.Width()-1, s.bitmap.Height()-1, s.vectorAA)
+	s.state.clip = clip
+	s.state.clipShared = false
 	return clip
 }
 

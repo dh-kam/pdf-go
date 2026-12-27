@@ -59,6 +59,29 @@ type glyphCacheEntry struct {
 	valid bool
 }
 
+type textRunGlyphCache struct {
+	valid       bool
+	font        entity.Font
+	fontSize    float64
+	gt          [4]float64
+	sizeQ       int64
+	gtQ         [4]int64
+	axisAligned bool
+	scaleX      float64
+	scaleY      float64
+	dpi         int
+	hasDPI      bool
+	cacheH      float64
+	mpr         splashMatrixPhasedRenderer
+	hasMPR      bool
+	tpr         splashTransformedPhasedRenderer
+	hasTPR      bool
+	pr          entity.BitmapGlyphRendererPhased
+	hasPR       bool
+	br          entity.BitmapGlyphRenderer
+	hasBR       bool
+}
+
 const splashGlyphTransformCacheScale = 1 << 16
 
 func (c *splashCanvas) paintType3GlyphCacheRectFringe(path *xpath.Path) {
@@ -201,6 +224,65 @@ func (c *splashCanvas) DrawTextUserSpace(text string, x, y float64, ctm [6]float
 	c.textUserSpace = false
 	c.textCTM = [6]float64{}
 	return err
+}
+
+// DrawGlyphUserSpace renders a single character code at PDF user-space (x, y)
+// using ctm, skipping string splitting, cursor updates, and unused GetGlyphWidth
+// lookups when the evaluator drives per-glyph positioning.
+func (c *splashCanvas) DrawGlyphUserSpace(charCode uint32, x, y float64, ctm [6]float64, font entity.Font, fontSize float64) error {
+	if font == nil || c.s == nil || c.s.bitmap == nil {
+		return nil
+	}
+	glyph, err := font.CharCodeToGlyph(charCode)
+	if err != nil {
+		return nil
+	}
+	userToSplash := c.deviceMatrixForCTM(ctm)
+	glyphX, glyphY := splashTransformPoint(userToSplash, x, y)
+	if c.debugGT {
+		phaseXSlot := splashGlyphXPhaseSlotForTransform(glyphX, font, fontSize, c.glyphTransform)
+		fracX := glyphX - math.Floor(glyphX)
+		fracY := glyphY - math.Floor(glyphY)
+		cacheH := splashGlyphCacheHeightForTransform(font, fontSize, c.glyphTransform)
+		fmt.Fprintf(os.Stderr, "showGlyph font=%q code=%d glyph=%d renderMode=%d x=%.17g y=%.17g glyphXY=(%.17g,%.17g) frac=(%.17g,%.17g) phase=(%.2f,0.00) cacheH=%.4f userSpace=%t ctm=%v fillPattern=%T matrix=%v\n",
+			font.Name(), charCode, glyph, c.textRenderMode, x, y, glyphX, glyphY, fracX, fracY, phaseXSlot, cacheH, true, ctm, c.s.state.fillPattern, c.s.state.matrix)
+	}
+	if c.textRenderMode == 0 {
+		gb, ok := c.fetchGlyphPhasedValue(font, glyph, fontSize, glyphX, glyphY)
+		if ok && gb.W > 0 && gb.H > 0 {
+			_ = c.s.FillGlyph(glyphX, glyphY, &gb)
+		}
+		return nil
+	}
+	doFill := splashTextRenderModeFills(c.textRenderMode)
+	doStroke := splashTextRenderModeStrokes(c.textRenderMode)
+	doClip := splashTextRenderModeClips(c.textRenderMode)
+	var clipPath *xpath.Path
+	if doFill && doStroke {
+		path := c.glyphRenderPath(font, glyph, fontSize, glyphX, glyphY)
+		clipPath = path
+		_ = c.fillStrokeTextPath(path)
+	} else if doFill {
+		if doClip {
+			clipPath = c.glyphRenderPath(font, glyph, fontSize, glyphX, glyphY)
+		}
+		gb, ok := c.fetchGlyphPhasedValue(font, glyph, fontSize, glyphX, glyphY)
+		if ok && gb.W > 0 && gb.H > 0 {
+			_ = c.s.FillGlyph(glyphX, glyphY, &gb)
+		}
+	}
+	if !doFill && doStroke {
+		path := c.glyphRenderPath(font, glyph, fontSize, glyphX, glyphY)
+		clipPath = path
+		_ = c.strokeTextPath(path)
+	}
+	if !doFill && !doStroke && doClip {
+		clipPath = c.glyphRenderPath(font, glyph, fontSize, glyphX, glyphY)
+	}
+	if doClip {
+		c.appendTextClipPath(clipPath)
+	}
+	return nil
 }
 
 // BeginPDFTextObject marks a PDF BT scope. Poppler keeps the text clipping
@@ -588,6 +670,55 @@ func (c *splashCanvas) fetchGlyphPhased(font entity.Font, glyph uint32, fontSize
 	return &gb
 }
 
+func (c *splashCanvas) resolveTextRunCache(font entity.Font, fontSize float64, gt [4]float64) *textRunGlyphCache {
+	tr := &c.textRun
+	if tr.valid && tr.font == font && tr.fontSize == fontSize && tr.gt == gt {
+		return tr
+	}
+	*tr = textRunGlyphCache{
+		valid:    true,
+		font:     font,
+		fontSize: fontSize,
+		gt:       gt,
+		sizeQ:    int64(math.Round(fontSize * 64)),
+		gtQ: [4]int64{
+			int64(math.Round(gt[0] * splashGlyphTransformCacheScale)),
+			int64(math.Round(gt[1] * splashGlyphTransformCacheScale)),
+			int64(math.Round(gt[2] * splashGlyphTransformCacheScale)),
+			int64(math.Round(gt[3] * splashGlyphTransformCacheScale)),
+		},
+		axisAligned: math.Abs(gt[1]) < 1e-6 && math.Abs(gt[2]) < 1e-6 && gt[0] > 0 && gt[3] > 0,
+	}
+	if c.useFTFastPath {
+		tr.cacheH = splashGlyphCacheHeightForTransform(font, fontSize, gt)
+		if !tr.axisAligned {
+			tr.scaleY = math.Hypot(gt[2], gt[3])
+			if tr.scaleY > 0 {
+				tr.mpr, tr.hasMPR = unwrapSplashMatrixPhasedRenderer(font)
+			}
+		} else {
+			tr.scaleX = math.Abs(gt[0])
+			tr.scaleY = math.Abs(gt[3])
+			if tr.scaleX > 0 && tr.scaleY > 0 {
+				tr.tpr, tr.hasTPR = unwrapSplashTransformedPhasedRenderer(font)
+			}
+			if math.Abs(gt[0]-gt[3]) < 0.01 {
+				scale := 0.5 * (gt[0] + gt[3])
+				dpi := int(math.Round(72 * scale))
+				if dpi > 0 {
+					tr.dpi = dpi
+					tr.hasDPI = true
+					tr.pr, tr.hasPR = unwrapSplashPhasedRenderer(font)
+					if !tr.hasPR {
+						tr.br, tr.hasBR = unwrapSplashBitmapRenderer(font)
+					}
+				}
+			}
+		}
+	}
+	return tr
+}
+
 func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fontSize, phaseX, phaseY float64) (GlyphBitmap, bool) {
 	if c.glyphCache == nil {
 		c.glyphCache = acquireGlyphCache()
@@ -596,33 +727,24 @@ func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fon
 	if gt == ([4]float64{}) {
 		gt = [4]float64{1, 0, 0, 1}
 	}
-	// Quantise the linear part of the glyph transform so cache keys are
-	// stable across float jitter while still distinguishing different scales
-	// (e.g. cached entries at 150 DPI vs 72 DPI must not collide).
-	gtQ := [4]int64{
-		int64(math.Round(gt[0] * splashGlyphTransformCacheScale)),
-		int64(math.Round(gt[1] * splashGlyphTransformCacheScale)),
-		int64(math.Round(gt[2] * splashGlyphTransformCacheScale)),
-		int64(math.Round(gt[3] * splashGlyphTransformCacheScale)),
-	}
+	tr := c.resolveTextRunCache(font, fontSize, gt)
+	gtQ := tr.gtQ
+	sizeQ := tr.sizeQ
 
 	// Try FreeType bitmap fast path first (matches ImageCanvas behaviour and
 	// Poppler's SplashFTFont::makeGlyph). Rotated/sheared glyphs use the full
 	// 2x2 matrix path; axis-aligned glyphs keep the existing scale-only path.
 	// Set SPLASH_DISABLE_FT_GLYPH=1 to force the path-based fallback.
-	useFTFastPath := c.useFTFastPath
-	axisAligned := math.Abs(gt[1]) < 1e-6 && math.Abs(gt[2]) < 1e-6 && gt[0] > 0 && gt[3] > 0
-	if useFTFastPath && !axisAligned {
-		scaleY := math.Hypot(gt[2], gt[3])
-		if mpr, ok := unwrapSplashMatrixPhasedRenderer(font); ok && scaleY > 0 {
-			phaseXSlot := splashGlyphXPhaseSlotForTransform(phaseX, font, fontSize, gt)
+	if c.useFTFastPath && !tr.axisAligned {
+		if tr.hasMPR {
+			phaseXSlot := splashGlyphXPhaseSlotForCacheHeight(phaseX, tr.cacheH)
 			phaseYSlot := 0.0
 			phaseXQ := splashGlyphPhaseQ(phaseXSlot)
 			phaseYQ := splashGlyphPhaseQ(phaseYSlot)
 			key := glyphCacheKey{
 				font:    font,
 				glyph:   glyph,
-				sizeQ:   int64(math.Round(fontSize * 64)),
+				sizeQ:   sizeQ,
 				gtQ:     gtQ,
 				phaseXQ: phaseXQ,
 				phaseYQ: phaseYQ,
@@ -630,7 +752,7 @@ func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fon
 			if entry, ok := c.glyphCache[key]; ok {
 				return entry.gb, entry.valid
 			}
-			buf, bw, bh, bleft, btop, err := mpr.RenderGlyphBitmapMatrixPhased(glyph, fontSize, gt, phaseXSlot, phaseYSlot)
+			buf, bw, bh, bleft, btop, err := tr.mpr.RenderGlyphBitmapMatrixPhased(glyph, fontSize, gt, phaseXSlot, phaseYSlot)
 			if err == nil && len(buf) > 0 && bw > 0 && bh > 0 {
 				gb := GlyphBitmap{
 					X:    -bleft,
@@ -649,27 +771,16 @@ func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fon
 			}
 		}
 	}
-	if useFTFastPath && axisAligned {
-		// Prefer the Transformed (axis-anisotropic) phased renderer when the
-		// font supports it: this mirrors ImageCanvas.DrawText
-		// (image_canvas_text.go:46) and Poppler's SplashFTFont path which
-		// passes pixel_size_x / pixel_size_y separately to FreeType. Even when
-		// scaleX==scaleY, the Transformed entry point uses a slightly different
-		// pixel_size formula (size_pt*scale vs size_pt*dpi/72) — the resulting
-		// 1e-3 float jitter triggers different FT 26.6 fixed-point rounding,
-		// producing visibly different glyph alpha edges (GeoTopo p96 cm-super
-		// colon dot: 14k splash-only diff pixels vs canvas).
-		scaleX := math.Abs(gt[0])
-		scaleY := math.Abs(gt[3])
-		if tpr, ok := unwrapSplashTransformedPhasedRenderer(font); ok && scaleX > 0 && scaleY > 0 {
-			phaseXSlot := splashGlyphXPhaseSlotForTransform(phaseX, font, fontSize, gt)
+	if c.useFTFastPath && tr.axisAligned {
+		if tr.hasTPR {
+			phaseXSlot := splashGlyphXPhaseSlotForCacheHeight(phaseX, tr.cacheH)
 			phaseYSlot := 0.0
 			phaseXQ := splashGlyphPhaseQ(phaseXSlot)
 			phaseYQ := splashGlyphPhaseQ(phaseYSlot)
 			key := glyphCacheKey{
 				font:    font,
 				glyph:   glyph,
-				sizeQ:   int64(math.Round(fontSize * 64)),
+				sizeQ:   sizeQ,
 				gtQ:     gtQ,
 				phaseXQ: phaseXQ,
 				phaseYQ: phaseYQ,
@@ -677,7 +788,7 @@ func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fon
 			if entry, ok := c.glyphCache[key]; ok {
 				return entry.gb, entry.valid
 			}
-			buf, bw, bh, bleft, btop, err := tpr.RenderGlyphBitmapTransformedPhased(glyph, fontSize, scaleX, scaleY, phaseXSlot, phaseYSlot)
+			buf, bw, bh, bleft, btop, err := tr.tpr.RenderGlyphBitmapTransformedPhased(glyph, fontSize, tr.scaleX, tr.scaleY, phaseXSlot, phaseYSlot)
 			if err == nil && len(buf) > 0 && bw > 0 && bh > 0 {
 				gb := GlyphBitmap{
 					X:    -bleft,
@@ -690,79 +801,69 @@ func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fon
 				c.glyphCache[key] = glyphCacheEntry{gb: gb, valid: true}
 				if c.debugGT {
 					fmt.Fprintf(os.Stderr, "fetchGlyph(FT-transformed) font=%s glyph=%d size=%.8f sx=%.8f sy=%.8f phase=(%.2f,%.2f) bw=%d bh=%d bleft=%d btop=%d\n",
-						font.Name(), glyph, fontSize, scaleX, scaleY, phaseXSlot, phaseYSlot, bw, bh, bleft, btop)
+						font.Name(), glyph, fontSize, tr.scaleX, tr.scaleY, phaseXSlot, phaseYSlot, bw, bh, bleft, btop)
 				}
 				return gb, true
 			}
 		}
-		if math.Abs(gt[0]-gt[3]) < 0.01 {
-			scale := 0.5 * (gt[0] + gt[3])
-			dpi := int(math.Round(72 * scale))
-			if dpi > 0 {
-				if pr, ok := unwrapSplashPhasedRenderer(font); ok {
-					phaseXSlot := splashGlyphXPhaseSlotForTransform(phaseX, font, fontSize, gt)
-					phaseYSlot := 0.0
-					phaseXQ := splashGlyphPhaseQ(phaseXSlot)
-					phaseYQ := splashGlyphPhaseQ(phaseYSlot)
-					key := glyphCacheKey{
-						font:    font,
-						glyph:   glyph,
-						sizeQ:   int64(math.Round(fontSize * 64)),
-						gtQ:     gtQ,
-						phaseXQ: phaseXQ,
-						phaseYQ: phaseYQ,
+		if tr.hasDPI {
+			if tr.hasPR {
+				phaseXSlot := splashGlyphXPhaseSlotForCacheHeight(phaseX, tr.cacheH)
+				phaseYSlot := 0.0
+				phaseXQ := splashGlyphPhaseQ(phaseXSlot)
+				phaseYQ := splashGlyphPhaseQ(phaseYSlot)
+				key := glyphCacheKey{
+					font:    font,
+					glyph:   glyph,
+					sizeQ:   sizeQ,
+					gtQ:     gtQ,
+					phaseXQ: phaseXQ,
+					phaseYQ: phaseYQ,
+				}
+				if entry, ok := c.glyphCache[key]; ok {
+					return entry.gb, entry.valid
+				}
+				buf, bw, bh, bleft, btop, err := tr.pr.RenderGlyphBitmapPhased(glyph, fontSize, tr.dpi, phaseXSlot, phaseYSlot)
+				if err == nil && len(buf) > 0 && bw > 0 && bh > 0 {
+					gb := GlyphBitmap{
+						X:    -bleft,
+						Y:    btop,
+						W:    bw,
+						H:    bh,
+						AA:   true,
+						Data: buf,
 					}
-					if entry, ok := c.glyphCache[key]; ok {
-						return entry.gb, entry.valid
+					c.glyphCache[key] = glyphCacheEntry{gb: gb, valid: true}
+					if c.debugGT {
+						fmt.Fprintf(os.Stderr, "fetchGlyph(FT) font=%s glyph=%d size=%.8f dpi=%d phase=(%.2f,%.2f) bw=%d bh=%d bleft=%d btop=%d\n",
+							font.Name(), glyph, fontSize, tr.dpi, phaseXSlot, phaseYSlot, bw, bh, bleft, btop)
 					}
-					buf, bw, bh, bleft, btop, err := pr.RenderGlyphBitmapPhased(glyph, fontSize, dpi, phaseXSlot, phaseYSlot)
-					if err == nil && len(buf) > 0 && bw > 0 && bh > 0 {
-						// FT returns bleft as offset right of origin where
-						// bitmap left edge starts; btop as rows above baseline
-						// at bitmap top. fillGlyph2 places (xStart, yStart) =
-						// (Floor(xt) - g.X, Floor(yt) - g.Y); we want
-						// xStart = Floor(xt) + bleft, yStart = Floor(yt) - btop
-						// so g.X = -bleft, g.Y = btop.
-						gb := GlyphBitmap{
-							X:    -bleft,
-							Y:    btop,
-							W:    bw,
-							H:    bh,
-							AA:   true,
-							Data: buf,
-						}
-						c.glyphCache[key] = glyphCacheEntry{gb: gb, valid: true}
-						if c.debugGT {
-							fmt.Fprintf(os.Stderr, "fetchGlyph(FT) font=%s glyph=%d size=%.8f dpi=%d phase=(%.2f,%.2f) bw=%d bh=%d bleft=%d btop=%d\n",
-								font.Name(), glyph, fontSize, dpi, phaseXSlot, phaseYSlot, bw, bh, bleft, btop)
-						}
-						return gb, true
+					return gb, true
+				}
+			} else if tr.hasBR {
+				key := glyphCacheKey{
+					font:    font,
+					glyph:   glyph,
+					sizeQ:   sizeQ,
+					gtQ:     gtQ,
+					phaseXQ: -1,
+					phaseYQ: -1,
+				}
+				if entry, ok := c.glyphCache[key]; ok {
+					return entry.gb, entry.valid
+				}
+				buf, bw, bh, bleft, btop, err := tr.br.RenderGlyphBitmap(glyph, fontSize, tr.dpi)
+				if err == nil && len(buf) > 0 && bw > 0 && bh > 0 {
+					gb := GlyphBitmap{
+						X:    -bleft,
+						Y:    btop,
+						W:    bw,
+						H:    bh,
+						AA:   true,
+						Data: buf,
 					}
-				} else if br, ok := unwrapSplashBitmapRenderer(font); ok {
-					key := glyphCacheKey{
-						font:    font,
-						glyph:   glyph,
-						sizeQ:   int64(math.Round(fontSize * 64)),
-						gtQ:     gtQ,
-						phaseXQ: -1,
-						phaseYQ: -1,
-					}
-					if entry, ok := c.glyphCache[key]; ok {
-						return entry.gb, entry.valid
-					}
-					buf, bw, bh, bleft, btop, err := br.RenderGlyphBitmap(glyph, fontSize, dpi)
-					if err == nil && len(buf) > 0 && bw > 0 && bh > 0 {
-						gb := GlyphBitmap{
-							X:    -bleft,
-							Y:    btop,
-							W:    bw,
-							H:    bh,
-							AA:   true,
-							Data: buf,
-						}
-						c.glyphCache[key] = glyphCacheEntry{gb: gb, valid: true}
-						return gb, true
-					}
+					c.glyphCache[key] = glyphCacheEntry{gb: gb, valid: true}
+					return gb, true
 				}
 			}
 		}
@@ -772,7 +873,7 @@ func (c *splashCanvas) fetchGlyphPhasedValue(font entity.Font, glyph uint32, fon
 	key := glyphCacheKey{
 		font:    font,
 		glyph:   glyph,
-		sizeQ:   int64(math.Round(fontSize * 64)),
+		sizeQ:   sizeQ,
 		gtQ:     gtQ,
 		phaseXQ: -2, // distinct from FT cache slots
 		phaseYQ: -2,

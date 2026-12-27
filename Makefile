@@ -224,10 +224,12 @@ build-pdfrender:
 	@echo "Build complete: $(TARGET_BUILD_DIR)/pdfrender$(TARGET_EXE)"
 
 # Build the browser WebAssembly renderer and static demo assets.
+WASM_LDFLAGS ?= -s -w
+WASM_TAGS ?= pdfgo_slim
 build-wasm:
 	@echo "Building browser WASM renderer into $(WASM_BUILD_DIR)..."
 	@mkdir -p "$(WASM_BUILD_DIR)"
-	CGO_ENABLED=0 GOOS=js GOARCH=wasm $(GOBUILD) $(TARGET_GOFLAGS) -o "$(WASM_BUILD_DIR)/pdfwasm.wasm" $(CMD_DIR)/pdfwasm
+	CGO_ENABLED=0 GOOS=js GOARCH=wasm $(GOBUILD) $(TARGET_GOFLAGS) -ldflags="$(WASM_LDFLAGS)" -tags "$(WASM_TAGS)" -o "$(WASM_BUILD_DIR)/pdfwasm.wasm" $(CMD_DIR)/pdfwasm
 	@rm -f "$(WASM_BUILD_DIR)/wasm_exec.js"
 	@cp "$(WASM_EXEC_JS)" "$(WASM_BUILD_DIR)/wasm_exec.js"
 	@chmod u+w "$(WASM_BUILD_DIR)/wasm_exec.js"

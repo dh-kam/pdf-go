@@ -163,7 +163,7 @@ func (e *Evaluator) evaluateFormXObject(xobj *entity.Stream, name entity.Name) e
 		}
 	}
 
-	if groupController, ok := e.canvas.(transparencyGroupCanvas); ok && hasBBox && enableFormTransparencyGroup() {
+	if groupController, ok := e.canvas.(transparencyGroupCanvas); ok && hasBBox && e.envFormTransparencyGroup {
 		if groupDict, ok := e.resolveDictObject(dict.Get(pdfNameGroup)); ok && isTransparencyGroupDict(groupDict) {
 			isolated := boolDictValue(groupDict, pdfNameI, false)
 			knockout := boolDictValue(groupDict, pdfNameK, false)
@@ -171,7 +171,7 @@ func (e *Evaluator) evaluateFormXObject(xobj *entity.Stream, name entity.Name) e
 				if deviceGroupController, ok := e.canvas.(transparencyGroupDeviceBBoxCanvas); ok {
 					x0, y0, x1, y1 := transformedBBoxBounds(e.graphics.transform, bbox)
 					deviceBBox := [4]float64{x0, y0, x1, y1}
-					if croppedController, ok := e.canvas.(transparencyGroupCroppedDeviceBBoxCanvas); ok && enableFormTransparencyGroupCropped() {
+					if croppedController, ok := e.canvas.(transparencyGroupCroppedDeviceBBoxCanvas); ok && e.envFormTransparencyGroupCrop {
 						tx, ty, err := croppedController.BeginTransparencyGroupCroppedDeviceBBox(deviceBBox, isolated, knockout)
 						if err != nil {
 							return err
@@ -227,6 +227,7 @@ func (e *Evaluator) evaluateFormXObject(xobj *entity.Stream, name entity.Name) e
 					setter.SetBlendMode("Normal")
 				}
 				e.graphics.blendMode = "Normal"
+				e.invalidateCanvasSync()
 				if err := e.executeFormOperatorContent(content); err != nil {
 					_ = groupController.DiscardTransparencyGroup()
 					return errors.Invalid("evaluate_form_xobject", err)
@@ -305,6 +306,20 @@ type formOperatorContent struct {
 	data []byte
 }
 
+type readOnlyFormOperatorCache interface {
+	GetReadOnly(xobj *entity.Stream) ([]Operator, bool)
+}
+
+func (e *Evaluator) sharedFormOperators(xobj *entity.Stream) ([]Operator, bool) {
+	if e.sharedFormCache == nil {
+		return nil, false
+	}
+	if ro, ok := e.sharedFormCache.(readOnlyFormOperatorCache); ok {
+		return ro.GetReadOnly(xobj)
+	}
+	return e.sharedFormCache.Get(xobj)
+}
+
 func (e *Evaluator) formOperatorContentForExecution(xobj *entity.Stream) (formOperatorContent, error) {
 	if xobj == nil {
 		return formOperatorContent{}, errors.Invalid("decode_form_xobject", fmt.Errorf("nil form xobject"))
@@ -314,11 +329,9 @@ func (e *Evaluator) formOperatorContentForExecution(xobj *entity.Stream) (formOp
 		return formOperatorContent{ops: cached}, nil
 	}
 
-	if e.sharedFormCache != nil {
-		if cached, ok := e.sharedFormCache.Get(xobj); ok {
-			e.ensureFormOperatorCache()[xobj] = cached
-			return formOperatorContent{ops: cached}, nil
-		}
+	if cached, ok := e.sharedFormOperators(xobj); ok {
+		e.ensureFormOperatorCache()[xobj] = cached
+		return formOperatorContent{ops: cached}, nil
 	}
 
 	data, err := e.decodeEntityStreamWithSizeHint(xobj, formStreamDecodeSizeHint(xobj))
@@ -392,11 +405,9 @@ func (e *Evaluator) cachedFormOperators(xobj *entity.Stream) ([]Operator, error)
 		return cached, nil
 	}
 
-	if e.sharedFormCache != nil {
-		if cached, ok := e.sharedFormCache.Get(xobj); ok {
-			e.ensureFormOperatorCache()[xobj] = cached
-			return cached, nil
-		}
+	if cached, ok := e.sharedFormOperators(xobj); ok {
+		e.ensureFormOperatorCache()[xobj] = cached
+		return cached, nil
 	}
 
 	data, err := e.decodeEntityStreamWithSizeHint(xobj, formStreamDecodeSizeHint(xobj))

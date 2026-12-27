@@ -24,6 +24,12 @@ import (
 	"github.com/dh-kam/pdf-go/internal/infrastructure/canvas"
 )
 
+type pageRenderFlight struct {
+	done chan struct{}
+	img  image.Image
+	err  error
+}
+
 // ConcurrentRenderer implements concurrent page rendering.
 type ConcurrentRenderer struct {
 	pageCache       atomic.Pointer[cache.PageCache]
@@ -38,6 +44,8 @@ type ConcurrentRenderer struct {
 	renderCount     atomic.Int64
 	cacheHits       atomic.Int64
 	cacheMisses     atomic.Int64
+	inflightMu      sync.Mutex
+	inflightPages   map[renderPageCacheKey]*pageRenderFlight
 }
 
 type renderOptionsContextKey struct{}
@@ -80,6 +88,7 @@ func NewConcurrentRenderer(options RendererOptions) *ConcurrentRenderer {
 
 	pageCacheConfig := domaincache.CacheConfig{
 		MaxSize:         options.CacheSize,
+		MaxBytes:        128 << 20, // 128 MiB cap prevents Retina/300 DPI pages from growing unbounded
 		TTL:             options.CacheTTL,
 		CleanupInterval: -1, // Lazy expiration avoids leaking background cleanup tickers.
 	}
@@ -97,25 +106,57 @@ func NewConcurrentRenderer(options RendererOptions) *ConcurrentRenderer {
 func (r *ConcurrentRenderer) RenderPage(ctx context.Context, page *entity.Page, options domainrenderer.RenderOptions) (image.Image, error) {
 	options = normalizeRenderOptions(options)
 
-	// Check cache if enabled
+	// Check cache if enabled (with per-key singleflight deduplication)
 	var pageCache domaincache.PageCache
 	var cacheKey domaincache.CacheKey
+	var typedKey renderPageCacheKey
+	var ownFlight *pageRenderFlight
 	if options.EnableCache {
 		pageCache = r.getPageCache()
-		cacheKey = renderCacheKey(page, options)
-		cached, ok := pageCache.Get(ctx, cacheKey)
-		if ok {
+		typedKey = renderCacheKeyValue(page, options)
+		cacheKey = typedKey
+		if cached, ok := pageCache.Get(ctx, cacheKey); ok {
 			if img, ok := cached.(image.Image); ok {
 				r.cacheHits.Add(1)
 				r.renderCount.Add(1)
 				return img, nil
 			}
 		}
+
+		r.inflightMu.Lock()
+		if r.inflightPages == nil {
+			r.inflightPages = make(map[renderPageCacheKey]*pageRenderFlight)
+		}
+		if existing, ok := r.inflightPages[typedKey]; ok {
+			r.inflightMu.Unlock()
+			select {
+			case <-existing.done:
+				if existing.err == nil && existing.img != nil {
+					r.cacheHits.Add(1)
+					r.renderCount.Add(1)
+					return existing.img, nil
+				}
+				// Leader failed (e.g. its context was cancelled); retry independently below.
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			ownFlight = &pageRenderFlight{done: make(chan struct{})}
+			r.inflightPages[typedKey] = ownFlight
+			r.inflightMu.Unlock()
+		}
 		r.cacheMisses.Add(1)
 	}
 
 	c, err := r.renderPageCanvas(ctx, page, options)
 	if err != nil {
+		if ownFlight != nil {
+			ownFlight.err = err
+			r.inflightMu.Lock()
+			delete(r.inflightPages, typedKey)
+			r.inflightMu.Unlock()
+			close(ownFlight.done)
+		}
 		return nil, err
 	}
 
@@ -132,8 +173,22 @@ func (r *ConcurrentRenderer) RenderPage(ctx context.Context, page *entity.Page, 
 			cacheKey = renderCacheKey(page, options)
 		}
 		if err := pageCache.Set(ctx, cacheKey, img); err != nil {
+			if ownFlight != nil {
+				ownFlight.err = err
+				r.inflightMu.Lock()
+				delete(r.inflightPages, typedKey)
+				r.inflightMu.Unlock()
+				close(ownFlight.done)
+			}
 			return nil, fmt.Errorf("cache page %d: %w", page.Index(), err)
 		}
+	}
+	if ownFlight != nil {
+		ownFlight.img = img
+		r.inflightMu.Lock()
+		delete(r.inflightPages, typedKey)
+		r.inflightMu.Unlock()
+		close(ownFlight.done)
 	}
 
 	return img, nil
@@ -148,6 +203,115 @@ func (r *ConcurrentRenderer) RenderPageCanvas(ctx context.Context, page *entity.
 	}
 	r.renderCount.Add(1)
 	return c, nil
+}
+
+type canvasRGBAWriter interface {
+	WriteRGBA(dst []byte) ([]byte, int, int)
+}
+
+type canvasRGB8ScanlineReader interface {
+	Bounds() image.Rectangle
+	RGB8Scanline(y int, dst []byte) bool
+}
+
+// RenderPageRGBA renders a single page directly into dst as tightly packed
+// RGBA8 bytes (width*height*4), reusing dst when its capacity is sufficient
+// to avoid allocating an intermediate *image.RGBA per page.
+func (r *ConcurrentRenderer) RenderPageRGBA(ctx context.Context, page *entity.Page, options domainrenderer.RenderOptions, dst []byte) ([]byte, int, int, error) {
+	options = normalizeRenderOptions(options)
+	c, err := r.renderPageCanvas(ctx, page, options)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer releaseCanvasIfSupported(c)
+
+	r.renderCount.Add(1)
+	if w, ok := c.(canvasRGBAWriter); ok {
+		pix, width, height := w.WriteRGBA(dst)
+		return pix, width, height, nil
+	}
+
+	img := c.Image()
+	b := img.Bounds()
+	width, height := b.Dx(), b.Dy()
+	need := width * height * 4
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	switch m := img.(type) {
+	case *image.RGBA:
+		rowBytes := width * 4
+		for y := 0; y < height; y++ {
+			off := m.PixOffset(b.Min.X, b.Min.Y+y)
+			copy(dst[y*rowBytes:(y+1)*rowBytes], m.Pix[off:off+rowBytes])
+		}
+	default:
+		di := 0
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				rv, gv, bv, av := img.At(x, y).RGBA()
+				dst[di+0] = byte(rv >> 8)
+				dst[di+1] = byte(gv >> 8)
+				dst[di+2] = byte(bv >> 8)
+				dst[di+3] = byte(av >> 8)
+				di += 4
+			}
+		}
+	}
+	return dst, width, height, nil
+}
+
+// RenderPageRGB8 renders a single page directly into dst as tightly packed
+// RGB8 bytes (width*height*3), reusing dst when its capacity is sufficient.
+func (r *ConcurrentRenderer) RenderPageRGB8(ctx context.Context, page *entity.Page, options domainrenderer.RenderOptions, dst []byte) ([]byte, int, int, error) {
+	options = normalizeRenderOptions(options)
+	c, err := r.renderPageCanvas(ctx, page, options)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer releaseCanvasIfSupported(c)
+
+	r.renderCount.Add(1)
+	if reader, ok := c.(canvasRGB8ScanlineReader); ok {
+		b := reader.Bounds()
+		width, height := b.Dx(), b.Dy()
+		need := width * height * 3
+		if cap(dst) < need {
+			dst = make([]byte, need)
+		} else {
+			dst = dst[:need]
+		}
+		rowBytes := width * 3
+		for y := 0; y < height; y++ {
+			if !reader.RGB8Scanline(b.Min.Y+y, dst[y*rowBytes:(y+1)*rowBytes]) {
+				return nil, 0, 0, fmt.Errorf("read RGB8 scanline %d", b.Min.Y+y)
+			}
+		}
+		return dst, width, height, nil
+	}
+
+	img := c.Image()
+	b := img.Bounds()
+	width, height := b.Dx(), b.Dy()
+	need := width * height * 3
+	if cap(dst) < need {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	di := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			rv, gv, bv, _ := img.At(x, y).RGBA()
+			dst[di+0] = byte(rv >> 8)
+			dst[di+1] = byte(gv >> 8)
+			dst[di+2] = byte(bv >> 8)
+			di += 3
+		}
+	}
+	return dst, width, height, nil
 }
 
 func normalizeRenderOptions(options domainrenderer.RenderOptions) domainrenderer.RenderOptions {
@@ -269,7 +433,15 @@ func (k renderPageCacheKey) Equals(other domaincache.CacheKey) bool {
 	return false
 }
 
+func (k renderPageCacheKey) PageNumber() int {
+	return k.pageIndex
+}
+
 func renderCacheKey(page *entity.Page, options domainrenderer.RenderOptions) domaincache.CacheKey {
+	return renderCacheKeyValue(page, options)
+}
+
+func renderCacheKeyValue(page *entity.Page, options domainrenderer.RenderOptions) renderPageCacheKey {
 	key := renderPageCacheKey{
 		dpiBits:   math.Float64bits(math.Round(options.DPI*1000) / 1000),
 		scaleBits: math.Float64bits(math.Round(options.Scale*1000) / 1000),
@@ -310,8 +482,8 @@ func pointsToPixels(points, dpi, scale float64) int {
 // RenderPages renders multiple pages concurrently using a bounded worker pool
 // of size min(maxWorkers, len(pageNumbers)) to prevent O(N) goroutine fan-out.
 func (r *ConcurrentRenderer) RenderPages(ctx context.Context, doc *entity.Document, pageNumbers []int, options domainrenderer.RenderOptions) <-chan domainrenderer.RenderResult {
-	resultChan := make(chan domainrenderer.RenderResult, len(pageNumbers))
 	if len(pageNumbers) == 0 {
+		resultChan := make(chan domainrenderer.RenderResult)
 		close(resultChan)
 		return resultChan
 	}
@@ -323,6 +495,12 @@ func (r *ConcurrentRenderer) RenderPages(ctx context.Context, doc *entity.Docume
 	if workers > len(pageNumbers) {
 		workers = len(pageNumbers)
 	}
+
+	bufSize := workers * 2
+	if bufSize > len(pageNumbers) {
+		bufSize = len(pageNumbers)
+	}
+	resultChan := make(chan domainrenderer.RenderResult, bufSize)
 
 	var wg sync.WaitGroup
 	var nextIdx atomic.Int64
@@ -415,10 +593,19 @@ func (r *ConcurrentRenderer) RenderToCanvas(ctx context.Context, page *entity.Pa
 	// Create evaluator
 	evaluator := domainrenderer.NewEvaluator(doc.XRef())
 	evaluator.SetOperatorRecording(false)
+	evaluator.SetTextExtraction(false)
 	evaluator.SetCanvas(c)
+	docCache, _ := doc.GetOrInitRenderCache(func() any {
+		return domainrenderer.NewDocumentRenderCache()
+	}).(*domainrenderer.DocumentRenderCache)
+	if docCache != nil {
+		evaluator.SetDocumentCache(docCache)
+	}
 	renderOpts := renderOptionsFromContext(ctx)
 	if formCache := r.resolveFormCacheForOptions(renderOpts); formCache != nil {
 		evaluator.SetFormOperatorCache(formCache)
+	} else if docCache != nil {
+		evaluator.SetFormOperatorCache(docCache)
 	}
 	evaluator.SetImageSamplingMode(renderOpts.ImageSamplingMode)
 	if renderOpts.DebugImageSampling {
@@ -638,8 +825,10 @@ func (s RendererStats) FormCacheHitRate() float64 {
 // (Poppler GfxState upsideDown), matching Poppler's floating-point CTM
 // accumulation and eliminating per-point page-height flip cancellation.
 // Enabled by default; set GO_PDF_YDOWN_BASE=0 to fall back to legacy y-up CTM.
+var yDownBaseDefault = os.Getenv("GO_PDF_YDOWN_BASE") != "0"
+
 func useYDownBase() bool {
-	return os.Getenv("GO_PDF_YDOWN_BASE") != "0"
+	return yDownBaseDefault
 }
 
 func normalizePageRotation(rotation int) int {

@@ -45,13 +45,52 @@ func (x *Table) RecoverPageRefsByObjectScan() ([]entity.Ref, error) {
 	return out, nil
 }
 
+func ensureLocalEntryIndex(entries []*repository.XRefEntry, objNum int) ([]*repository.XRefEntry, bool) {
+	if objNum < 0 || objNum > maxXRefObjectNum {
+		return entries, false
+	}
+	if len(entries) <= objNum {
+		newCap := max(objNum+1, len(entries)*2)
+		if newCap > maxXRefObjectNum+1 {
+			newCap = maxXRefObjectNum + 1
+		}
+		grown := make([]*repository.XRefEntry, objNum+1, newCap)
+		copy(grown, entries)
+		entries = grown
+	}
+	return entries, true
+}
+
+func (x *Table) snapshotEntries() []*repository.XRefEntry {
+	x.mu.RLock()
+	snap := make([]*repository.XRefEntry, len(x.entries))
+	copy(snap, x.entries)
+	x.mu.RUnlock()
+	return snap
+}
+
+func (x *Table) setRecoveredCatalog(catalog *entity.Dict, synthetic bool, fallbackTrailer *entity.Dict) {
+	x.mu.Lock()
+	x.catalog = catalog
+	x.syntheticCatalog = synthetic
+	if x.trailer == nil && fallbackTrailer != nil {
+		x.trailer = fallbackTrailer
+	}
+	x.mu.Unlock()
+}
+
 // scanAllObjects scans the entire PDF for all indirect objects.
 // This works for PDFs with or without XRef streams, as long as objects are not compressed.
 func (x *Table) scanAllObjects() error {
+	x.recoveryMu.Lock()
+	defer x.recoveryMu.Unlock()
+
 	data := x.stream
 
-	// Clear existing entries and build from scratch
-	x.entries = make([]*repository.XRefEntry, 0)
+	// Build entries and cache locally so concurrent Fetch/encryptionForRef calls
+	// inside parseObjectAt can safely acquire x.mu without deadlocking or racing.
+	localEntries := make([]*repository.XRefEntry, 0)
+	localCache := make(map[entity.Ref]entity.Object)
 
 	// Scan for all indirect objects by looking for "N N obj" patterns
 	// We scan byte-by-byte to find "obj" keyword, then look backwards for numbers
@@ -112,8 +151,10 @@ func (x *Table) scanAllObjects() error {
 			continue
 		}
 
-		// Ensure entries array is large enough with upper-bound guard
-		if !x.ensureEntryIndex(int(objNum)) {
+		// Ensure local entries array is large enough with upper-bound guard
+		var ok bool
+		localEntries, ok = ensureLocalEntryIndex(localEntries, int(objNum))
+		if !ok {
 			pos++
 			continue
 		}
@@ -135,10 +176,10 @@ func (x *Table) scanAllObjects() error {
 		}
 
 		// Prefer later offsets for duplicate object numbers (incremental updates).
-		existing := x.entries[int(objNum)]
+		existing := localEntries[int(objNum)]
 		if existing == nil || entry.Offset > existing.Offset {
-			x.entries[int(objNum)] = entry
-			x.cache[ref] = obj
+			localEntries[int(objNum)] = entry
+			localCache[ref] = obj
 		}
 
 		// Move past current object. For large objects where endPos == len(data)
@@ -152,9 +193,21 @@ func (x *Table) scanAllObjects() error {
 	}
 
 	// After scanning, check if we found any objects
-	if len(x.entries) == 0 {
+	if len(localEntries) == 0 {
 		return fmt.Errorf("no objects found in PDF")
 	}
+
+	// Publish rebuilt entries/cache atomically under x.mu, then release x.mu
+	// before catalog discovery (which calls parseObjectAt/Fetch).
+	x.mu.Lock()
+	x.entries = localEntries
+	if x.cache == nil {
+		x.cache = make(map[entity.Ref]entity.Object, len(localCache))
+	}
+	for ref, obj := range localCache {
+		x.cache[ref] = obj
+	}
+	x.mu.Unlock()
 
 	// Try to find catalog
 	return x.findCatalogInScannedObjects()
@@ -314,8 +367,10 @@ func (x *Table) findCatalogInScannedObjects() error {
 	var fallbackCatalog *entity.Dict
 	fallbackCatalogObjNum := -1
 
+	entries := x.snapshotEntries()
+
 	// Try to find catalog object by checking each object
-	for objNum, entry := range x.entries {
+	for objNum, entry := range entries {
 		if entry == nil || entry.Free {
 			continue
 		}
@@ -331,17 +386,10 @@ func (x *Table) findCatalogInScannedObjects() error {
 			typeVal := dict.Get(entity.Name("/Type"))
 			if typeVal == entity.Name("Catalog") || typeVal == entity.Name("/Catalog") {
 				if x.catalogHasResolvablePages(dict) {
-					x.catalog = dict
-					x.syntheticCatalog = false
-
-					// Create minimal trailer
-					if x.trailer == nil {
-						trailer := entity.NewDict()
-						trailer.Set(entity.Name("/Root"), entity.NewRef(uint32(objNum), 0))
-						trailer.Set(entity.Name("/Size"), entity.NewInteger(int64(len(x.entries))))
-						x.trailer = trailer
-					}
-
+					trailer := entity.NewDict()
+					trailer.Set(entity.Name("/Root"), entity.NewRef(uint32(objNum), 0))
+					trailer.Set(entity.Name("/Size"), entity.NewInteger(int64(len(entries))))
+					x.setRecoveredCatalog(dict, false, trailer)
 					return nil
 				}
 				if fallbackCatalog == nil {
@@ -352,19 +400,20 @@ func (x *Table) findCatalogInScannedObjects() error {
 		}
 	}
 
-	if err := x.buildCatalogAndPagesFromScan(x.stream); err == nil && x.catalog != nil {
-		return nil
+	if err := x.buildCatalogAndPagesFromScan(x.stream); err == nil {
+		if cat, catErr := x.GetCatalog(); catErr == nil && cat != nil {
+			return nil
+		}
 	}
 
 	if fallbackCatalog != nil {
-		x.catalog = fallbackCatalog
-		x.syntheticCatalog = false
-		if x.trailer == nil && fallbackCatalogObjNum >= 0 {
-			trailer := entity.NewDict()
+		var trailer *entity.Dict
+		if fallbackCatalogObjNum >= 0 {
+			trailer = entity.NewDict()
 			trailer.Set(entity.Name("/Root"), entity.NewRef(uint32(fallbackCatalogObjNum), 0))
-			trailer.Set(entity.Name("/Size"), entity.NewInteger(int64(len(x.entries))))
-			x.trailer = trailer
+			trailer.Set(entity.Name("/Size"), entity.NewInteger(int64(len(entries))))
 		}
+		x.setRecoveredCatalog(fallbackCatalog, false, trailer)
 		return nil
 	}
 
@@ -398,15 +447,9 @@ func (x *Table) buildCatalogFromScan(data []byte) error {
 			catalog.Set(entity.Name("Pages"), pagesDict)
 		}
 
-		x.catalog = catalog
-		x.syntheticCatalog = true
-
-		// Preserve existing trailer from the parsed file when available.
-		if x.trailer == nil {
-			trailer := entity.NewDict()
-			trailer.Set(entity.Name("/Root"), catalog)
-			x.trailer = trailer
-		}
+		trailer := entity.NewDict()
+		trailer.Set(entity.Name("/Root"), catalog)
+		x.setRecoveredCatalog(catalog, true, trailer)
 
 		return nil
 	}
@@ -420,15 +463,9 @@ func (x *Table) buildCatalogFromScan(data []byte) error {
 	pagesDict.Set(entity.Name("/Kids"), entity.NewArray())
 	catalog.Set(entity.Name("/Pages"), pagesDict)
 
-	x.catalog = catalog
-	x.syntheticCatalog = true
-
-	// Preserve existing trailer from the parsed file when available.
-	if x.trailer == nil {
-		trailer := entity.NewDict()
-		trailer.Set(entity.Name("/Root"), catalog)
-		x.trailer = trailer
-	}
+	trailer := entity.NewDict()
+	trailer.Set(entity.Name("/Root"), catalog)
+	x.setRecoveredCatalog(catalog, true, trailer)
 
 	return nil
 }
@@ -464,22 +501,39 @@ func (x *Table) buildCatalogAndPagesFromScan(data []byte) error {
 
 	catalog.Set(entity.Name("/Pages"), pagesDict)
 
+	trailer := entity.NewDict()
+	trailer.Set(entity.Name("/Root"), catalog)
+	trailer.Set(entity.Name("/Size"), entity.NewInteger(int64(len(pageRefs))))
+	x.mu.Lock()
 	x.catalog = catalog
-
-	// Preserve existing trailer from the parsed file when available.
 	if x.trailer == nil {
-		trailer := entity.NewDict()
-		trailer.Set(entity.Name("/Root"), catalog)
-		trailer.Set(entity.Name("/Size"), entity.NewInteger(int64(len(pageRefs))))
 		x.trailer = trailer
 	}
+	x.mu.Unlock()
 
 	return nil
 }
 
 func (x *Table) detectLinearizedPageCount() int {
-	for objNum, entry := range x.entries {
+	// ISO 32000-1 Annex F.3.2 & Poppler Linearization.cc: the linearization
+	// dictionary must be the first indirect object within the leading 1024 bytes
+	// (we allow 4096 bytes for leading comments/BOM). Checking for "/Linearized"
+	// first avoids parsing every object in non-linearized PDFs on Open().
+	const linearizedScanLimit = 4096
+	prefixLen := len(x.stream)
+	if prefixLen > linearizedScanLimit {
+		prefixLen = linearizedScanLimit
+	}
+	if bytes.Index(x.stream[:prefixLen], []byte("/Linearized")) < 0 {
+		return 0
+	}
+
+	entries := x.snapshotEntries()
+	for objNum, entry := range entries {
 		if entry == nil || entry.Free || entry.Type != repository.EntryTypeUncompressed {
+			continue
+		}
+		if entry.Offset >= linearizedScanLimit {
 			continue
 		}
 
@@ -515,7 +569,8 @@ func (x *Table) collectPageRefsFromEntries() []entity.Ref {
 	candidates := make([]pageCandidate, 0)
 	seen := make(map[entity.Ref]struct{})
 
-	for objNum, entry := range x.entries {
+	entries := x.snapshotEntries()
+	for objNum, entry := range entries {
 		if entry == nil || entry.Free || entry.Type != repository.EntryTypeUncompressed {
 			continue
 		}
@@ -654,17 +709,20 @@ func (x *Table) collectPageRefsFromRawPatterns(data []byte) []entity.Ref {
 
 	slices.SortStableFunc(candidates, comparePageCandidates)
 
+	entries := x.snapshotEntries()
 	pageRefs := make([]entity.Ref, 0, len(candidates))
 	for _, candidate := range candidates {
 		// Prefer currently active xref entry generation for each object number.
 		// Raw pattern scan can discover stale generations from incremental updates.
-		if int(candidate.ref.Num()) < len(x.entries) {
-			entry := x.entries[candidate.ref.Num()]
+		if int(candidate.ref.Num()) < len(entries) {
+			entry := entries[candidate.ref.Num()]
 			if entry != nil && !entry.Free && entry.Type == repository.EntryTypeUncompressed {
 				if entry.Generation != candidate.ref.Gen() {
 					continue
 				}
+				x.mu.RLock()
 				parsedObj, ok := x.cache[candidate.ref]
+				x.mu.RUnlock()
 				if !ok {
 					var err error
 					parsedObj, err = x.parseObjectAt(entry.Offset, candidate.ref)

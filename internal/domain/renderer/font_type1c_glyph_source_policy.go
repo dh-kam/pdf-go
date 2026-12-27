@@ -16,7 +16,7 @@ func (e *Evaluator) applyEmbeddedType1CGlyphSourceFromDict(dict *entity.Dict, fo
 
 	encodingMap := e.resolveSimpleFontEncoding(dict.Get(pdfNameEncoding))
 	if len(encodingMap) == 0 {
-		encodingMap = e.resolveEmbeddedType1Encoding(dict)
+		encodingMap = e.resolveEmbeddedType1EncodingWithData(dict, fontData)
 	}
 	if len(encodingMap) == 0 {
 		return font

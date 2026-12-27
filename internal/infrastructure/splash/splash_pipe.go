@@ -31,6 +31,7 @@ type pipe struct {
 	// blendFunc captures state.blendFunc at pipeInit time (Splash.cc:535-541).
 	// nil means Normal blend (fast path, no extra work in pipe.run).
 	blendFunc BlendFunc
+	blendKind uint8
 	mode      ColorMode
 
 	// softMask mirrors pipe->softMaskPtr indexing logic (Splash.cc:475-485,
@@ -74,6 +75,7 @@ func (s *Splash) pipeInit(p *pipe, x, y int, pat Pattern, cSrc *Color, aInput by
 	// Capture blendFunc, mode, and softMask for per-pixel hooks
 	// (Splash.cc:475-485 softMask, Splash.cc:535-541 blendFunc).
 	p.blendFunc = s.state.blendFunc
+	p.blendKind = s.state.blendKind
 	p.mode = s.bitmap.mode
 	p.softMask = s.state.softMask
 	p.alpha0 = nil

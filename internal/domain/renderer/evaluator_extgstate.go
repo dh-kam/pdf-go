@@ -99,7 +99,7 @@ func (e *Evaluator) applyGraphicsStateParameters(op Operator) error {
 			e.syncCanvasStrokeAdjust()
 		}
 	}
-	if softMask := gsDict.Get(pdfNameSMask); softMask != nil && enableExtGStateSoftMask() {
+	if softMask := gsDict.Get(pdfNameSMask); softMask != nil && e.envExtGStateSoftMask {
 		if err := e.applyExtGStateSoftMask(softMask); err != nil {
 			return err
 		}
@@ -364,13 +364,14 @@ func (e *Evaluator) evaluateExtGStateSoftMask(maskDict *entity.Dict, controller 
 	e.graphics.strokeAlpha = 1
 	e.syncCanvasFillAlpha()
 	e.syncCanvasStrokeAlpha()
+	e.invalidateCanvasSync()
 	controller.ClearSoftMask()
 
 	isolated := boolDictValue(groupDict, entity.Name("I"), false)
 	knockout := boolDictValue(groupDict, entity.Name("K"), false)
 	x0, y0, x1, y1 := transformedBBoxBounds(e.graphics.transform, bbox)
 	deviceBBox := [4]float64{x0, y0, x1, y1}
-	if croppedController, ok := controller.(softMaskGroupCroppedDeviceBBoxCanvas); ok && enableExtGStateSoftMaskCroppedGroup() {
+	if croppedController, ok := controller.(softMaskGroupCroppedDeviceBBoxCanvas); ok && e.envExtGStateSoftMaskCropped {
 		tx, ty, err := croppedController.BeginSoftMaskGroupCroppedDeviceBBox(deviceBBox, isolated, knockout)
 		if err != nil {
 			return err
@@ -789,6 +790,8 @@ func (e *Evaluator) setTransferFunctions(funcs []entity.Function) {
 	e.graphics.transferBlue = blue
 	e.graphics.transferGray = gray
 	e.graphics.transferActive = true
+	e.everUsedTransfer = true
+	e.invalidateCanvasSync()
 }
 
 func evaluateTransferByte(fn entity.Function, x float64) uint8 {

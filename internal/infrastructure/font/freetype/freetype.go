@@ -15,6 +15,8 @@ import (
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
 )
 
+const maxCachedPureGoSFNTFonts = 64
+
 type sfntCacheKey = freeTypeGoFaceCacheKey
 
 type sfntCacheEntry struct {
@@ -22,7 +24,17 @@ type sfntCacheEntry struct {
 	err  error
 }
 
-var pureGoSFNTCache sync.Map
+type sfntCacheFlight struct {
+	done  chan struct{}
+	entry sfntCacheEntry
+}
+
+var (
+	pureGoSFNTCacheMu       sync.Mutex
+	pureGoSFNTCache         = make(map[sfntCacheKey]sfntCacheEntry, maxCachedPureGoSFNTFonts)
+	pureGoSFNTCacheOrder    = make([]sfntCacheKey, 0, maxCachedPureGoSFNTFonts)
+	pureGoSFNTCacheInflight = make(map[sfntCacheKey]*sfntCacheFlight)
+)
 
 // looksLikeSFNT reports whether fontData begins with an OpenType/TrueType/TTC
 // table header so non-SFNT blobs (such as raw Type1 PFB/PFA) can be rejected
@@ -61,14 +73,48 @@ func parsePureGoSFNT(fontData []byte) (*sfnt.Font, error) {
 		return nil, fmt.Errorf("not an sfnt font")
 	}
 	key := computeFreeTypeGoFaceCacheKey(fontData, false)
-	if cached, ok := pureGoSFNTCache.Load(key); ok {
-		entry := cached.(sfntCacheEntry)
+	pureGoSFNTCacheMu.Lock()
+	if entry, ok := pureGoSFNTCache[key]; ok {
+		for i := len(pureGoSFNTCacheOrder) - 2; i >= 0; i-- {
+			if pureGoSFNTCacheOrder[i] == key {
+				copy(pureGoSFNTCacheOrder[i:], pureGoSFNTCacheOrder[i+1:])
+				pureGoSFNTCacheOrder[len(pureGoSFNTCacheOrder)-1] = key
+				break
+			}
+		}
+		pureGoSFNTCacheMu.Unlock()
 		return entry.font, entry.err
 	}
+	if flight, ok := pureGoSFNTCacheInflight[key]; ok {
+		pureGoSFNTCacheMu.Unlock()
+		<-flight.done
+		return flight.entry.font, flight.entry.err
+	}
+	flight := &sfntCacheFlight{done: make(chan struct{})}
+	pureGoSFNTCacheInflight[key] = flight
+	pureGoSFNTCacheMu.Unlock()
+
 	font, err := sfnt.Parse(fontData)
 	entry := sfntCacheEntry{font: font, err: err}
-	pureGoSFNTCache.Store(key, entry)
-	return font, err
+
+	pureGoSFNTCacheMu.Lock()
+	delete(pureGoSFNTCacheInflight, key)
+	if existing, ok := pureGoSFNTCache[key]; ok {
+		entry = existing
+	} else {
+		if len(pureGoSFNTCacheOrder) >= maxCachedPureGoSFNTFonts {
+			evict := pureGoSFNTCacheOrder[0]
+			copy(pureGoSFNTCacheOrder, pureGoSFNTCacheOrder[1:])
+			pureGoSFNTCacheOrder = pureGoSFNTCacheOrder[:len(pureGoSFNTCacheOrder)-1]
+			delete(pureGoSFNTCache, evict)
+		}
+		pureGoSFNTCache[key] = entry
+		pureGoSFNTCacheOrder = append(pureGoSFNTCacheOrder, key)
+	}
+	flight.entry = entry
+	close(flight.done)
+	pureGoSFNTCacheMu.Unlock()
+	return entry.font, entry.err
 }
 
 // FaceHandle binds a pre-resolved font buffer to its cached FreeType-go face

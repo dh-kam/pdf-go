@@ -95,8 +95,7 @@ func (e *Evaluator) resolveICCBasedProfileWithDepth(colorSpaceVal entity.Object,
 			return e.resolveICCBasedProfileWithDepth(cs.Get(1), depth+1)
 		}
 	case *entity.Stream:
-		infra := stream.NewFromEntity(cs)
-		raw, err := infra.Decode()
+		raw, err := e.decodeEntityStream(cs)
 		if err == nil {
 			return raw, true
 		}
@@ -124,8 +123,7 @@ func (e *Evaluator) resolveICCProfileObjectWithDepth(obj entity.Object, depth in
 		}
 		return e.resolveICCProfileObjectWithDepth(resolved, depth+1)
 	case *entity.Stream:
-		infra := stream.NewFromEntity(v)
-		raw, err := infra.Decode()
+		raw, err := e.decodeEntityStream(v)
 		if err == nil {
 			return raw, true
 		}
@@ -334,8 +332,7 @@ func (e *Evaluator) resolveIndexedLookupBytes(obj entity.Object, depth int) ([]b
 		}
 		return []byte(v.Value()), true
 	case *entity.Stream:
-		infra := stream.NewFromEntity(v)
-		decoded, err := infra.Decode()
+		decoded, err := e.decodeEntityStream(v)
 		if err == nil {
 			return decoded, true
 		}

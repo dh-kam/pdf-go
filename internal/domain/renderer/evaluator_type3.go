@@ -3,7 +3,6 @@ package renderer
 import (
 	"fmt"
 	"math"
-	"os"
 	"strings"
 
 	"github.com/dh-kam/pdf-go/internal/domain/entity"
@@ -101,7 +100,7 @@ func (e *Evaluator) renderType3Glyph(font *entity.Type3Font, charCode uint32, x,
 	// color set) must apply to the page state, not the glyph cell. Default on;
 	// set PDF_TYPE3_TEMPBITMAP=0 to fall back to the direct quantized-pen
 	// render.
-	if usesD1Cache && os.Getenv("PDF_TYPE3_TEMPBITMAP") != "0" {
+	if usesD1Cache && e.envType3TempBitmap {
 		if tb, ok := e.canvas.(type3TempBitmapCanvas); ok {
 			llx, lly, urx, ury := font.GetBoundingBox()
 			pending := &type3PendingTemp{
@@ -114,6 +113,7 @@ func (e *Evaluator) renderType3Glyph(font *entity.Type3Font, charCode uint32, x,
 				e.type3PendingTemp = nil
 				if pending.active {
 					tb.FinishType3TempBitmap()
+					e.invalidateCanvasSync()
 				}
 			}()
 		}
@@ -297,6 +297,7 @@ func (e *Evaluator) executeD1(op Operator) error {
 			// at the drawType3Glyph blit.
 			e.graphics.fillAlpha = 1
 			e.graphics.strokeAlpha = 1
+			e.invalidateCanvasSync()
 		}
 	}
 	return nil

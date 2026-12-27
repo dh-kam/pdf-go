@@ -1,3 +1,5 @@
+//go:build !pdfgo_slim
+
 // Package canvas provides canvas implementations for PDF rendering.
 package canvas
 

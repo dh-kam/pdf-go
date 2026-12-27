@@ -600,6 +600,37 @@ func fillSplashImageRow(img image.Image, minX, srcY, srcW int, mode ColorMode, s
 			}
 			return
 		}
+	case *image.YCbCr:
+		if srcY >= im.Rect.Min.Y && srcY < im.Rect.Max.Y && minX >= im.Rect.Min.X && minX+srcW <= im.Rect.Max.X {
+			yOffBase := im.YOffset(minX, srcY)
+			if mode == ModeRGB8 {
+				_ = colorLine[srcW*3-1]
+				di := 0
+				for col := 0; col < srcW; col++ {
+					ci := im.COffset(minX+col, srcY)
+					r8, g8, b8 := color.YCbCrToRGB(im.Y[yOffBase+col], im.Cb[ci], im.Cr[ci])
+					colorLine[di] = r8
+					colorLine[di+1] = g8
+					colorLine[di+2] = b8
+					di += 3
+				}
+				if alphaLine != nil {
+					for col := 0; col < srcW; col++ {
+						alphaLine[col] = 0xFF
+					}
+				}
+				return
+			}
+			for col := 0; col < srcW; col++ {
+				ci := im.COffset(minX+col, srcY)
+				r8, g8, b8 := color.YCbCrToRGB(im.Y[yOffBase+col], im.Cb[ci], im.Cr[ci])
+				writeSplashPixel(mode, colorLine, col, r8, g8, b8)
+				if alphaLine != nil {
+					alphaLine[col] = 0xFF
+				}
+			}
+			return
+		}
 	}
 
 	for col := 0; col < srcW; col++ {

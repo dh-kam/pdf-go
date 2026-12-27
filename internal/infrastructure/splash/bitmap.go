@@ -13,12 +13,14 @@ var ErrBitmapTooLarge = errors.New("splash: bitmap dimensions exceed maximum all
 
 // Bitmap is the raster target buffer (SplashBitmap.h:49).
 type Bitmap struct {
-	width   int
-	height  int
-	rowSize int
-	mode    ColorMode
-	data    []byte
-	alpha   []byte
+	width             int
+	height            int
+	rowSize           int
+	mode              ColorMode
+	data              []byte
+	alpha             []byte
+	deferredPaperData bool
+	deferredPaper     Color
 }
 
 func checkedBitmapBytes(width, height, bpp int, alpha bool) (dataBytes int, alphaBytes int, ok bool) {
@@ -145,20 +147,23 @@ func (b *Bitmap) ClearWithAlpha(c Color, alpha byte) {
 	if b == nil || len(b.data) == 0 {
 		return
 	}
+	b.deferredPaperData = false
 	bpp := bytesPerPixel(b.mode)
 	if bpp <= 0 || b.width <= 0 || b.height <= 0 {
 		return
 	}
 	if b.rowSize == b.width*bpp && len(b.data) >= b.rowSize*b.height {
-		row := b.data[:b.rowSize]
+		total := b.rowSize * b.height
 		if bpp == 1 {
-			fillBitmapBytes(b.data[:b.rowSize*b.height], c[0])
+			fillBitmapBytes(b.data[:total], c[0])
+		} else if bpp == 3 && c[0] == c[1] && c[1] == c[2] {
+			fillBitmapBytes(b.data[:total], c[0])
 		} else {
+			row := b.data[:b.rowSize]
 			copy(row[:bpp], c[:bpp])
 			for n := bpp; n < b.rowSize; n *= 2 {
 				copy(row[n:], row[:n])
 			}
-			total := b.rowSize * b.height
 			for n := b.rowSize; n < total; n *= 2 {
 				copy(b.data[n:total], b.data[:n])
 			}
@@ -179,22 +184,101 @@ func (b *Bitmap) ClearWithAlpha(c Color, alpha byte) {
 	}
 }
 
+// clearTransparentPaper marks the bitmap fully transparent (alpha = 0) while
+// deferring the paper-color fill of b.data until a caller reads b.data without
+// honoring the alpha plane. All alpha-aware Splash painting and export paths
+// ignore b.data wherever alpha == 0.
+func (b *Bitmap) clearTransparentPaper(c Color) {
+	if b == nil || len(b.data) == 0 {
+		return
+	}
+	bpp := bytesPerPixel(b.mode)
+	if bpp <= 0 || b.width <= 0 || b.height <= 0 {
+		return
+	}
+	if b.alpha == nil || len(b.alpha) < b.width*b.height {
+		b.ClearWithAlpha(c, 0)
+		return
+	}
+	clear(b.alpha)
+	b.deferredPaperData = true
+	b.deferredPaper = c
+}
+
+// materializeDeferredPaperData fills any remaining transparent (alpha == 0)
+// pixels in b.data with b.deferredPaper, preserving painted (alpha != 0) pixels.
+func (b *Bitmap) materializeDeferredPaperData() {
+	if b == nil || !b.deferredPaperData {
+		return
+	}
+	b.deferredPaperData = false
+	if len(b.data) == 0 || b.alpha == nil {
+		return
+	}
+	bpp := bytesPerPixel(b.mode)
+	if bpp <= 0 || b.width <= 0 || b.height <= 0 {
+		return
+	}
+	rs := b.rowSize
+	if rs == 0 {
+		rs = b.width * bpp
+	}
+	c := b.deferredPaper
+	if bpp == 3 && len(b.alpha) >= b.width*b.height && len(b.data) >= b.height*rs {
+		c0, c1, c2 := c[0], c[1], c[2]
+		for y := 0; y < b.height; y++ {
+			aRow := b.alpha[y*b.width : y*b.width+b.width]
+			dRow := b.data[y*rs : y*rs+b.width*3]
+			for x, a := range aRow {
+				if a == 0 {
+					off := x * 3
+					dRow[off] = c0
+					dRow[off+1] = c1
+					dRow[off+2] = c2
+				}
+			}
+		}
+		return
+	}
+	for y := 0; y < b.height; y++ {
+		aBase := y * b.width
+		dBase := y * rs
+		for x := 0; x < b.width; x++ {
+			if aBase+x < len(b.alpha) && b.alpha[aBase+x] == 0 {
+				off := dBase + x*bpp
+				if off+bpp <= len(b.data) {
+					copy(b.data[off:off+bpp], c[:bpp])
+				}
+			}
+		}
+	}
+}
+
 // Data returns the raw pixel slice (SplashBitmap.h).
-func (b *Bitmap) Data() []byte { return b.data }
+func (b *Bitmap) Data() []byte {
+	b.materializeDeferredPaperData()
+	return b.data
+}
 
 // Alpha returns the alpha plane slice if present (SplashBitmap.h).
 func (b *Bitmap) Alpha() []byte { return b.alpha }
 
 // TakeData returns the data slice and zeros it (SplashBitmap.h:111).
 func (b *Bitmap) TakeData() []byte {
+	b.materializeDeferredPaperData()
 	d := b.data
 	b.data = nil
 	return d
 }
 
-// fillBitmapBytes fills dst with value using doubling (SplashBitmap.cc:116).
+// fillBitmapBytes fills dst with value. Zero fills use Go's clear() builtin
+// (memclr / WASM memory.fill) to avoid read-modify-write traffic.
 func fillBitmapBytes(dst []byte, value byte) {
 	if len(dst) == 0 {
+		return
+	}
+	if value == 0 {
+		clear(dst)
 		return
 	}
 	dst[0] = value

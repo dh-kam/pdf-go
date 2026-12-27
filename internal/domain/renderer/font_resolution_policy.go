@@ -49,17 +49,19 @@ func (e *Evaluator) resolveType0FontCandidate(dict *entity.Dict, baseFont string
 		return nil
 	}
 
-	font, err := e.getFontFromDict(descendantDict, baseFont)
+	subtypeName := nameValueForEncoding(descendantDict.Get(pdfNameSubtype))
+	deferMetrics := subtypeName == "CIDFontType2"
+	font, descEmbeddedData, descEmbeddedErr, err := e.getFontFromDictDetailed(descendantDict, baseFont, deferMetrics)
 	if err != nil {
 		return nil
 	}
 
 	// CIDFontType2 descendants must be treated as CID fonts so text is split
 	// into 2-byte CIDs before glyph lookup.
-	subtypeName := nameValueForEncoding(descendantDict.Get(pdfNameSubtype))
 	if subtypeName == "CIDFontType0" {
 		font = e.wrapCIDFontType0CWithCIDToGIDMap(font)
 	}
+	metricsApplied := !deferMetrics
 	if subtypeName == "CIDFontType2" {
 		cidToGID := descendantDict.Get(pdfNameCIDToGIDMap)
 		isIdentity := cidToGID == nil
@@ -73,16 +75,16 @@ func (e *Evaluator) resolveType0FontCandidate(dict *entity.Dict, baseFont string
 					cidToGID: cidToGIDMap,
 				}
 				font = e.applyFontMetricsFromDict(descendantDict, font)
+				metricsApplied = true
 			} else if isIdentity {
 				toUnicode := e.parseType0ToUnicodeMap(dict)
-				embeddedFontData, embeddedErr := e.getEmbeddedFontData(descendantDict)
-				preferToUnicodeCMap := shouldUseToUnicodeCMapForCIDIdentity(
+				preferToUnicodeCMap := e.shouldUseToUnicodeCMapForCIDIdentityCached(
 					baseFont,
 					toUnicode,
-					embeddedFontData,
-					embeddedErr,
+					descEmbeddedData,
+					descEmbeddedErr,
 				)
-				useExternalUnicodeCMap := unwrapTrueTypeFont(font) != nil && (embeddedErr != nil || len(embeddedFontData) == 0)
+				useExternalUnicodeCMap := unwrapTrueTypeFont(font) != nil && (descEmbeddedErr != nil || len(descEmbeddedData) == 0)
 				font = &cidIdentityFont{
 					base:                   font,
 					toUnicode:              toUnicode,
@@ -93,8 +95,12 @@ func (e *Evaluator) resolveType0FontCandidate(dict *entity.Dict, baseFont string
 				// Apply metrics after the wrapper so CharCodeToGlyph uses the
 				// CID map rather than the embedded TrueType cmap glyph key.
 				font = e.applyFontMetricsFromDict(descendantDict, font)
+				metricsApplied = true
 			}
 		}
+	}
+	if !metricsApplied && font != nil {
+		font = e.applyFontMetricsFromDict(descendantDict, font)
 	}
 
 	// ISO 32000-1 §9.7.6 & Poppler GfxCIDFont: when a Type0 font's /Encoding
@@ -123,6 +129,16 @@ func unwrapTrueTypeFont(font entity.Font) *truetype.Font {
 		return unwrapTrueTypeFont(unwrapper.BaseFont())
 	}
 	return nil
+}
+
+func (e *Evaluator) shouldUseToUnicodeCMapForCIDIdentityCached(baseFont string, toUnicode map[uint32]rune, embeddedFontData []byte, embeddedErr error) bool {
+	if len(toUnicode) == 0 || !isLatinCIDIdentityFallbackFont(baseFont) || !isSimpleLatinToUnicodeMap(toUnicode) {
+		return false
+	}
+	if embeddedErr != nil || len(embeddedFontData) == 0 {
+		return true
+	}
+	return e.newEmbeddedTrueTypeFont(embeddedFontData, embeddedErr) == nil
 }
 
 func shouldUseToUnicodeCMapForCIDIdentity(baseFont string, toUnicode map[uint32]rune, embeddedFontData []byte, embeddedErr error) bool {
@@ -211,7 +227,7 @@ func (e *Evaluator) parseCIDToGIDMap(obj entity.Object) (map[uint32]uint32, bool
 		return nil, false
 	}
 
-	data, err := stream.Decode()
+	data, err := e.decodeEntityStream(stream)
 	if err != nil || len(data) == 0 {
 		data = stream.RawBytes()
 	}
@@ -219,7 +235,7 @@ func (e *Evaluator) parseCIDToGIDMap(obj entity.Object) (map[uint32]uint32, bool
 		return nil, false
 	}
 
-	result := make(map[uint32]uint32)
+	result := make(map[uint32]uint32, len(data)/2)
 	for i := 0; i+1 < len(data); i += 2 {
 		gid := uint32(data[i])<<8 | uint32(data[i+1])
 		if gid == 0 {
@@ -249,7 +265,7 @@ func (e *Evaluator) parseType0EncodingCMap(dict *entity.Dict) *type0EncodingCMap
 	if !ok {
 		return nil
 	}
-	data, err := stream.Decode()
+	data, err := e.decodeEntityStream(stream)
 	if err != nil || len(data) == 0 {
 		return nil
 	}
@@ -358,7 +374,7 @@ func (e *Evaluator) parseType0ToUnicodeMap(dict *entity.Dict) map[uint32]rune {
 	if !ok {
 		return nil
 	}
-	data, err := stream.Decode()
+	data, err := e.decodeEntityStream(stream)
 	if err != nil || len(data) == 0 {
 		return nil
 	}

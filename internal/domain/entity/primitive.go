@@ -125,8 +125,8 @@ type Integer struct {
 }
 
 const (
-	cachedIntegerMin = -16
-	cachedIntegerMax = 256
+	cachedIntegerMin = -512
+	cachedIntegerMax = 1024
 )
 
 var cachedIntegers = func() []*Integer {
@@ -157,7 +157,7 @@ func (i *Integer) String() string {
 
 // Clone creates a copy of this Integer.
 func (i *Integer) Clone() Object {
-	return NewInteger(i.value)
+	return &Integer{value: i.value}
 }
 
 // Value returns the integer value.
@@ -195,28 +195,30 @@ func (r *Real) Value() float64 {
 	return r.value
 }
 
+// Reset replaces the Real's float64 value in place for ephemeral arena reuse.
+func (r *Real) Reset(value float64) {
+	r.value = value
+}
+
 // String represents a PDF string value.
 type String struct {
-	value    string
-	encoding string
-	isHex    bool
+	value string
+	isHex bool
 }
 
 // NewString creates a new String object.
 func NewString(value string) *String {
 	return &String{
-		value:    value,
-		isHex:    false,
-		encoding: "pdfdoc",
+		value: value,
+		isHex: false,
 	}
 }
 
 // NewHexString creates a new hex-encoded String object.
 func NewHexString(value string) *String {
 	return &String{
-		value:    value,
-		isHex:    true,
-		encoding: "pdfdoc",
+		value: value,
+		isHex: true,
 	}
 }
 
@@ -236,9 +238,8 @@ func (s *String) String() string {
 // Clone creates a copy of this String.
 func (s *String) Clone() Object {
 	return &String{
-		value:    s.value,
-		isHex:    s.isHex,
-		encoding: s.encoding,
+		value: s.value,
+		isHex: s.isHex,
 	}
 }
 
@@ -252,9 +253,15 @@ func (s *String) IsHex() bool {
 	return s.isHex
 }
 
+// Reset replaces the String's value and hex flag in place for ephemeral arena reuse.
+func (s *String) Reset(value string, isHex bool) {
+	s.value = value
+	s.isHex = isHex
+}
+
 // Encoding returns the character encoding.
 func (s *String) Encoding() string {
-	return s.encoding
+	return "pdfdoc"
 }
 
 // Name represents a PDF name object.
@@ -408,6 +415,11 @@ func (a *Array) Get(index int) Object {
 // Items returns all items in the array.
 func (a *Array) Items() []Object {
 	return a.items
+}
+
+// Reset replaces the Array's item slice in place for ephemeral arena reuse.
+func (a *Array) Reset(items []Object) {
+	a.items = items
 }
 
 const inlineDictCapacity = 4

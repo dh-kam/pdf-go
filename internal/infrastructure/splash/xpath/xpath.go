@@ -268,42 +268,32 @@ func (x *XPath) addSegment(x0, y0, x1, y1 float64) {
 	x.Segs = append(x.Segs, seg)
 }
 
+type curveSubdiv struct {
+	x0, y0, x1, y1, x2, y2, x3, y3 float64
+	span                           int
+}
+
 // addCurve flattens a cubic via midpoint subdivision (SplashXPath.cc:268-371).
 //
 // Subdivision criterion: squared distance of each interior control point to the
 // CHORD MIDPOINT (SplashXPath.cc:312-315 — "a bit of a hack, but much faster").
 // flatness2 = flatness*flatness, NOT (flatness*0.5)^2.
+//
+// Uses an explicit 11-slot DFS stack (792 B) instead of Poppler's 57.4 KB
+// flat arrays; MaxCurveSplits = 1024 = 2^10 bounds max stack depth to 10 while
+// preserving bit-identical de Casteljau math and left-to-right segment order.
 func (x *XPath) addCurve(x0, y0, x1, y1, x2, y2, x3, y3, flatness float64) {
-	const sz = MaxCurveSplits + 1
-	var cx [sz * 3]float64
-	var cy [sz * 3]float64
-	var cNext [sz]int
 	flatness2 := flatness * flatness
+	xl0, yl0 := x0, y0
+	xx1, yy1 := x1, y1
+	xx2, yy2 := x2, y2
+	xr3, yr3 := x3, y3
+	span := MaxCurveSplits
 
-	p1 := 0
-	p2 := MaxCurveSplits
+	var stack [11]curveSubdiv
+	top := 0
 
-	cx[p1*3+0] = x0
-	cx[p1*3+1] = x1
-	cx[p1*3+2] = x2
-	cx[p2*3+0] = x3
-	cy[p1*3+0] = y0
-	cy[p1*3+1] = y1
-	cy[p1*3+2] = y2
-	cy[p2*3+0] = y3
-	cNext[p1] = p2
-
-	for p1 < MaxCurveSplits {
-		xl0 := cx[p1*3+0]
-		xx1 := cx[p1*3+1]
-		xx2 := cx[p1*3+2]
-		yl0 := cy[p1*3+0]
-		yy1 := cy[p1*3+1]
-		yy2 := cy[p1*3+2]
-		p2 = cNext[p1]
-		xr3 := cx[p2*3+0]
-		yr3 := cy[p2*3+0]
-
+	for {
 		mx := (xl0 + xr3) * 0.5
 		my := (yl0 + yr3) * 0.5
 		dx := xx1 - mx
@@ -314,9 +304,18 @@ func (x *XPath) addCurve(x0, y0, x1, y1, x2, y2, x3, y3, flatness float64) {
 		d2 := dx*dx + dy*dy
 
 		// flat enough OR depth cap reached → emit chord (SplashXPath.cc:327-329).
-		if p2-p1 == 1 || (d1 <= flatness2 && d2 <= flatness2) {
+		if span == 1 || (d1 <= flatness2 && d2 <= flatness2) {
 			x.addSegment(xl0, yl0, xr3, yr3)
-			p1 = p2
+			if top == 0 {
+				return
+			}
+			top--
+			cur := stack[top]
+			xl0, yl0 = cur.x0, cur.y0
+			xx1, yy1 = cur.x1, cur.y1
+			xx2, yy2 = cur.x2, cur.y2
+			xr3, yr3 = cur.x3, cur.y3
+			span = cur.span
 			continue
 		}
 
@@ -333,20 +332,22 @@ func (x *XPath) addCurve(x0, y0, x1, y1, x2, y2, x3, y3, flatness float64) {
 		yr1 := (yh + yr2) * 0.5
 		xr0 := (xl2 + xr1) * 0.5
 		yr0 := (yl2 + yr1) * 0.5
-		p3 := (p1 + p2) / 2
+		halfSpan := span >> 1
 
-		cx[p1*3+1] = xl1
-		cx[p1*3+2] = xl2
-		cy[p1*3+1] = yl1
-		cy[p1*3+2] = yl2
-		cNext[p1] = p3
-		cx[p3*3+0] = xr0
-		cx[p3*3+1] = xr1
-		cx[p3*3+2] = xr2
-		cy[p3*3+0] = yr0
-		cy[p3*3+1] = yr1
-		cy[p3*3+2] = yr2
-		cNext[p3] = p2
+		// Push right half and continue left half (pre-order DFS = left-to-right).
+		stack[top] = curveSubdiv{
+			x0: xr0, y0: yr0,
+			x1: xr1, y1: yr1,
+			x2: xr2, y2: yr2,
+			x3: xr3, y3: yr3,
+			span: halfSpan,
+		}
+		top++
+
+		xx1, yy1 = xl1, yl1
+		xx2, yy2 = xl2, yl2
+		xr3, yr3 = xr0, yr0
+		span = halfSpan
 	}
 }
 

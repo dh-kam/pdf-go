@@ -79,9 +79,15 @@ func (s *Splash) shadedFillAARows(pipe *pipe, scanner *xpath.Scanner, clip *xpat
 	}
 	for y := yMinI; y <= yMaxI; y++ {
 		x0, x1 := scanner.RenderAALineFullWidth(y, s.aaBuf, s.bitmap.width)
+		if x0 > x1 {
+			continue
+		}
 		clipHasPath := false
 		if clipRes != xpath.ClipAllInside {
 			x0, x1 = clip.ClipAALineFullWidth(y, s.aaBuf, x0, x1, s.bitmap.width)
+			if x0 > x1 {
+				continue
+			}
 			clipHasPath = clip != nil && clip.HasPathClip()
 		}
 		s.correctShadedFillAALineEdges(pat, hasBBox, clipHasPath, x0, x1, y, yMinI, yMaxI, rowSize)

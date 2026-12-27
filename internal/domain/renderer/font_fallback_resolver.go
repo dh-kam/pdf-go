@@ -33,12 +33,31 @@ func (defaultFontFallbackResolver) ResolveNonRenderableCandidate(evaluator *Eval
 	return font, true
 }
 
-var (
-	fcMatchCacheMu sync.RWMutex
-	fcMatchCache   = make(map[string]string)
+const (
+	maxFCMatchCacheEntries = 512
+	maxSysTTFCacheEntries  = 64
+)
 
-	sysTTFCacheMu sync.RWMutex
-	sysTTFCache   = make(map[string]*truetype.Font)
+type fcMatchFlight struct {
+	done chan struct{}
+	path string
+}
+
+type sysTTFFlight struct {
+	done chan struct{}
+	font *truetype.Font
+}
+
+var (
+	fcMatchCacheMu       sync.Mutex
+	fcMatchCache         = make(map[string]string, maxFCMatchCacheEntries)
+	fcMatchCacheOrder    = make([]string, 0, maxFCMatchCacheEntries)
+	fcMatchCacheInflight = make(map[string]*fcMatchFlight)
+
+	sysTTFCacheMu       sync.Mutex
+	sysTTFCache         = make(map[string]*truetype.Font, maxSysTTFCacheEntries)
+	sysTTFCacheOrder    = make([]string, 0, maxSysTTFCacheEntries)
+	sysTTFCacheInflight = make(map[string]*sysTTFFlight)
 )
 
 // popplerBase14FontMap mirrors Poppler's base14FontMap (GfxFont.cc:86-154).
@@ -418,12 +437,20 @@ func fontConfigMatchPattern(pattern string) (string, bool) {
 	if strings.TrimSpace(pattern) == "" {
 		return "", false
 	}
-	fcMatchCacheMu.RLock()
-	cached, ok := fcMatchCache[pattern]
-	fcMatchCacheMu.RUnlock()
-	if ok {
+	fcMatchCacheMu.Lock()
+	if cached, ok := fcMatchCache[pattern]; ok {
+		touchStringLRUOrderLocked(fcMatchCacheOrder, pattern)
+		fcMatchCacheMu.Unlock()
 		return cached, cached != ""
 	}
+	if flight, ok := fcMatchCacheInflight[pattern]; ok {
+		fcMatchCacheMu.Unlock()
+		<-flight.done
+		return flight.path, flight.path != ""
+	}
+	flight := &fcMatchFlight{done: make(chan struct{})}
+	fcMatchCacheInflight[pattern] = flight
+	fcMatchCacheMu.Unlock()
 
 	out, err := exec.Command("fc-match", "-f", "%{file}", pattern).Output()
 	path := ""
@@ -432,18 +459,40 @@ func fontConfigMatchPattern(pattern string) (string, bool) {
 	}
 
 	fcMatchCacheMu.Lock()
-	fcMatchCache[pattern] = path
+	delete(fcMatchCacheInflight, pattern)
+	if existing, ok := fcMatchCache[pattern]; ok {
+		path = existing
+	} else {
+		if len(fcMatchCacheOrder) >= maxFCMatchCacheEntries {
+			evict := fcMatchCacheOrder[0]
+			copy(fcMatchCacheOrder, fcMatchCacheOrder[1:])
+			fcMatchCacheOrder = fcMatchCacheOrder[:len(fcMatchCacheOrder)-1]
+			delete(fcMatchCache, evict)
+		}
+		fcMatchCache[pattern] = path
+		fcMatchCacheOrder = append(fcMatchCacheOrder, pattern)
+	}
+	flight.path = path
+	close(flight.done)
 	fcMatchCacheMu.Unlock()
 	return path, path != ""
 }
 
 func loadCachedSystemTrueTypeFont(path string) *truetype.Font {
-	sysTTFCacheMu.RLock()
-	cached, ok := sysTTFCache[path]
-	sysTTFCacheMu.RUnlock()
-	if ok {
+	sysTTFCacheMu.Lock()
+	if cached, ok := sysTTFCache[path]; ok {
+		touchStringLRUOrderLocked(sysTTFCacheOrder, path)
+		sysTTFCacheMu.Unlock()
 		return cached
 	}
+	if flight, ok := sysTTFCacheInflight[path]; ok {
+		sysTTFCacheMu.Unlock()
+		<-flight.done
+		return flight.font
+	}
+	flight := &sysTTFFlight{done: make(chan struct{})}
+	sysTTFCacheInflight[path] = flight
+	sysTTFCacheMu.Unlock()
 
 	font, err := truetype.NewFont(path)
 	if err != nil {
@@ -451,7 +500,35 @@ func loadCachedSystemTrueTypeFont(path string) *truetype.Font {
 	}
 
 	sysTTFCacheMu.Lock()
-	sysTTFCache[path] = font
+	delete(sysTTFCacheInflight, path)
+	if existing, ok := sysTTFCache[path]; ok {
+		font = existing
+	} else {
+		if len(sysTTFCacheOrder) >= maxSysTTFCacheEntries {
+			evict := sysTTFCacheOrder[0]
+			copy(sysTTFCacheOrder, sysTTFCacheOrder[1:])
+			sysTTFCacheOrder = sysTTFCacheOrder[:len(sysTTFCacheOrder)-1]
+			delete(sysTTFCache, evict)
+		}
+		sysTTFCache[path] = font
+		sysTTFCacheOrder = append(sysTTFCacheOrder, path)
+	}
+	flight.font = font
+	close(flight.done)
 	sysTTFCacheMu.Unlock()
 	return font
+}
+
+func touchStringLRUOrderLocked(order []string, key string) {
+	n := len(order)
+	if n > 0 && order[n-1] == key {
+		return
+	}
+	for i := n - 2; i >= 0; i-- {
+		if order[i] == key {
+			copy(order[i:], order[i+1:])
+			order[n-1] = key
+			return
+		}
+	}
 }

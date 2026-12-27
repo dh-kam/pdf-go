@@ -1,6 +1,7 @@
 package splash
 
 import (
+	"encoding/binary"
 	"math"
 
 	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
@@ -248,8 +249,14 @@ func (s *Splash) fillAARowsFullWidth(pipe *pipe, scanner *xpath.Scanner, clip *x
 	}
 	for y := yMinI; y <= yMaxI; y++ {
 		x0, x1 := scanner.RenderAALineFullWidth(y, s.aaBuf, s.bitmap.width)
+		if x0 > x1 {
+			continue
+		}
 		if clip != nil {
 			x0, x1 = clip.ClipAALineFullWidth(y, s.aaBuf, x0, x1, s.bitmap.width)
+			if x0 > x1 {
+				continue
+			}
 		}
 		s.runAALineFullWidth(pipe, x0, x1, y, rowSize)
 	}
@@ -298,7 +305,6 @@ func (s *Splash) runAALineFullWidth(p *pipe, xMinI, xMaxI, y, rowSize int) {
 	if s.bitmap != nil &&
 		s.bitmap.mode == ModeRGB8 &&
 		p.pattern == nil &&
-		p.blendFunc == nil &&
 		p.softMask == nil &&
 		p.alpha0 == nil &&
 		p.usesShape &&
@@ -309,7 +315,11 @@ func (s *Splash) runAALineFullWidth(p *pipe, xMinI, xMaxI, y, rowSize int) {
 		rowSize > 0 &&
 		((xMaxI*splashAASize)>>3) < rowSize &&
 		rowSize*splashAASize <= len(s.aaBuf) {
-		s.runAALineFullWidthRGB8Fast(p, xMinI, xMaxI, y, rowSize)
+		if p.blendFunc == nil {
+			s.runAALineFullWidthRGB8Fast(p, xMinI, xMaxI, y, rowSize)
+			return
+		}
+		s.runAALineFullWidthRGB8BlendFast(p, xMinI, xMaxI, y, rowSize)
 		return
 	}
 	s.pipeSetXY(p, xMinI, y)
@@ -326,9 +336,9 @@ func (s *Splash) runAALineFullWidth(p *pipe, xMinI, xMaxI, y, rowSize int) {
 	p.sampleXOff = 0
 }
 
-// runAALineFullWidthRGB8Fast is the inlined fast path of runAALineFullWidth for
-// solid RGB8 AA fills without dynamic patterns, blend modes, soft masks, or alpha0.
-// Its output is bit-for-bit identical to pipeRunAARGB8NoPat.
+// runAALineFullWidthRGB8Fast is the inlined, division-free fast path of
+// runAALineFullWidth for solid RGB8 AA fills without dynamic patterns, blend
+// modes, soft masks, or alpha0. Bit-for-bit identical to pipeRunAARGB8NoPat.
 func (s *Splash) runAALineFullWidthRGB8Fast(p *pipe, xMinI, xMaxI, y, rowSize int) {
 	bm := s.bitmap
 	aa := s.aaBuf
@@ -347,47 +357,45 @@ func (s *Splash) runAALineFullWidthRGB8Fast(p *pipe, xMinI, xMaxI, y, rowSize in
 	srcR := int(p.cSrc[0])
 	srcG := int(p.cSrc[1])
 	srcB := int(p.cSrc[2])
+	identTransfer := s.state.transferTables == nil || s.state.transferTables == &identityTransferTables
 	trR := &s.state.rgbTransferR
 	trG := &s.state.rgbTransferG
 	trB := &s.state.rgbTransferB
-	opaqueR := trR[p.cSrc[0]]
-	opaqueG := trG[p.cSrc[1]]
-	opaqueB := trB[p.cSrc[2]]
+	opaqueR := p.cSrc[0]
+	opaqueG := p.cSrc[1]
+	opaqueB := p.cSrc[2]
+	if !identTransfer {
+		opaqueR = trR[p.cSrc[0]]
+		opaqueG = trG[p.cSrc[1]]
+		opaqueB = trB[p.cSrc[2]]
+	}
 	aIn := int(p.aInput)
 	fullAlpha := p.aInput == 255
-	gamma := &s.aaGamma
 
-	di := xMinI * 3
-	for x := xMinI; x <= xMaxI; x++ {
-		byteIdx := x >> 1
-		var t int
-		if x&1 == 0 {
-			b0 := r0[byteIdx]
-			b1 := r1[byteIdx]
-			b2 := r2[byteIdx]
-			b3 := r3[byteIdx]
-			if (b0|b1|b2|b3) == 0 && x+1 <= xMaxI {
-				// Both even and odd pixels in this byte are completely uncovered.
-				x++
-				di += 6
-				continue
-			}
-			t = bitCount4[b0>>4] + bitCount4[b1>>4] + bitCount4[b2>>4] + bitCount4[b3>>4]
-		} else {
-			t = bitCount4[r0[byteIdx]&0x0f] +
-				bitCount4[r1[byteIdx]&0x0f] +
-				bitCount4[r2[byteIdx]&0x0f] +
-				bitCount4[r3[byteIdx]&0x0f]
+	var aSrcLUT [aaGammaLen]byte
+	if fullAlpha {
+		aSrcLUT = s.aaGamma
+	} else {
+		for i := 1; i < aaGammaLen; i++ {
+			aSrcLUT[i] = byte(Div255(aIn * int(s.aaGamma[i])))
 		}
-		if t == 0 {
-			di += 3
-			continue
+	}
+
+	// Pre-pack 8 opaque RGB8 pixels (24 bytes = 3 uint64 words) for full-coverage spans.
+	var patW0, patW1, patW2 uint64
+	if fullAlpha {
+		var pat24 [24]byte
+		for k := 0; k < 24; k += 3 {
+			pat24[k] = opaqueR
+			pat24[k+1] = opaqueG
+			pat24[k+2] = opaqueB
 		}
-		shape := gamma[t]
-		aSrc := shape
-		if !fullAlpha {
-			aSrc = byte(Div255(aIn * int(shape)))
-		}
+		patW0 = binary.LittleEndian.Uint64(pat24[0:8])
+		patW1 = binary.LittleEndian.Uint64(pat24[8:16])
+		patW2 = binary.LittleEndian.Uint64(pat24[16:24])
+	}
+
+	paintPixel := func(x, di int, aSrc byte) {
 		if aSrc == 255 {
 			dstRow[di] = opaqueR
 			dstRow[di+1] = opaqueG
@@ -395,32 +403,335 @@ func (s *Splash) runAALineFullWidthRGB8Fast(p *pipe, xMinI, xMaxI, y, rowSize in
 			if hasAlpha {
 				aRow[x] = 255
 			}
-		} else {
-			aDest := byte(0xFF)
-			if hasAlpha {
-				aDest = aRow[x]
+			return
+		}
+		if !hasAlpha {
+			alphaSrc := int(aSrc)
+			alphaDestWeight := 255 - alphaSrc
+			c0 := div255Trunc(alphaDestWeight*int(dstRow[di]) + alphaSrc*srcR)
+			c1 := div255Trunc(alphaDestWeight*int(dstRow[di+1]) + alphaSrc*srcG)
+			c2 := div255Trunc(alphaDestWeight*int(dstRow[di+2]) + alphaSrc*srcB)
+			if !identTransfer {
+				c0 = trR[c0]
+				c1 = trG[c1]
+				c2 = trB[c2]
 			}
-			if aSrc == 0 && aDest == 0 {
+			dstRow[di] = c0
+			dstRow[di+1] = c1
+			dstRow[di+2] = c2
+			return
+		}
+		aDest := aRow[x]
+		if aDest == 0 {
+			if aSrc == 0 {
 				dstRow[di] = 0
 				dstRow[di+1] = 0
 				dstRow[di+2] = 0
-				if hasAlpha {
-					aRow[x] = 0
-				}
+				aRow[x] = 0
 			} else {
-				aResult := aSrc + aDest - byte(Div255(int(aSrc)*int(aDest)))
-				alpha2 := int(aResult)
-				alphaSrc := int(aSrc)
-				alphaDestWeight := alpha2 - alphaSrc
-				dstRow[di] = trR[byte((alphaDestWeight*int(dstRow[di])+alphaSrc*srcR)/alpha2)]
-				dstRow[di+1] = trG[byte((alphaDestWeight*int(dstRow[di+1])+alphaSrc*srcG)/alpha2)]
-				dstRow[di+2] = trB[byte((alphaDestWeight*int(dstRow[di+2])+alphaSrc*srcB)/alpha2)]
+				dstRow[di] = opaqueR
+				dstRow[di+1] = opaqueG
+				dstRow[di+2] = opaqueB
+				aRow[x] = aSrc
+			}
+			return
+		}
+		if aDest == 255 {
+			alphaSrc := int(aSrc)
+			alphaDestWeight := 255 - alphaSrc
+			c0 := div255Trunc(alphaDestWeight*int(dstRow[di]) + alphaSrc*srcR)
+			c1 := div255Trunc(alphaDestWeight*int(dstRow[di+1]) + alphaSrc*srcG)
+			c2 := div255Trunc(alphaDestWeight*int(dstRow[di+2]) + alphaSrc*srcB)
+			if !identTransfer {
+				c0 = trR[c0]
+				c1 = trG[c1]
+				c2 = trB[c2]
+			}
+			dstRow[di] = c0
+			dstRow[di+1] = c1
+			dstRow[di+2] = c2
+			aRow[x] = 255
+			return
+		}
+		aResult := aSrc + aDest - byte(Div255(int(aSrc)*int(aDest)))
+		alpha2 := int(aResult)
+		alphaSrc := int(aSrc)
+		alphaDestWeight := alpha2 - alphaSrc
+		r24 := uint64(recip24Table[alpha2])
+		c0 := byte((uint64(alphaDestWeight*int(dstRow[di])+alphaSrc*srcR) * r24) >> 24)
+		c1 := byte((uint64(alphaDestWeight*int(dstRow[di+1])+alphaSrc*srcG) * r24) >> 24)
+		c2 := byte((uint64(alphaDestWeight*int(dstRow[di+2])+alphaSrc*srcB) * r24) >> 24)
+		if !identTransfer {
+			c0 = trR[c0]
+			c1 = trG[c1]
+			c2 = trB[c2]
+		}
+		dstRow[di] = c0
+		dstRow[di+1] = c1
+		dstRow[di+2] = c2
+		aRow[x] = aResult
+	}
+
+	const allFF64 = uint64(0xFFFFFFFFFFFFFFFF)
+	x := xMinI
+	di := x * 3
+
+	// Align to even pixel (byte boundary in aaBuf).
+	if x&1 != 0 {
+		bi := x >> 1
+		t := bitCount4[r0[bi]&0x0f] + bitCount4[r1[bi]&0x0f] + bitCount4[r2[bi]&0x0f] + bitCount4[r3[bi]&0x0f]
+		if t != 0 {
+			paintPixel(x, di, aSrcLUT[t])
+		}
+		x++
+		di += 3
+	}
+
+	// 16-pixel (8-byte aaBuf) word-parallel fast loop for empty and full-coverage spans.
+	preR := aIn * srcR
+	preG := aIn * srcG
+	preB := aIn * srcB
+	invAIn := 255 - aIn
+	for x+15 <= xMaxI {
+		bi := x >> 1
+		u0 := binary.LittleEndian.Uint64(r0[bi : bi+8])
+		u1 := binary.LittleEndian.Uint64(r1[bi : bi+8])
+		u2 := binary.LittleEndian.Uint64(r2[bi : bi+8])
+		u3 := binary.LittleEndian.Uint64(r3[bi : bi+8])
+		if (u0 | u1 | u2 | u3) == 0 {
+			x += 16
+			di += 48
+			continue
+		}
+		if (u0 & u1 & u2 & u3) == allFF64 {
+			if fullAlpha {
+				binary.LittleEndian.PutUint64(dstRow[di:di+8], patW0)
+				binary.LittleEndian.PutUint64(dstRow[di+8:di+16], patW1)
+				binary.LittleEndian.PutUint64(dstRow[di+16:di+24], patW2)
+				binary.LittleEndian.PutUint64(dstRow[di+24:di+32], patW0)
+				binary.LittleEndian.PutUint64(dstRow[di+32:di+40], patW1)
+				binary.LittleEndian.PutUint64(dstRow[di+40:di+48], patW2)
 				if hasAlpha {
-					aRow[x] = aResult
+					binary.LittleEndian.PutUint64(aRow[x:x+8], allFF64)
+					binary.LittleEndian.PutUint64(aRow[x+8:x+16], allFF64)
 				}
+				x += 16
+				di += 48
+				continue
+			}
+			if !hasAlpha {
+				if identTransfer {
+					for k := 0; k < 48; k += 3 {
+						dstRow[di+k] = div255Trunc(invAIn*int(dstRow[di+k]) + preR)
+						dstRow[di+k+1] = div255Trunc(invAIn*int(dstRow[di+k+1]) + preG)
+						dstRow[di+k+2] = div255Trunc(invAIn*int(dstRow[di+k+2]) + preB)
+					}
+				} else {
+					for k := 0; k < 48; k += 3 {
+						dstRow[di+k] = trR[div255Trunc(invAIn*int(dstRow[di+k])+preR)]
+						dstRow[di+k+1] = trG[div255Trunc(invAIn*int(dstRow[di+k+1])+preG)]
+						dstRow[di+k+2] = trB[div255Trunc(invAIn*int(dstRow[di+k+2])+preB)]
+					}
+				}
+				x += 16
+				di += 48
+				continue
+			}
+			aSrcFull := aSrcLUT[16]
+			for k := 0; k < 16; k++ {
+				paintPixel(x+k, di+k*3, aSrcFull)
+			}
+			x += 16
+			di += 48
+			continue
+		}
+		// Partial 16-pixel block: process 8 byte pairs (2 pixels per byte, single load).
+		for k := 0; k < 8; k++ {
+			b0 := r0[bi+k]
+			b1 := r1[bi+k]
+			b2 := r2[bi+k]
+			b3 := r3[bi+k]
+			if (b0 | b1 | b2 | b3) == 0 {
+				x += 2
+				di += 6
+				continue
+			}
+			if t0 := bitCount4[b0>>4] + bitCount4[b1>>4] + bitCount4[b2>>4] + bitCount4[b3>>4]; t0 != 0 {
+				paintPixel(x, di, aSrcLUT[t0])
+			}
+			if t1 := bitCount4[b0&0x0f] + bitCount4[b1&0x0f] + bitCount4[b2&0x0f] + bitCount4[b3&0x0f]; t1 != 0 {
+				paintPixel(x+1, di+3, aSrcLUT[t1])
+			}
+			x += 2
+			di += 6
+		}
+	}
+
+	// Remaining pixel pairs.
+	for x+1 <= xMaxI {
+		bi := x >> 1
+		b0 := r0[bi]
+		b1 := r1[bi]
+		b2 := r2[bi]
+		b3 := r3[bi]
+		if (b0 | b1 | b2 | b3) != 0 {
+			if t0 := bitCount4[b0>>4] + bitCount4[b1>>4] + bitCount4[b2>>4] + bitCount4[b3>>4]; t0 != 0 {
+				paintPixel(x, di, aSrcLUT[t0])
+			}
+			if t1 := bitCount4[b0&0x0f] + bitCount4[b1&0x0f] + bitCount4[b2&0x0f] + bitCount4[b3&0x0f]; t1 != 0 {
+				paintPixel(x+1, di+3, aSrcLUT[t1])
 			}
 		}
+		x += 2
+		di += 6
+	}
+
+	// Final odd trailing pixel.
+	if x <= xMaxI {
+		bi := x >> 1
+		if t0 := bitCount4[r0[bi]>>4] + bitCount4[r1[bi]>>4] + bitCount4[r2[bi]>>4] + bitCount4[r3[bi]>>4]; t0 != 0 {
+			paintPixel(x, di, aSrcLUT[t0])
+		}
+	}
+	p.sampleXOff = 0
+}
+
+// runAALineFullWidthRGB8BlendFast accelerates RGB8 AA fills with a blend mode
+// (e.g. Multiply) by avoiding per-pixel pipe.run/aaLineCoverage/IDIV overhead.
+func (s *Splash) runAALineFullWidthRGB8BlendFast(p *pipe, xMinI, xMaxI, y, rowSize int) {
+	bm := s.bitmap
+	aa := s.aaBuf
+	r0 := aa[0:rowSize]
+	r1 := aa[rowSize : 2*rowSize]
+	r2 := aa[2*rowSize : 3*rowSize]
+	r3 := aa[3*rowSize : 4*rowSize]
+	dstRow := bm.data[y*bm.rowSize : y*bm.rowSize+(xMaxI+1)*3]
+	alphaPlane := bm.alpha
+	hasAlpha := alphaPlane != nil
+	var aRow []byte
+	if hasAlpha {
+		aRow = alphaPlane[y*bm.width : y*bm.width+xMaxI+1]
+	}
+
+	src := p.cSrc
+	srcR, srcG, srcB := int(src[0]), int(src[1]), int(src[2])
+	identTransfer := s.state.transferTables == nil || s.state.transferTables == &identityTransferTables
+	trR := &s.state.rgbTransferR
+	trG := &s.state.rgbTransferG
+	trB := &s.state.rgbTransferB
+	aIn := int(p.aInput)
+	fullAlpha := p.aInput == 255
+	blendFn := p.blendFunc
+	isMultiply := p.blendKind == blendKindMultiply
+
+	var aSrcLUT [aaGammaLen]byte
+	if fullAlpha {
+		aSrcLUT = s.aaGamma
+	} else {
+		for i := 1; i < aaGammaLen; i++ {
+			aSrcLUT[i] = byte(Div255(aIn * int(s.aaGamma[i])))
+		}
+	}
+
+	paintBlendPixel := func(x, di int, aSrc byte) {
+		aDest := byte(0xFF)
+		if hasAlpha {
+			aDest = aRow[x]
+		}
+		if aSrc == 0 && aDest == 0 {
+			dstRow[di], dstRow[di+1], dstRow[di+2] = 0, 0, 0
+			if hasAlpha {
+				aRow[x] = 0
+			}
+			return
+		}
+		dR := int(dstRow[di])
+		dG := int(dstRow[di+1])
+		dB := int(dstRow[di+2])
+		var b0, b1, b2 int
+		if isMultiply {
+			b0 = int(div255Trunc(srcR * dR))
+			b1 = int(div255Trunc(srcG * dG))
+			b2 = int(div255Trunc(srcB * dB))
+		} else {
+			var dstColor Color
+			dstColor[0], dstColor[1], dstColor[2] = byte(dR), byte(dG), byte(dB)
+			bl := blendFn(src, dstColor, ModeRGB8)
+			b0, b1, b2 = int(bl[0]), int(bl[1]), int(bl[2])
+		}
+		aResult := aSrc + aDest - byte(Div255(int(aSrc)*int(aDest)))
+		alphaI := int(aResult)
+		if alphaI == 0 {
+			dstRow[di], dstRow[di+1], dstRow[di+2] = 0, 0, 0
+			if hasAlpha {
+				aRow[x] = 0
+			}
+			return
+		}
+		alphaIm1 := int(aDest)
+		inv := 255 - alphaIm1
+		in0 := inv*srcR + alphaIm1*b0
+		in1 := inv*srcG + alphaIm1*b1
+		in2 := inv*srcB + alphaIm1*b2
+		diff := alphaI - int(aSrc)
+		aS := uint32(aSrc)
+		num0 := diff*dR + int((aS*uint32(in0))/255)
+		num1 := diff*dG + int((aS*uint32(in1))/255)
+		num2 := diff*dB + int((aS*uint32(in2))/255)
+		var c0, c1, c2 byte
+		if alphaI == 255 {
+			c0 = div255Trunc(num0)
+			c1 = div255Trunc(num1)
+			c2 = div255Trunc(num2)
+		} else {
+			r24 := uint64(recip24Table[alphaI])
+			c0 = byte((uint64(num0) * r24) >> 24)
+			c1 = byte((uint64(num1) * r24) >> 24)
+			c2 = byte((uint64(num2) * r24) >> 24)
+		}
+		if !identTransfer {
+			c0 = trR[c0]
+			c1 = trG[c1]
+			c2 = trB[c2]
+		}
+		dstRow[di], dstRow[di+1], dstRow[di+2] = c0, c1, c2
+		if hasAlpha {
+			aRow[x] = aResult
+		}
+	}
+
+	x := xMinI
+	di := x * 3
+	if x&1 != 0 {
+		bi := x >> 1
+		if t := bitCount4[r0[bi]&0x0f] + bitCount4[r1[bi]&0x0f] + bitCount4[r2[bi]&0x0f] + bitCount4[r3[bi]&0x0f]; t != 0 {
+			paintBlendPixel(x, di, aSrcLUT[t])
+		}
+		x++
 		di += 3
+	}
+	for x+1 <= xMaxI {
+		bi := x >> 1
+		b0 := r0[bi]
+		b1 := r1[bi]
+		b2 := r2[bi]
+		b3 := r3[bi]
+		if (b0 | b1 | b2 | b3) != 0 {
+			if t0 := bitCount4[b0>>4] + bitCount4[b1>>4] + bitCount4[b2>>4] + bitCount4[b3>>4]; t0 != 0 {
+				paintBlendPixel(x, di, aSrcLUT[t0])
+			}
+			if t1 := bitCount4[b0&0x0f] + bitCount4[b1&0x0f] + bitCount4[b2&0x0f] + bitCount4[b3&0x0f]; t1 != 0 {
+				paintBlendPixel(x+1, di+3, aSrcLUT[t1])
+			}
+		}
+		x += 2
+		di += 6
+	}
+	if x <= xMaxI {
+		bi := x >> 1
+		if t0 := bitCount4[r0[bi]>>4] + bitCount4[r1[bi]>>4] + bitCount4[r2[bi]>>4] + bitCount4[r3[bi]>>4]; t0 != 0 {
+			paintBlendPixel(x, di, aSrcLUT[t0])
+		}
 	}
 	p.sampleXOff = 0
 }

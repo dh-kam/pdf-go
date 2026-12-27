@@ -639,6 +639,9 @@ func (c *Clip) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth int)
 	if width <= 0 {
 		return x0, x1
 	}
+	if x0 > x1 {
+		return 0, -1
+	}
 	rowSize := (width + 7) >> 3
 	leftLimit := x0 * aaSize
 	rightLimit := (x1 + 1) * aaSize
@@ -651,7 +654,7 @@ func (c *Clip) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth int)
 		for yy := 0; yy < aaSize; yy++ {
 			clearBitsRange(aaBuf, yy*rowSize, leftLimit, rightLimit)
 		}
-		return clampFullWidthClipBounds(adjustedX0, adjustedX1, rowSize)
+		return 0, -1
 	}
 
 	left := splashFloor(c.xMinFP * aaSize)
@@ -670,6 +673,12 @@ func (c *Clip) ClipAALineFullWidth(y int, aaBuf []byte, x0, x1, bitmapWidth int)
 		}
 		clearFullWidthClipRightPoppler(aaBuf, rowSize, right, rightLimit)
 		adjustedX1 = splashFloor(c.xMaxFP)
+	}
+
+	if adjustedX0 > adjustedX1 {
+		// Disjoint clip: return empty span instead of clamping to (x1, x1),
+		// which would read un-cleared stale bits outside RenderAALineFullWidth's bbox.
+		return 0, -1
 	}
 
 	for _, scanner := range c.scanners {

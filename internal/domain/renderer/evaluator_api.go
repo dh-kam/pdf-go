@@ -27,6 +27,18 @@ func (e *Evaluator) SetOperatorRecording(enabled bool) {
 	}
 }
 
+// SetTextExtraction controls whether text operators accumulate extracted text
+// into the evaluator's textBuffer (default true; disabled during raster rendering).
+func (e *Evaluator) SetTextExtraction(enabled bool) {
+	e.extractText = enabled
+}
+
+// SetDocumentCache attaches a bounded document-scoped render cache to reuse
+// resolved fonts and decoded streams across pages of the same document.
+func (e *Evaluator) SetDocumentCache(cache *DocumentRenderCache) {
+	e.docCache = cache
+}
+
 // GetGraphicsState returns the current graphics state.
 func (e *Evaluator) GetGraphicsState() *GraphicsState {
 	return e.graphics
@@ -55,6 +67,7 @@ func (e *Evaluator) SetResourceStack(resources []*entity.Dict) {
 // SetCanvas sets the canvas for rendering output.
 func (e *Evaluator) SetCanvas(c canvas.Canvas) {
 	e.canvas = c
+	e.invalidateCanvasSync()
 }
 
 // SetFormOperatorCache sets the shared Form XObject operator cache.
@@ -67,6 +80,7 @@ func (e *Evaluator) SetInitialTransform(matrix [6]float64) {
 	e.initialTransform = matrix
 	e.graphics.transform = matrix
 	e.graphics.baseTransform = matrix
+	e.invalidateCanvasSync()
 }
 
 // ResetForTilingPatternTile restores volatile rendering state before replaying a pattern tile.
@@ -98,6 +112,7 @@ func (e *Evaluator) ResetForTilingPatternTile(matrix [6]float64) {
 	e.resetInlineImageState()
 	e.operators = e.operators[:0]
 	e.textBuffer.Reset()
+	e.invalidateCanvasSync()
 }
 
 // SetImageSamplingDebug toggles image sampling trace output.

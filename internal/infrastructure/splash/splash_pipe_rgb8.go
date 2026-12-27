@@ -97,9 +97,20 @@ func pipeRunAARGB8(p *pipe) {
 				in1 := inv*int(src[1]) + alphaIm1*int(blend[1])
 				in2 := inv*int(src[2]) + alphaIm1*int(blend[2])
 				diff := alphaI - int(aSrc)
-				c0 = p.s.state.rgbTransferR[byte((diff*int(dR)+int(aSrc)*in0/255)/alphaI)]
-				c1 = p.s.state.rgbTransferG[byte((diff*int(dG)+int(aSrc)*in1/255)/alphaI)]
-				c2 = p.s.state.rgbTransferB[byte((diff*int(dB)+int(aSrc)*in2/255)/alphaI)]
+				aS := uint32(aSrc)
+				num0 := diff*int(dR) + int((aS*uint32(in0))/255)
+				num1 := diff*int(dG) + int((aS*uint32(in1))/255)
+				num2 := diff*int(dB) + int((aS*uint32(in2))/255)
+				if alphaI == 255 {
+					c0 = p.s.state.rgbTransferR[div255Trunc(num0)]
+					c1 = p.s.state.rgbTransferG[div255Trunc(num1)]
+					c2 = p.s.state.rgbTransferB[div255Trunc(num2)]
+				} else {
+					r24 := uint64(recip24Table[alphaI])
+					c0 = p.s.state.rgbTransferR[byte((uint64(num0)*r24)>>24)]
+					c1 = p.s.state.rgbTransferG[byte((uint64(num1)*r24)>>24)]
+					c2 = p.s.state.rgbTransferB[byte((uint64(num2)*r24)>>24)]
+				}
 			}
 		}
 	} else if aSrc == 255 && p.alpha0 == nil {
@@ -114,9 +125,16 @@ func pipeRunAARGB8(p *pipe) {
 		aResult, alpha2, _ = pipeResultAlphas(p, aSrc, aDest)
 		alphaSrc := int(aSrc)
 		alphaDestWeight := alpha2 - alphaSrc
-		c0 = p.s.state.rgbTransferR[byte((alphaDestWeight*int(dR)+alphaSrc*int(src[0]))/alpha2)]
-		c1 = p.s.state.rgbTransferG[byte((alphaDestWeight*int(dG)+alphaSrc*int(src[1]))/alpha2)]
-		c2 = p.s.state.rgbTransferB[byte((alphaDestWeight*int(dB)+alphaSrc*int(src[2]))/alpha2)]
+		if alpha2 == 255 {
+			c0 = p.s.state.rgbTransferR[div255Trunc(alphaDestWeight*int(dR)+alphaSrc*int(src[0]))]
+			c1 = p.s.state.rgbTransferG[div255Trunc(alphaDestWeight*int(dG)+alphaSrc*int(src[1]))]
+			c2 = p.s.state.rgbTransferB[div255Trunc(alphaDestWeight*int(dB)+alphaSrc*int(src[2]))]
+		} else {
+			r24 := uint64(recip24Table[alpha2])
+			c0 = p.s.state.rgbTransferR[byte((uint64(alphaDestWeight*int(dR)+alphaSrc*int(src[0]))*r24)>>24)]
+			c1 = p.s.state.rgbTransferG[byte((uint64(alphaDestWeight*int(dG)+alphaSrc*int(src[1]))*r24)>>24)]
+			c2 = p.s.state.rgbTransferB[byte((uint64(alphaDestWeight*int(dB)+alphaSrc*int(src[2]))*r24)>>24)]
+		}
 	}
 	p.destRow[p.destOff+0] = c0
 	p.destRow[p.destOff+1] = c1

@@ -11,6 +11,13 @@ import (
 // extractStreamDataFromDict extracts stream data from a stream dictionary.
 // objectOffset is the offset where the object is located (for position-based extraction)
 func (x *Table) extractStreamDataFromDict(streamDict *entity.Dict, objectOffset uint64) ([]byte, error) {
+	return x.extractStreamDataFromDictAfter(streamDict, objectOffset, 0)
+}
+
+// extractStreamDataFromDictAfter extracts stream data when the caller knows the byte offset
+// immediately following the parsed stream dictionary (dictEndOffset > objectOffset). This avoids
+// scanning multi-megabyte binary streams with Rabin-Karp for "endstream".
+func (x *Table) extractStreamDataFromDictAfter(streamDict *entity.Dict, objectOffset, dictEndOffset uint64) ([]byte, error) {
 	length, err := x.resolveStreamLength(streamDict)
 	if err != nil {
 		return nil, err
@@ -20,20 +27,40 @@ func (x *Table) extractStreamDataFromDict(streamDict *entity.Dict, objectOffset 
 		return nil, fmt.Errorf("invalid stream length: %d", length)
 	}
 
-	// Search for "stream" keyword starting from the known object offset.
-	// Use "endstream" as the upper bound (not "endobj") because binary stream data
-	// may contain the byte sequence "endobj", causing a false early boundary.
-	searchStart := int(objectOffset)
-	searchEnd := len(x.stream)
-	if endStreamPos := bytes.Index(x.stream[searchStart:], []byte("endstream")); endStreamPos != -1 {
-		searchEnd = searchStart + endStreamPos
-	} else if endObjPos := bytes.Index(x.stream[searchStart:], []byte("endobj")); endObjPos != -1 {
-		searchEnd = searchStart + endObjPos
+	streamPos := -1
+	if dictEndOffset > objectOffset && int(dictEndOffset) < len(x.stream) {
+		pos := skipPDFWhitespaceAndComments(x.stream, int(dictEndOffset))
+		if pos+len("stream") <= len(x.stream) && bytes.HasPrefix(x.stream[pos:], []byte("stream")) {
+			afterPos := pos + len("stream")
+			if afterPos < len(x.stream) && isWhitespaceByte(x.stream[afterPos]) {
+				streamPos = pos
+			}
+		} else if bytes.HasPrefix(x.stream[pos:], []byte("endobj")) {
+			return nil, fmt.Errorf("object at offset %d is not a stream", objectOffset)
+		} else {
+			// Bounded fallback window for malformed whitespace/garbage between ">>" and "stream".
+			winEnd := pos + 128
+			if winEnd > len(x.stream) {
+				winEnd = len(x.stream)
+			}
+			streamPos = findStreamKeywordOffset(x.stream, pos, winEnd)
+		}
 	}
 
-	streamPos := findStreamKeywordOffset(x.stream, searchStart, searchEnd)
 	if streamPos < 0 {
-		return nil, fmt.Errorf("could not find 'stream' keyword after offset %d", objectOffset)
+		// Fallback for callers without dictEndOffset or non-standard spacing.
+		searchStart := int(objectOffset)
+		searchEnd := len(x.stream)
+		if endStreamPos := bytes.Index(x.stream[searchStart:], []byte("endstream")); endStreamPos != -1 {
+			searchEnd = searchStart + endStreamPos
+		} else if endObjPos := bytes.Index(x.stream[searchStart:], []byte("endobj")); endObjPos != -1 {
+			searchEnd = searchStart + endObjPos
+		}
+
+		streamPos = findStreamKeywordOffset(x.stream, searchStart, searchEnd)
+		if streamPos < 0 {
+			return nil, fmt.Errorf("could not find 'stream' keyword after offset %d", objectOffset)
+		}
 	}
 
 	streamPos = skipStreamKeywordEOL(x.stream, streamPos+len("stream"))
@@ -45,6 +72,25 @@ func (x *Table) extractStreamDataFromDict(streamDict *entity.Dict, objectOffset 
 
 	// Extract the stream data
 	return x.stream[streamPos : streamPos+int(length)], nil
+}
+
+func skipPDFWhitespaceAndComments(data []byte, pos int) int {
+	for pos < len(data) {
+		b := data[pos]
+		if isWhitespaceByte(b) {
+			pos++
+			continue
+		}
+		if b == '%' {
+			pos++
+			for pos < len(data) && data[pos] != '\n' && data[pos] != '\r' {
+				pos++
+			}
+			continue
+		}
+		break
+	}
+	return pos
 }
 
 func skipStreamKeywordEOL(data []byte, pos int) int {

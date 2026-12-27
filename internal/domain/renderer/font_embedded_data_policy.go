@@ -44,7 +44,7 @@ func (e *Evaluator) getEmbeddedFontData(fontDict *entity.Dict) ([]byte, error) {
 		if !ok {
 			continue
 		}
-		fontData, err := fontStream.Decode()
+		fontData, err := e.decodeEntityStream(fontStream)
 		if err != nil {
 			return nil, err
 		}

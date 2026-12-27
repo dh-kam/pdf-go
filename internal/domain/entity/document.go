@@ -3,6 +3,7 @@ package entity
 
 import (
 	"io"
+	"sync"
 	"sync/atomic"
 
 	"github.com/dh-kam/pdf-go/internal/domain/metadata"
@@ -10,13 +11,21 @@ import (
 
 // Document represents a PDF document.
 type Document struct {
-	xref           XRef
-	catalog        *Dict
-	info           *Dict
-	metadataDict   *Dict // Raw metadata stream dictionary
-	parsedMetadata *metadata.Metadata
-	fileSize       int64
-	cacheID        atomic.Uint64
+	mu                sync.RWMutex
+	xref              XRef
+	catalog           *Dict
+	info              *Dict
+	metadataDict      *Dict // Raw metadata stream dictionary
+	parsedMetadata    *metadata.Metadata
+	fileSize          int64
+	cacheID           atomic.Uint64
+	cachedPagesDict   *Dict
+	pagesResolved     bool
+	recoveryAttempted bool
+	pageRefsCache     map[int]Object
+
+	renderCacheMu sync.RWMutex
+	renderCache   any
 }
 
 type catalogRecoveryXRef interface {
@@ -67,12 +76,21 @@ func (d *Document) XRef() XRef {
 
 // Catalog returns the document catalog.
 func (d *Document) Catalog() *Dict {
-	return d.catalog
+	d.mu.RLock()
+	catalog := d.catalog
+	d.mu.RUnlock()
+	return catalog
 }
 
 // SetCatalog sets the document catalog.
 func (d *Document) SetCatalog(catalog *Dict) {
+	d.mu.Lock()
 	d.catalog = catalog
+	d.cachedPagesDict = nil
+	d.pagesResolved = false
+	d.recoveryAttempted = false
+	d.pageRefsCache = nil
+	d.mu.Unlock()
 }
 
 // Info returns the document info dictionary.
@@ -115,7 +133,7 @@ func (d *Document) FileSize() int64 {
 	return d.fileSize
 }
 
-func (d *Document) tryRecoverCatalog() bool {
+func (d *Document) tryRecoverCatalogLocked() bool {
 	recoverable, ok := d.xref.(catalogRecoveryXRef)
 	if !ok {
 		return false
@@ -128,10 +146,13 @@ func (d *Document) tryRecoverCatalog() bool {
 		return false
 	}
 	d.catalog = catalog
+	d.cachedPagesDict = nil
+	d.pagesResolved = false
+	d.pageRefsCache = nil
 	return true
 }
 
-func (d *Document) tryRecoverPagesByScan(minCount int) (*Dict, bool) {
+func (d *Document) tryRecoverPagesByScanLocked(minCount int) (*Dict, bool) {
 	if minCount > 2 {
 		return nil, false
 	}
@@ -159,14 +180,18 @@ func (d *Document) tryRecoverPagesByScan(minCount int) (*Dict, bool) {
 	if d.catalog != nil {
 		d.catalog.Set(Name("/Pages"), pagesDict)
 	}
+	d.cachedPagesDict = pagesDict
+	d.pagesResolved = true
+	d.pageRefsCache = nil
 
 	return pagesDict, true
 }
 
-func (d *Document) tryRecoverSuspiciousPositivePagesCount(pagesDict *Dict) (*Dict, bool) {
-	if pagesDict == nil {
+func (d *Document) tryRecoverSuspiciousPositivePagesCountLocked(pagesDict *Dict) (*Dict, bool) {
+	if pagesDict == nil || d.recoveryAttempted {
 		return nil, false
 	}
+	d.recoveryAttempted = true
 
 	countVal := pagesDict.Get(Name("/Count"))
 	if countVal == nil {
@@ -205,10 +230,10 @@ func (d *Document) tryRecoverSuspiciousPositivePagesCount(pagesDict *Dict) (*Dic
 		}
 	}
 
-	return d.tryRecoverPagesByScan(declaredCount)
+	return d.tryRecoverPagesByScanLocked(declaredCount)
 }
 
-func (d *Document) blankPageFallbackCount() (int, bool) {
+func (d *Document) blankPageFallbackCountLocked() (int, bool) {
 	fallback, ok := d.xref.(linearizedFallbackXRef)
 	if !ok {
 		return 0, false
@@ -219,7 +244,7 @@ func (d *Document) blankPageFallbackCount() (int, bool) {
 		return 0, false
 	}
 
-	pagesDict, err := d.resolvePagesDict(false)
+	pagesDict, err := d.resolvePagesDictLocked(false)
 	if err != nil {
 		return linearizedCount, true
 	}
@@ -278,14 +303,31 @@ func (d *Document) newBlankPlaceholderPage(index int) *Page {
 }
 
 func (d *Document) resolvePagesDict(allowRecover bool) (*Dict, error) {
+	d.mu.RLock()
+	if d.pagesResolved && d.cachedPagesDict != nil {
+		cached := d.cachedPagesDict
+		d.mu.RUnlock()
+		return cached, nil
+	}
+	d.mu.RUnlock()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.resolvePagesDictLocked(allowRecover)
+}
+
+func (d *Document) resolvePagesDictLocked(allowRecover bool) (*Dict, error) {
+	if d.pagesResolved && d.cachedPagesDict != nil {
+		return d.cachedPagesDict, nil
+	}
 	if d.catalog == nil {
 		return nil, ErrCatalogNotFound
 	}
 
 	pagesRef := d.catalog.Get(Name("/Pages"))
 	if pagesRef == nil {
-		if allowRecover && d.tryRecoverCatalog() {
-			return d.resolvePagesDict(false)
+		if allowRecover && d.tryRecoverCatalogLocked() {
+			return d.resolvePagesDictLocked(false)
 		}
 		return nil, ErrPagesNotFound
 	}
@@ -294,8 +336,8 @@ func (d *Document) resolvePagesDict(allowRecover bool) (*Dict, error) {
 	case Ref:
 		obj, err := d.xref.Fetch(v)
 		if err != nil {
-			if allowRecover && d.tryRecoverCatalog() {
-				return d.resolvePagesDict(false)
+			if allowRecover && d.tryRecoverCatalogLocked() {
+				return d.resolvePagesDictLocked(false)
 			}
 			return nil, err
 		}
@@ -304,16 +346,24 @@ func (d *Document) resolvePagesDict(allowRecover bool) (*Dict, error) {
 			return nil, ErrInvalidPagesType
 		}
 		if allowRecover {
-			if recovered, ok := d.tryRecoverSuspiciousPositivePagesCount(pagesDict); ok {
+			if recovered, ok := d.tryRecoverSuspiciousPositivePagesCountLocked(pagesDict); ok {
 				return recovered, nil
 			}
+		}
+		if allowRecover {
+			d.cachedPagesDict = pagesDict
+			d.pagesResolved = true
 		}
 		return pagesDict, nil
 	case *Dict:
 		if allowRecover {
-			if recovered, ok := d.tryRecoverSuspiciousPositivePagesCount(v); ok {
+			if recovered, ok := d.tryRecoverSuspiciousPositivePagesCountLocked(v); ok {
 				return recovered, nil
 			}
+		}
+		if allowRecover {
+			d.cachedPagesDict = v
+			d.pagesResolved = true
 		}
 		return v, nil
 	default:
@@ -323,11 +373,17 @@ func (d *Document) resolvePagesDict(allowRecover bool) (*Dict, error) {
 
 // PageCount returns the number of pages in the document.
 func (d *Document) PageCount() (int, error) {
-	if fallbackCount, ok := d.blankPageFallbackCount(); ok {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pageCountLocked()
+}
+
+func (d *Document) pageCountLocked() (int, error) {
+	if fallbackCount, ok := d.blankPageFallbackCountLocked(); ok {
 		return fallbackCount, nil
 	}
 
-	pagesDict, err := d.resolvePagesDict(true)
+	pagesDict, err := d.resolvePagesDictLocked(true)
 	if err != nil {
 		return 0, err
 	}
@@ -343,8 +399,8 @@ func (d *Document) PageCount() (int, error) {
 		// Page-scan recovery can mutate XRef caches; only use it when the
 		// resolved tree yields no usable count.
 		if count <= 0 {
-			if _, ok := d.tryRecoverPagesByScan(count); ok {
-				return d.PageCount()
+			if _, ok := d.tryRecoverPagesByScanLocked(count); ok {
+				return d.pageCountLocked()
 			}
 		}
 		return count, nil
@@ -357,8 +413,8 @@ func (d *Document) PageCount() (int, error) {
 
 	resolvedCount := int(count.Value())
 	if resolvedCount <= 0 {
-		if _, ok := d.tryRecoverPagesByScan(resolvedCount); ok {
-			return d.PageCount()
+		if _, ok := d.tryRecoverPagesByScanLocked(resolvedCount); ok {
+			return d.pageCountLocked()
 		}
 	}
 
@@ -503,8 +559,38 @@ const (
 	ErrTypeRendering
 )
 
+// GetOrInitRenderCache returns the document-scoped render cache, initializing
+// it atomically with init if not yet created. The cache is released by Close().
+func (d *Document) GetOrInitRenderCache(init func() any) any {
+	if d == nil {
+		return nil
+	}
+	d.renderCacheMu.RLock()
+	cached := d.renderCache
+	d.renderCacheMu.RUnlock()
+	if cached != nil {
+		return cached
+	}
+	if init == nil {
+		return nil
+	}
+	d.renderCacheMu.Lock()
+	defer d.renderCacheMu.Unlock()
+	if d.renderCache == nil {
+		d.renderCache = init()
+	}
+	return d.renderCache
+}
+
 // Close closes the document and releases resources.
 func (d *Document) Close() error {
+	d.renderCacheMu.Lock()
+	rc := d.renderCache
+	d.renderCache = nil
+	d.renderCacheMu.Unlock()
+	if closer, ok := rc.(io.Closer); ok {
+		_ = closer.Close()
+	}
 	// If we have a Closer, close it
 	if closer, ok := d.xref.(io.Closer); ok {
 		return closer.Close()
@@ -514,25 +600,57 @@ func (d *Document) Close() error {
 
 // GetPage returns the page at the specified index (0-based).
 func (d *Document) GetPage(index int) (*Page, error) {
-	if fallbackCount, ok := d.blankPageFallbackCount(); ok {
+	d.mu.RLock()
+	if d.pagesResolved && d.pageRefsCache != nil {
+		if cachedRef, ok := d.pageRefsCache[index]; ok {
+			d.mu.RUnlock()
+			return d.buildPageFromObject(cachedRef, index)
+		}
+	}
+	d.mu.RUnlock()
+
+	d.mu.Lock()
+	if fallbackCount, ok := d.blankPageFallbackCountLocked(); ok {
+		d.mu.Unlock()
 		if index < 0 || index >= fallbackCount {
 			return nil, ErrPageNotFound
 		}
 		return d.newBlankPlaceholderPage(index), nil
 	}
 
-	pagesDict, err := d.resolvePagesDict(true)
+	pagesDict, err := d.resolvePagesDictLocked(true)
 	if err != nil {
+		d.mu.Unlock()
 		return nil, err
 	}
 
-	// Traverse page tree to find the page at index
+	if d.pageRefsCache != nil {
+		if cachedRef, ok := d.pageRefsCache[index]; ok {
+			d.mu.Unlock()
+			return d.buildPageFromObject(cachedRef, index)
+		}
+	}
+	d.mu.Unlock()
+
+	// Traverse page tree to find the page at index (read-only after pagesDict resolved).
 	pageRef, err := d.findPageAtIndex(pagesDict, index)
 	if err != nil {
 		return nil, err
 	}
 
-	// Fetch the page dictionary
+	d.mu.Lock()
+	if d.cachedPagesDict == pagesDict {
+		if d.pageRefsCache == nil {
+			d.pageRefsCache = make(map[int]Object)
+		}
+		d.pageRefsCache[index] = pageRef
+	}
+	d.mu.Unlock()
+
+	return d.buildPageFromObject(pageRef, index)
+}
+
+func (d *Document) buildPageFromObject(pageRef Object, index int) (*Page, error) {
 	var pageDict *Dict
 	var pageRefVal Ref
 
@@ -556,8 +674,7 @@ func (d *Document) GetPage(index int) (*Page, error) {
 	}
 
 	// Create Page object
-	page := NewPage(d, pageDict, pageRefVal, index)
-	return page, nil
+	return NewPage(d, pageDict, pageRefVal, index), nil
 }
 
 // findPageAtIndex finds the page reference at the given index by traversing the page tree.

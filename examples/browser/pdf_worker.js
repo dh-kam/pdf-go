@@ -74,13 +74,36 @@ async function init() {
   postLog("worker: init start");
   importScripts("./wasm_exec.js");
   const go = new self.Go();
+  let resolveReady;
+  const apiReady = new Promise((resolve) => {
+    resolveReady = resolve;
+  });
+  self.__pdfgoOnReady = (api) => {
+    delete self.__pdfgoOnReady;
+    resolveReady(api);
+  };
   postLog("worker: fetching wasm");
-  const response = await fetch("./pdfwasm.wasm", { cache: "no-cache" });
-  const wasmBytes = await response.arrayBuffer();
-  postLog("worker: compiling wasm", { bytes: wasmBytes.byteLength });
-  const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);
+  let instance;
+  if (typeof WebAssembly.instantiateStreaming === "function") {
+    try {
+      const result = await WebAssembly.instantiateStreaming(fetch("./pdfwasm.wasm"), go.importObject);
+      instance = result.instance;
+    } catch (_streamingErr) {
+      const response = await fetch("./pdfwasm.wasm");
+      const wasmBytes = await response.arrayBuffer();
+      const result = await WebAssembly.instantiate(wasmBytes, go.importObject);
+      instance = result.instance;
+    }
+  } else {
+    const response = await fetch("./pdfwasm.wasm");
+    const wasmBytes = await response.arrayBuffer();
+    const result = await WebAssembly.instantiate(wasmBytes, go.importObject);
+    instance = result.instance;
+  }
   go.run(instance);
-  await waitForAPI();
+  if (!self.pdfgo) {
+    await Promise.race([apiReady, waitForAPI()]);
+  }
   const version = self.pdfgo.version();
   postLog("worker: ready", { version: version && version.version });
   self.postMessage({ type: "ready", version: version && version.version });

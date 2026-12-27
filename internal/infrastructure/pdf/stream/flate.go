@@ -134,25 +134,106 @@ func (d *FlateDecoder) readAllBounded(r io.Reader, softMin int) ([]byte, error) 
 	if int64(initCap) > limit {
 		initCap = int(limit)
 	}
-	var buf bytes.Buffer
-	if initCap > 0 {
-		buf.Grow(initCap)
-	}
-	n, err := io.Copy(&buf, io.LimitReader(r, limit+1))
-	if n > limit {
-		return nil, ErrDecompressedSizeExceeded
-	}
-	if err != nil {
-		// Upstream Poppler FlateStream::fill_buffer (FlateStream.cc:124-131) uses
-		// inflate(..., Z_SYNC_FLUSH) and accepts all decompressed output even when
-		// the stream ends after a sync-flush marker (00 00 ff ff) without Z_FINISH
-		// or trailing Adler-32 checksum (common in Acrobat incremental XRef streams).
-		if errors.Is(err, io.ErrUnexpectedEOF) && buf.Len() > 0 {
-			return buf.Bytes(), nil
+
+	// Direct []byte read avoids bytes.Buffer.ReadFrom's MinRead(512) 2x overshoot
+	// right before EOF when exactDecodeSizeHint matches the decompressed payload.
+	if d.exactDecodeSizeHint > 0 && initCap > 0 && d.exactDecodeSizeHint == initCap {
+		out := make([]byte, initCap)
+		n, err := io.ReadFull(r, out)
+		if err == nil {
+			var probe [1]byte
+			pn, perr := r.Read(probe[:])
+			if pn == 0 && (perr == io.EOF || errors.Is(perr, io.ErrUnexpectedEOF)) {
+				return out, nil
+			}
+			if int64(n+pn) > limit {
+				return nil, ErrDecompressedSizeExceeded
+			}
+			// Actual output exceeded exact hint: continue bounded growth.
+			out = append(out, probe[:pn]...)
+			if perr != nil {
+				if perr == io.EOF || errors.Is(perr, io.ErrUnexpectedEOF) {
+					return out, nil
+				}
+				return nil, perr
+			}
+			return readRemainingBounded(r, out, limit)
+		}
+		if err == io.EOF || errors.Is(err, io.ErrUnexpectedEOF) {
+			if n > 0 || err == io.EOF {
+				return out[:n], nil
+			}
+			return nil, err
 		}
 		return nil, err
 	}
-	return buf.Bytes(), nil
+
+	if initCap < 512 {
+		initCap = 512
+	}
+	if int64(initCap) > limit {
+		initCap = int(limit)
+	}
+	return readRemainingBounded(r, make([]byte, 0, initCap), limit)
+}
+
+func readRemainingBounded(r io.Reader, out []byte, limit int64) ([]byte, error) {
+	var probe [1]byte
+	for {
+		if len(out) == cap(out) {
+			// Probe 1 byte before doubling capacity so exact-fit buffers never 2x grow at EOF.
+			pn, perr := r.Read(probe[:])
+			if pn > 0 {
+				if int64(len(out)+pn) > limit {
+					return nil, ErrDecompressedSizeExceeded
+				}
+				newCap := cap(out) * 2
+				if newCap < len(out)+512 {
+					newCap = len(out) + 512
+				}
+				if int64(newCap) > limit {
+					newCap = int(limit)
+				}
+				if newCap < len(out)+pn {
+					newCap = len(out) + pn
+				}
+				grown := make([]byte, len(out)+pn, newCap)
+				copy(grown, out)
+				copy(grown[len(out):], probe[:pn])
+				out = grown
+			}
+			if perr != nil {
+				if perr == io.EOF {
+					return out, nil
+				}
+				if errors.Is(perr, io.ErrUnexpectedEOF) && len(out) > 0 {
+					return out, nil
+				}
+				return nil, perr
+			}
+			continue
+		}
+
+		readEnd := cap(out)
+		if int64(readEnd) > limit {
+			readEnd = int(limit)
+		}
+		n, err := r.Read(out[len(out):readEnd])
+		out = out[:len(out)+n]
+		if err != nil {
+			if err == io.EOF {
+				return out, nil
+			}
+			// Upstream Poppler FlateStream::fill_buffer (FlateStream.cc:124-131) uses
+			// inflate(..., Z_SYNC_FLUSH) and accepts all decompressed output even when
+			// the stream ends after a sync-flush marker (00 00 ff ff) without Z_FINISH
+			// or trailing Adler-32 checksum (common in Acrobat incremental XRef streams).
+			if errors.Is(err, io.ErrUnexpectedEOF) && len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+	}
 }
 
 // Decode decodes Flate-compressed data.

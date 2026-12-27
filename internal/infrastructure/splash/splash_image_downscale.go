@@ -14,6 +14,72 @@ func (s *Splash) scaleImageYdownXdown(src ImageSource, srcW, srcH, dstW, dstH in
 	xp := srcW / dstW
 	xq := srcW % dstW
 
+	// Specialized L1-resident X-first register accumulation for ModeRGB8 without alpha:
+	// reduces pixBuf from srcW*3*4B (e.g. 48 KB) to dstW*3*4B (~3 KB) and hoists
+	// fixed-point divisors d0/d1 once per output row (zero per-pixel IDIV).
+	if s.bitmap.mode == ModeRGB8 && dest.mode == ModeRGB8 && !hasAlpha {
+		buffers := acquireImageScaleBuffers(srcW*3, dstW*3, dstW)
+		defer releaseImageScaleBuffers(buffers)
+		lineBuf := buffers.line
+		pixBuf := buffers.pix
+		xStarts := buffers.xStarts
+		xSteps := buffers.xSteps
+		fillXDownRuns(xStarts, xSteps, srcW, dstW)
+
+		yt := 0
+		rowIdx := 0
+		destOff := 0
+		for y := 0; y < dstH; y++ {
+			var yStep int
+			yt += yq
+			if yt >= dstH {
+				yt -= dstH
+				yStep = yp + 1
+			} else {
+				yStep = yp
+			}
+
+			clear(pixBuf)
+			for i := 0; i < yStep; i++ {
+				if err := s.readImageRow(src, srcW, lineBuf, nil, rowIdx); err != nil {
+					return err
+				}
+				rowIdx++
+				pixOff := 0
+				for x, xStep := range xSteps {
+					srcOff := xStarts[x] * 3
+					var rSum, gSum, bSum uint32
+					for col := 0; col < xStep; col++ {
+						rSum += uint32(lineBuf[srcOff])
+						gSum += uint32(lineBuf[srcOff+1])
+						bSum += uint32(lineBuf[srcOff+2])
+						srcOff += 3
+					}
+					pixBuf[pixOff] += rSum
+					pixBuf[pixOff+1] += gSum
+					pixBuf[pixOff+2] += bSum
+					pixOff += 3
+				}
+			}
+
+			d0 := popplerScaleFixedDivisor(yStep * xp)
+			d1 := popplerScaleFixedDivisor(yStep * (xp + 1))
+			pixOff := 0
+			for _, xStep := range xSteps {
+				d := d0
+				if xStep != xp {
+					d = d1
+				}
+				dest.data[destOff] = byte((pixBuf[pixOff] * d) >> 23)
+				dest.data[destOff+1] = byte((pixBuf[pixOff+1] * d) >> 23)
+				dest.data[destOff+2] = byte((pixBuf[pixOff+2] * d) >> 23)
+				destOff += 3
+				pixOff += 3
+			}
+		}
+		return nil
+	}
+
 	buffers := acquireImageScaleBuffers(srcW*nComps, srcW*nComps, 0)
 	defer releaseImageScaleBuffers(buffers)
 	lineBuf := buffers.line
@@ -39,13 +105,9 @@ func (s *Splash) scaleImageYdownXdown(src ImageSource, srcW, srcH, dstW, dstH in
 			yStep = yp
 		}
 
-		for j := range pixBuf {
-			pixBuf[j] = 0
-		}
+		clear(pixBuf)
 		if hasAlpha {
-			for j := range alphaPix {
-				alphaPix[j] = 0
-			}
+			clear(alphaPix)
 		}
 		for i := 0; i < yStep; i++ {
 			if err := s.readImageRow(src, srcW, lineBuf, alphaLine, rowIdx); err != nil {
@@ -62,6 +124,8 @@ func (s *Splash) scaleImageYdownXdown(src ImageSource, srcW, srcH, dstW, dstH in
 			}
 		}
 
+		d0 := popplerScaleFixedDivisor(yStep * xp)
+		d1 := popplerScaleFixedDivisor(yStep * (xp + 1))
 		xt := 0
 		xx := 0
 		xxa := 0
@@ -74,7 +138,10 @@ func (s *Splash) scaleImageYdownXdown(src ImageSource, srcW, srcH, dstW, dstH in
 			} else {
 				xStep = xp
 			}
-			denom := xStep * yStep
+			d := d0
+			if xStep != xp {
+				d = d1
+			}
 
 			var pix [splashMaxColorComps]uint32
 			for i := 0; i < xStep; i++ {
@@ -84,7 +151,7 @@ func (s *Splash) scaleImageYdownXdown(src ImageSource, srcW, srcH, dstW, dstH in
 				xx += nComps
 			}
 			for c := 0; c < nComps; c++ {
-				pix[c] = splashScaleAverage(pix[c], denom, usePopplerFixedAverage)
+				pix[c] = (pix[c] * d) >> 23
 			}
 			storeScaledPixel(dest.data, &destOff, dest.mode, pix[:])
 
@@ -94,8 +161,7 @@ func (s *Splash) scaleImageYdownXdown(src ImageSource, srcW, srcH, dstW, dstH in
 					a += alphaPix[xxa]
 					xxa++
 				}
-				a = splashScaleAverage(a, denom, usePopplerFixedAverage)
-				dest.alpha[destAlphaOff] = byte(a)
+				dest.alpha[destAlphaOff] = byte((a * d) >> 23)
 				destAlphaOff++
 			}
 		}
@@ -110,10 +176,11 @@ func (s *Splash) canDrawYdownXdownDirect(
 	postTransform postScaleRGBTransform,
 	clipRes xpath.ClipResult,
 ) bool {
+	// Downscale always uses box averaging and ignores interpolate (Splash.cc:3990).
+	_ = interpolate
 	return s != nil &&
 		s.bitmap != nil &&
 		s.bitmap.mode == ModeRGB8 &&
-		!interpolate &&
 		!sourceAlpha &&
 		postTransform == nil &&
 		clipRes != xpath.ClipAllOutside &&
@@ -139,10 +206,10 @@ func (s *Splash) canDrawYdownXdownScaleThenVFlipDirect(
 	sourceAlpha bool,
 	clipRes xpath.ClipResult,
 ) bool {
+	_ = interpolate
 	return s != nil &&
 		s.bitmap != nil &&
 		s.bitmap.mode == ModeRGB8 &&
-		!interpolate &&
 		!sourceAlpha &&
 		clipRes != xpath.ClipAllOutside &&
 		dstW > 0 &&
@@ -175,6 +242,7 @@ func (s *Splash) drawYdownXdownDirectWithOptions(
 	const nComps = 3
 	yp := srcH / dstH
 	yq := srcH % dstH
+	xp := srcW / dstW
 
 	buffers := acquireImageScaleBuffers(srcW*nComps, dstW*nComps, dstW)
 	lineBuf := buffers.line
@@ -188,6 +256,17 @@ func (s *Splash) drawYdownXdownDirectWithOptions(
 	clip, _ := s.state.clip.(*xpath.Clip)
 	useClipAA := clipRes != xpath.ClipAllInside && s.vectorAA && clip != nil
 	s.pipeInit(p, xDest, yDest, nil, &Color{}, alphaIn, useClipAA, false)
+	directOpaqueWrite := clipRes == xpath.ClipAllInside &&
+		p.noTransparency &&
+		p.blendFunc == nil &&
+		p.softMask == nil &&
+		p.alpha0 == nil &&
+		xDest >= 0 &&
+		xDest+dstW <= s.bitmap.width
+	identTransfer := s.state.transferTables == nil || s.state.transferTables == &identityTransferTables
+	trR := &s.state.rgbTransferR
+	trG := &s.state.rgbTransferG
+	trB := &s.state.rgbTransferB
 	rowSize := 0
 	aaLen := 0
 	if useClipAA {
@@ -210,9 +289,7 @@ func (s *Splash) drawYdownXdownDirectWithOptions(
 			yStep = yp
 		}
 
-		for j := range pixBuf {
-			pixBuf[j] = 0
-		}
+		clear(pixBuf)
 		for i := 0; i < yStep; i++ {
 			if err := s.readImageRow(src, srcW, lineBuf, nil, rowIdx); err != nil {
 				*p = pipe{}
@@ -221,15 +298,20 @@ func (s *Splash) drawYdownXdownDirectWithOptions(
 				return err
 			}
 			rowIdx++
+			pixOff := 0
 			for x, xStep := range xSteps {
 				srcOff := xStarts[x] * nComps
-				pixOff := x * nComps
+				var rSum, gSum, bSum uint32
 				for col := 0; col < xStep; col++ {
-					pixBuf[pixOff] += uint32(lineBuf[srcOff])
-					pixBuf[pixOff+1] += uint32(lineBuf[srcOff+1])
-					pixBuf[pixOff+2] += uint32(lineBuf[srcOff+2])
+					rSum += uint32(lineBuf[srcOff])
+					gSum += uint32(lineBuf[srcOff+1])
+					bSum += uint32(lineBuf[srcOff+2])
 					srcOff += nComps
 				}
+				pixBuf[pixOff] += rSum
+				pixBuf[pixOff+1] += gSum
+				pixBuf[pixOff+2] += bSum
+				pixOff += nComps
 			}
 		}
 
@@ -240,6 +322,39 @@ func (s *Splash) drawYdownXdownDirectWithOptions(
 		if dy < 0 || dy >= s.bitmap.height {
 			continue
 		}
+		d0 := popplerScaleFixedDivisor(yStep * xp)
+		d1 := popplerScaleFixedDivisor(yStep * (xp + 1))
+
+		if directOpaqueWrite {
+			dstRow := s.bitmap.data[dy*s.bitmap.rowSize+xDest*3 : dy*s.bitmap.rowSize+(xDest+dstW)*3]
+			pixOff := 0
+			for x, xStep := range xSteps {
+				d := d0
+				if xStep != xp {
+					d = d1
+				}
+				r := byte((pixBuf[pixOff] * d) >> 23)
+				g := byte((pixBuf[pixOff+1] * d) >> 23)
+				b := byte((pixBuf[pixOff+2] * d) >> 23)
+				if postTransform != nil {
+					r, g, b = postTransform(r, g, b)
+				}
+				if !identTransfer {
+					r = trR[r]
+					g = trG[g]
+					b = trB[b]
+				}
+				dstRow[x*3] = r
+				dstRow[x*3+1] = g
+				dstRow[x*3+2] = b
+				pixOff += nComps
+			}
+			if s.bitmap.alpha != nil {
+				fillBitmapBytes(s.bitmap.alpha[dy*s.bitmap.width+xDest:dy*s.bitmap.width+xDest+dstW], 0xff)
+			}
+			continue
+		}
+
 		if useClipAA {
 			fillBitmapBytes(s.aaBuf[:aaLen], 0xff)
 			clip.ClipAALine(dy, s.aaBuf, 0, s.bitmap.width-1)
@@ -248,12 +363,15 @@ func (s *Splash) drawYdownXdownDirectWithOptions(
 			s.pipeSetXY(p, xDest, dy)
 		}
 		for x, xStep := range xSteps {
-			denom := xStep * yStep
+			d := d0
+			if xStep != xp {
+				d = d1
+			}
 			pixOff := x * nComps
 			var c Color
-			c[0] = byte(splashScaleAverage(pixBuf[pixOff], denom, usePopplerFixedAverage))
-			c[1] = byte(splashScaleAverage(pixBuf[pixOff+1], denom, usePopplerFixedAverage))
-			c[2] = byte(splashScaleAverage(pixBuf[pixOff+2], denom, usePopplerFixedAverage))
+			c[0] = byte((pixBuf[pixOff] * d) >> 23)
+			c[1] = byte((pixBuf[pixOff+1] * d) >> 23)
+			c[2] = byte((pixBuf[pixOff+2] * d) >> 23)
 			if postTransform != nil {
 				c[0], c[1], c[2] = postTransform(c[0], c[1], c[2])
 			}

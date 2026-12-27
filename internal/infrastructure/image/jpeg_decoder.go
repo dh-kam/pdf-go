@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	stdimage "image"
+	"image/color"
 	"math"
 	"os"
 	"strings"
@@ -226,7 +227,92 @@ func decodeDeviceCMYKDCTWithPopplerLine(data []byte, width, height int) (stdimag
 		)
 	}
 
-	return rgbaFromDeviceCMYKPopplerLine(raster.Pix, bounds.Dx(), bounds.Dy(), raster.Stride)
+	return newStreamingCMYKPopplerLineImage(raster.Pix, bounds.Dx(), bounds.Dy(), raster.Stride)
+}
+
+type streamingCMYKPopplerLineImage struct {
+	pix    []byte
+	stride int
+	rect   stdimage.Rectangle
+}
+
+func newStreamingCMYKPopplerLineImage(raw []byte, width, height, stride int) (stdimage.Image, error) {
+	if width <= 0 || height <= 0 {
+		return nil, errors.Invalidf("dct_device_cmyk_poppler_line", "invalid image size: %dx%d", width, height)
+	}
+	if stride <= 0 {
+		stride = width * 4
+	}
+	if len(raw) < (height-1)*stride+width*4 {
+		return nil, errors.Invalidf(
+			"dct_device_cmyk_poppler_line",
+			"raw cmyk length %d does not match image size %dx%d stride %d",
+			len(raw),
+			width,
+			height,
+			stride,
+		)
+	}
+	return &streamingCMYKPopplerLineImage{
+		pix:    raw,
+		stride: stride,
+		rect:   stdimage.Rect(0, 0, width, height),
+	}, nil
+}
+
+func (i *streamingCMYKPopplerLineImage) ColorModel() color.Model { return color.RGBAModel }
+
+func (i *streamingCMYKPopplerLineImage) Bounds() stdimage.Rectangle {
+	if i == nil {
+		return stdimage.Rectangle{}
+	}
+	return i.rect
+}
+
+func (i *streamingCMYKPopplerLineImage) At(x, y int) color.Color {
+	if i == nil || !stdimage.Pt(x, y).In(i.rect) {
+		return color.RGBA{}
+	}
+	off := (y-i.rect.Min.Y)*i.stride + (x-i.rect.Min.X)*4
+	if off < 0 || off+3 >= len(i.pix) {
+		return color.RGBA{}
+	}
+	return colorspace.ConvertDeviceCMYKBytesToRGBLineRGBA(
+		i.pix[off],
+		i.pix[off+1],
+		i.pix[off+2],
+		i.pix[off+3],
+	)
+}
+
+// RGB8Row converts one CMYK scanline directly into dst without materializing
+// a full-resolution intermediate RGBA buffer.
+func (i *streamingCMYKPopplerLineImage) RGB8Row(y int, dst []byte) bool {
+	if i == nil || y < i.rect.Min.Y || y >= i.rect.Max.Y {
+		return false
+	}
+	w := i.rect.Dx()
+	if w <= 0 || len(dst) < w*3 {
+		return false
+	}
+	srcOff := (y - i.rect.Min.Y) * i.stride
+	if srcOff < 0 || srcOff+w*4 > len(i.pix) {
+		return false
+	}
+	row := i.pix[srcOff : srcOff+w*4]
+	_ = dst[w*3-1]
+	for x, si, di := 0, 0, 0; x < w; x, si, di = x+1, si+4, di+3 {
+		rgba := colorspace.ConvertDeviceCMYKBytesToRGBLineRGBA(
+			row[si],
+			row[si+1],
+			row[si+2],
+			row[si+3],
+		)
+		dst[di] = rgba.R
+		dst[di+1] = rgba.G
+		dst[di+2] = rgba.B
+	}
+	return true
 }
 
 func rgbaFromDeviceCMYKPopplerLine(raw []byte, width, height, stride int) (*stdimage.RGBA, error) {

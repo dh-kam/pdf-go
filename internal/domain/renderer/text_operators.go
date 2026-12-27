@@ -12,6 +12,10 @@ type userSpaceTextDrawer interface {
 	DrawTextUserSpace(text string, x, y float64, ctm [6]float64, font entity.Font, fontSize float64) error
 }
 
+type userSpaceGlyphDrawer interface {
+	DrawGlyphUserSpace(charCode uint32, x, y float64, ctm [6]float64, font entity.Font, fontSize float64) error
+}
+
 // renderTextString renders a text string character by character.
 func (e *Evaluator) renderTextString(text string) error {
 	state := e.graphics.currentState
@@ -59,12 +63,21 @@ func (e *Evaluator) renderTextCharByCharWithUnits(font entity.Font, fontSize flo
 
 	// Check if this is a Type3 font — use content stream evaluation instead of DrawText.
 	type3Font := unwrapType3Font(font)
+	glyphDrawer, hasGlyphDrawer := e.canvas.(userSpaceGlyphDrawer)
+	userDrawer, hasUserDrawer := e.canvas.(userSpaceTextDrawer)
+	_, isDefaultPlacement := e.textPlacement.(defaultTextPlacement)
+	skipDevicePos := isDefaultPlacement && type3Font == nil && (hasGlyphDrawer || hasUserDrawer)
 
 	for _, codeUnit := range codeUnits {
-		x, y := e.textPlacement.CurrentPosition(e)
+		var x, y float64
+		if !skipDevicePos {
+			x, y = e.textPlacement.CurrentPosition(e)
+		}
 
 		if e.textPolicy.ShouldSkipTextCode(e.graphics.fontDebugName, font, codeUnit.code) {
-			e.addTextContent(codeUnit.code, x, y, fontSize)
+			if e.extractText {
+				e.addTextContent(codeUnit.code, x, y, fontSize)
+			}
 			dx := e.textPlacement.GlyphAdvance(e, codeUnit.code, font, fontSize)
 			e.textPlacement.AdvanceTextMatrix(e, dx)
 			continue
@@ -75,20 +88,24 @@ func (e *Evaluator) renderTextCharByCharWithUnits(font entity.Font, fontSize flo
 				if err := e.renderType3Glyph(type3Font, codeUnit.code, x, y, fontSize); err != nil {
 					continue
 				}
-			} else {
-				rawText := codeUnit.raw
-				if drawer, ok := e.canvas.(userSpaceTextDrawer); ok {
-					userX, userY := e.currentTextUserPosition()
-					if err := drawer.DrawTextUserSpace(rawText, userX, userY, e.graphics.transform, font, fontSize); err != nil {
-						return err
-					}
-				} else if err := e.canvas.DrawText(rawText, x, y, font, fontSize); err != nil {
+			} else if hasGlyphDrawer {
+				userX, userY := e.currentTextUserPosition()
+				if err := glyphDrawer.DrawGlyphUserSpace(codeUnit.code, userX, userY, e.graphics.transform, font, fontSize); err != nil {
 					return err
 				}
+			} else if hasUserDrawer {
+				userX, userY := e.currentTextUserPosition()
+				if err := userDrawer.DrawTextUserSpace(codeUnit.raw, userX, userY, e.graphics.transform, font, fontSize); err != nil {
+					return err
+				}
+			} else if err := e.canvas.DrawText(codeUnit.raw, x, y, font, fontSize); err != nil {
+				return err
 			}
 		}
 
-		e.addTextContent(codeUnit.code, x, y, fontSize)
+		if e.extractText {
+			e.addTextContent(codeUnit.code, x, y, fontSize)
+		}
 
 		dx := e.textPlacement.GlyphAdvance(e, codeUnit.code, font, fontSize)
 		e.textPlacement.AdvanceTextMatrix(e, dx)
@@ -136,6 +153,9 @@ func unwrapType3Font(font entity.Font) *entity.Type3Font {
 
 // addTextContent stores text content for extraction.
 func (e *Evaluator) addTextContent(charCode uint32, x, y, fontSize float64) {
+	if !e.extractText {
+		return
+	}
 	font := e.graphics.currentState.GetFont()
 	if font != nil {
 		if glyph, err := font.CharCodeToGlyph(charCode); err == nil {

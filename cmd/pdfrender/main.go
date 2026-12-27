@@ -14,6 +14,8 @@ import (
 	"runtime/pprof"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -331,14 +333,36 @@ func processPDF(filePath string, pages []int, opts options) error {
 		BackgroundColor:    nil,
 	}
 
+	prefix := opts.prefix
+	if prefix == "" {
+		prefix = strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+	}
+
+	type pageJob struct {
+		seq        int
+		pageIndex  int
+		page       *entity.Page
+		outputPath string
+		skipMsg    string
+		prepErr    error
+	}
+	type pageResult struct {
+		outputPath string
+		renderErr  error
+		saveErr    error
+	}
+
+	jobs := make([]pageJob, len(pagesToRender))
+	runnable := make([]int, 0, len(pagesToRender))
 	for i, pageIndex := range pagesToRender {
-		if !opts.quiet {
-			fmt.Printf("Rendering page %d/%d...\n", i+1, len(pagesToRender))
+		job := pageJob{
+			seq:        i,
+			pageIndex:  pageIndex,
+			outputPath: filepath.Join(outputDir, fmt.Sprintf("%s_page_%04d.%s", prefix, pageIndex+1, pngFormat)),
 		}
 		if opts.maxPagePixels > 0 {
 			if estimate, ok := pageEstimates[pageIndex]; ok && estimate.pixels > opts.maxPagePixels {
-				fmt.Fprintf(
-					os.Stderr,
+				job.skipMsg = fmt.Sprintf(
 					"Warning: Skipping page %d: estimated pixels %d (%dx%d) exceed limit %d\n",
 					pageIndex+1,
 					estimate.pixels,
@@ -346,59 +370,108 @@ func processPDF(filePath string, pages []int, opts options) error {
 					estimate.height,
 					opts.maxPagePixels,
 				)
-				stats.failed++
+				jobs[i] = job
 				continue
 			}
 		}
-
+		// Pre-resolve page objects on the coordinator goroutine so Document
+		// page-tree lookups remain completely read-only inside parallel workers.
 		page, err := doc.GetPage(pageIndex)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: Could not get page %d: %v\n", pageIndex+1, err)
+			job.prepErr = err
+			jobs[i] = job
+			continue
+		}
+		job.page = page
+		jobs[i] = job
+		runnable = append(runnable, i)
+	}
+
+	directCanvas := canUseDirectCanvasOutput(opts)
+	workerCount := effectiveWorkers
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	if workerCount > len(runnable) {
+		workerCount = len(runnable)
+	}
+
+	results := make([]pageResult, len(jobs))
+	renderOne := func(jobIdx int) {
+		job := jobs[jobIdx]
+		if directCanvas {
+			c, err := r.RenderPageCanvas(ctx, job.page, renderOpts)
+			if err != nil {
+				results[jobIdx] = pageResult{renderErr: err}
+				return
+			}
+			saveErr := saveCanvasWithCompression(c, job.outputPath, opts.format, opts.pngCompression)
+			releaseCanvasIfSupported(c)
+			results[jobIdx] = pageResult{outputPath: job.outputPath, saveErr: saveErr}
+			return
+		}
+		img, err := r.RenderPage(ctx, job.page, renderOpts)
+		if err != nil {
+			results[jobIdx] = pageResult{renderErr: err}
+			return
+		}
+		saveErr := saveImageWithCompression(img, job.outputPath, opts.format, opts.pngCompression)
+		results[jobIdx] = pageResult{outputPath: job.outputPath, saveErr: saveErr}
+	}
+
+	if workerCount <= 1 {
+		for _, jobIdx := range runnable {
+			renderOne(jobIdx)
+		}
+	} else {
+		var nextRun atomic.Int64
+		var wg sync.WaitGroup
+		for w := 0; w < workerCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					pos := int(nextRun.Add(1) - 1)
+					if pos >= len(runnable) {
+						return
+					}
+					renderOne(runnable[pos])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	for i, job := range jobs {
+		if !opts.quiet {
+			fmt.Printf("Rendering page %d/%d...\n", i+1, len(pagesToRender))
+		}
+		if job.skipMsg != "" {
+			fmt.Fprint(os.Stderr, job.skipMsg)
+			stats.failed++
+			continue
+		}
+		if job.prepErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Could not get page %d: %v\n", job.pageIndex+1, job.prepErr)
+			stats.failed++
+			continue
+		}
+		res := results[i]
+		if res.renderErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Could not render page %d: %v\n", job.pageIndex+1, res.renderErr)
+			stats.failed++
+			continue
+		}
+		if res.saveErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Could not save page %d: %v\n", job.pageIndex+1, res.saveErr)
 			stats.failed++
 			continue
 		}
 
-		prefix := opts.prefix
-		if prefix == "" {
-			prefix = strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
-		}
-
-		outputFileName := fmt.Sprintf("%s_page_%04d.%s", prefix, pageIndex+1, pngFormat)
-		outputPath := filepath.Join(outputDir, outputFileName)
-
-		if canUseDirectCanvasOutput(opts) {
-			c, err := r.RenderPageCanvas(ctx, page, renderOpts)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: Could not render page %d: %v\n", pageIndex+1, err)
-				stats.failed++
-				continue
-			}
-			err = saveCanvasWithCompression(c, outputPath, opts.format, opts.pngCompression)
-			releaseCanvasIfSupported(c)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: Could not save page %d: %v\n", pageIndex+1, err)
-				stats.failed++
-				continue
-			}
-		} else {
-			img, err := r.RenderPage(ctx, page, renderOpts)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: Could not render page %d: %v\n", pageIndex+1, err)
-				stats.failed++
-				continue
-			}
-			if err := saveImageWithCompression(img, outputPath, opts.format, opts.pngCompression); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: Could not save page %d: %v\n", pageIndex+1, err)
-				stats.failed++
-				continue
-			}
-		}
-
 		stats.rendered++
-		stats.outputFiles = append(stats.outputFiles, outputPath)
-
+		stats.outputFiles = append(stats.outputFiles, res.outputPath)
 		if !opts.quiet {
-			fmt.Printf("  Saved: %s\n", outputPath)
+			fmt.Printf("  Saved: %s\n", res.outputPath)
 		}
 	}
 

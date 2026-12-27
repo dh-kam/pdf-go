@@ -3,9 +3,7 @@ package image
 
 import (
 	"bytes"
-	"compress/flate"
 	"compress/lzw"
-	"compress/zlib"
 	"encoding/ascii85"
 	"encoding/binary"
 	"encoding/hex"
@@ -21,6 +19,7 @@ import (
 	"github.com/dh-kam/pdf-go/internal/domain/image"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/image/jbig2"
 	"github.com/dh-kam/pdf-go/internal/infrastructure/image/jpx"
+	pdfstream "github.com/dh-kam/pdf-go/internal/infrastructure/pdf/stream"
 )
 
 // Decoder implements the main image decoder.
@@ -60,7 +59,7 @@ func (d *Decoder) Decode(data *image.ImageData) (image.Image, error) {
 	var err error
 
 	if data.Filter != image.FilterNone {
-		rawData, err = d.decompress(data.Data, data.Filter, data.DecodeParms)
+		rawData, err = d.decompressWithHint(data.Data, data.Filter, data.DecodeParms, expectedRawImageDecompressedBytes(data))
 		if err != nil {
 			return nil, errors.Invalidf("image_decompress", "decompression failed: %w", err)
 		}
@@ -227,14 +226,47 @@ func decodeParmsBytes(params map[string]interface{}, key string) ([]byte, bool) 
 
 // decompress decompresses image data based on the filter.
 func (d *Decoder) decompress(data []byte, filter image.ImageFilter, parms map[string]interface{}) ([]byte, error) {
+	return d.decompressWithHint(data, filter, parms, 0)
+}
+
+func expectedRawImageDecompressedBytes(data *image.ImageData) int {
+	if data == nil || data.Width <= 0 || data.Height <= 0 || data.BitsPerComponent <= 0 {
+		return 0
+	}
+	comps := 0
+	switch data.ColorSpace {
+	case image.ColorSpaceDeviceGray, image.ColorSpaceIndexed, image.ColorSpaceCalGray, image.ColorSpaceSeparation:
+		comps = 1
+	case image.ColorSpaceDeviceRGB, image.ColorSpaceCalRGB, image.ColorSpaceLab:
+		comps = 3
+	case image.ColorSpaceDeviceCMYK:
+		comps = 4
+	case image.ColorSpaceICCBased:
+		comps = data.ICCComponents
+	}
+	if comps <= 0 {
+		return 0
+	}
+	rowBits := int64(data.Width) * int64(comps) * int64(data.BitsPerComponent)
+	rowBytes := (rowBits + 7) / 8
+	total := rowBytes * int64(data.Height)
+	if total <= 0 || total > maxImageDecompressedBytes {
+		return 0
+	}
+	return int(total)
+}
+
+func (d *Decoder) decompressWithHint(data []byte, filter image.ImageFilter, parms map[string]interface{}, sizeHint int) ([]byte, error) {
 	switch filter {
 	case image.FilterFlate:
-		if output, err := d.decompressWithZlib(data); err == nil {
-			return output, nil
+		fd := &pdfstream.FlateDecoder{}
+		fd.SetMaxDecompressedBytes(maxImageDecompressedBytes)
+		if sizeHint > 0 {
+			fd.SetExactDecodeSizeHint(sizeHint)
 		}
-		output, err := d.decompressWithFlate(data)
+		output, err := fd.Decode(data)
 		if err != nil {
-			return nil, err
+			return nil, errors.Invalid("image_decompress", err)
 		}
 		return output, nil
 
@@ -259,47 +291,17 @@ const (
 )
 
 func (d *Decoder) decompressWithZlib(data []byte) ([]byte, error) {
-	r := bytes.NewReader(data)
-	zr, err := zlib.NewReader(r)
+	fd := &pdfstream.FlateDecoder{}
+	fd.SetMaxDecompressedBytes(maxImageDecompressedBytes)
+	out, err := fd.Decode(data)
 	if err != nil {
-		return nil, err
+		return nil, errors.Invalid("image_decompress", err)
 	}
-
-	var buf bytes.Buffer
-	n, err := io.Copy(&buf, io.LimitReader(zr, maxImageDecompressedBytes+1))
-	closeErr := zr.Close()
-	if n > maxImageDecompressedBytes {
-		return nil, errors.Invalid("image_decompress", fmt.Errorf("zlib stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
-	}
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return buf.Bytes(), nil
+	return out, nil
 }
 
 func (d *Decoder) decompressWithFlate(data []byte) ([]byte, error) {
-	f := flate.NewReader(bytes.NewReader(data))
-
-	var buf bytes.Buffer
-	n, err := io.Copy(&buf, io.LimitReader(f, maxImageDecompressedBytes+1))
-	closeErr := f.Close()
-	if n > maxImageDecompressedBytes {
-		return nil, errors.Invalid("image_decompress", fmt.Errorf("flate stream exceeds safety limit (%d bytes)", maxImageDecompressedBytes))
-	}
-	if err != nil {
-		if closeErr != nil {
-			return nil, fmt.Errorf("flate close failed after copy error: %w", closeErr)
-		}
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-
-	return buf.Bytes(), nil
+	return d.decompressWithZlib(data)
 }
 
 // decodeRawImage decodes raw image data (non-JPEG).
@@ -543,20 +545,24 @@ func (d *Decoder) decodeSeparationImage(
 	return img, nil
 }
 
-func (d *Decoder) decodeIndexedImage(
-	data []byte,
-	width, height, bpc, bytesPerRow int,
+// BuildIndexedPaletteRGB precomputes the exact 256-entry RGB palette for an
+// Indexed color space (DeviceGray, DeviceRGB, or DeviceCMYK base), folding
+// decode-array mapping, palette clamping, ICC tone curves, and Poppler's
+// CMYK->RGB conversion out of the per-pixel loop.
+func BuildIndexedPaletteRGB(
+	bpc int,
 	base image.ColorSpace,
 	lookup []byte,
 	iccProfile []byte,
 	decode []float64,
 	cmykConversionMode string,
-) (*stdimage.RGBA, error) {
+) ([256][3]byte, error) {
+	var palette [256][3]byte
 	if len(lookup) == 0 {
-		return nil, errors.Invalid("indexed_lookup", fmt.Errorf("empty indexed lookup table"))
+		return palette, errors.Invalid("indexed_lookup", fmt.Errorf("empty indexed lookup table"))
 	}
 	if bpc <= 0 || bpc > 8 {
-		return nil, errors.Invalid("indexed_bpc", fmt.Errorf("unsupported indexed bits per component: %d", bpc))
+		return palette, errors.Invalid("indexed_bpc", fmt.Errorf("unsupported indexed bits per component: %d", bpc))
 	}
 
 	components := 0
@@ -568,21 +574,16 @@ func (d *Decoder) decodeIndexedImage(
 	case image.ColorSpaceDeviceCMYK:
 		components = 4
 	default:
-		return nil, errors.Invalid("indexed_base", fmt.Errorf("unsupported indexed base colorspace: %s", base))
+		return palette, errors.Invalid("indexed_base", fmt.Errorf("unsupported indexed base colorspace: %s", base))
 	}
 	if len(lookup) < components {
-		return nil, errors.Invalid("indexed_lookup", fmt.Errorf("indexed lookup is smaller than one palette entry"))
+		return palette, errors.Invalid("indexed_lookup", fmt.Errorf("indexed lookup is smaller than one palette entry"))
 	}
 
 	maxPaletteIndex := len(lookup)/components - 1
 	maxValue := float64((uint64(1) << uint(bpc)) - 1)
-	sampleMask := uint8((uint64(1) << uint(bpc)) - 1)
 	curves, _ := parseICCChannelCurves(iccProfile, components)
 
-	// For CMYK indexed images, try to use a palette-specific lookup table that maps
-	// palette index directly to Poppler's exact RGB output. This avoids per-pixel
-	// CMYK->RGB formula approximation and achieves 100% exact pixel match for known palettes.
-	// The LUT is matched by palette content, so it activates regardless of conversion mode.
 	var cmykPaletteRGB [][3]uint8
 	if base == image.ColorSpaceDeviceCMYK {
 		cmykPaletteRGB = lookupCMYKIndexedLUT023(lookup)
@@ -593,11 +594,7 @@ func (d *Decoder) decodeIndexedImage(
 		cmykConversionMode == image.CMYKConversionModeDefault &&
 		len(iccProfile) == 0
 
-	// Precompute the palette RGBA LUT once for all possible raw sample values
-	// [0..(1<<bpc)-1], folding decode-array mapping, palette clamping, ICC
-	// curves, and CMYK->RGB conversion out of the per-pixel loop.
 	numSampleValues := 1 << uint(bpc)
-	var paletteRGBA [256][4]byte
 	for raw := 0; raw < numSampleValues; raw++ {
 		idx := raw
 		if len(decode) >= 2 {
@@ -613,16 +610,16 @@ func (d *Decoder) decodeIndexedImage(
 		switch components {
 		case 1:
 			v := applyCurvesToByte(lookup[baseIdx], 0, curves)
-			paletteRGBA[raw] = [4]byte{v, v, v, 255}
+			palette[raw] = [3]byte{v, v, v}
 		case 3:
 			r := applyCurvesToByte(lookup[baseIdx], 0, curves)
 			g := applyCurvesToByte(lookup[baseIdx+1], 1, curves)
 			b := applyCurvesToByte(lookup[baseIdx+2], 2, curves)
-			paletteRGBA[raw] = [4]byte{r, g, b, 255}
+			palette[raw] = [3]byte{r, g, b}
 		case 4:
 			if cmykPaletteRGB != nil && idx < len(cmykPaletteRGB) {
 				rgb := cmykPaletteRGB[idx]
-				paletteRGBA[raw] = [4]byte{rgb[0], rgb[1], rgb[2], 255}
+				palette[raw] = [3]byte{rgb[0], rgb[1], rgb[2]}
 			} else {
 				c := applyCurvesToByte(lookup[baseIdx], 0, curves)
 				m := applyCurvesToByte(lookup[baseIdx+1], 1, curves)
@@ -639,9 +636,59 @@ func (d *Decoder) decodeIndexedImage(
 				} else {
 					rgba = convertCMYKToRGBA(c, m, yComp, k, cmykConversionMode)
 				}
-				paletteRGBA[raw] = [4]byte{rgba.R, rgba.G, rgba.B, rgba.A}
+				palette[raw] = [3]byte{rgba.R, rgba.G, rgba.B}
 			}
 		}
+	}
+	return palette, nil
+}
+
+// HasIdentityOrNoICCToneCurve reports whether applying iccProfile to an
+// 8-bit image with the given component count is mathematically a strict
+// byte-for-byte identity mapping (either no curves or every 0..255 byte maps
+// to itself on every channel).
+func HasIdentityOrNoICCToneCurve(iccProfile []byte, components int) bool {
+	if len(iccProfile) == 0 || components <= 0 {
+		return true
+	}
+	curves, ok := parseICCChannelCurves(iccProfile, components)
+	if !ok || len(curves) == 0 {
+		return true
+	}
+	for ch := 0; ch < components; ch++ {
+		if ch >= len(curves) || curves[ch] == nil {
+			continue
+		}
+		curve := curves[ch]
+		for v := 1; v < 255; v++ {
+			if applyCurveToByte(byte(v), curve) != byte(v) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (d *Decoder) decodeIndexedImage(
+	data []byte,
+	width, height, bpc, bytesPerRow int,
+	base image.ColorSpace,
+	lookup []byte,
+	iccProfile []byte,
+	decode []float64,
+	cmykConversionMode string,
+) (*stdimage.RGBA, error) {
+	paletteRGB, err := BuildIndexedPaletteRGB(bpc, base, lookup, iccProfile, decode, cmykConversionMode)
+	if err != nil {
+		return nil, err
+	}
+
+	sampleMask := uint8((uint64(1) << uint(bpc)) - 1)
+	numSampleValues := 1 << uint(bpc)
+	var paletteRGBA [256][4]byte
+	for raw := 0; raw < numSampleValues; raw++ {
+		rgb := paletteRGB[raw]
+		paletteRGBA[raw] = [4]byte{rgb[0], rgb[1], rgb[2], 255}
 	}
 
 	img := stdimage.NewRGBA(stdimage.Rect(0, 0, width, height))
@@ -759,21 +806,62 @@ func (d *Decoder) decodeGrayImage(
 			}
 		}
 	} else {
-		// Other bit depths
+		// Precompute sample->byte LUT for all bit depths (1/2/4/16 and uncommon bpc)
+		// to eliminate per-pixel float decodeSample + scaleSampleToByte + ICC calls.
 		maxValue := rawImageComponentMaxValue(bpc)
-		for y := 0; y < height; y++ {
-			rowStart := y * bytesPerRow
-			dstRow := y * stride
-			bitOffset := 0
-			for x := 0; x < width; x++ {
-				value := float64(readRawImageComponent(data, rowStart, bitOffset, bpc))
-				value = decodeSample(value, decode, 0, maxValue, false)
-				v := scaleSampleToByte(value, maxValue)
-				if curve != nil {
-					v = applyCurveToByte(v, curve)
+		lutLen := 256
+		if bpc > 0 && bpc < 8 {
+			lutLen = 1 << uint(bpc)
+		}
+		var lut [256]byte
+		for i := 0; i < lutLen; i++ {
+			value := decodeSample(float64(i), decode, 0, maxValue, false)
+			v := scaleSampleToByte(value, maxValue)
+			if curve != nil {
+				v = applyCurveToByte(v, curve)
+			}
+			lut[i] = v
+		}
+		switch bpc {
+		case 1, 2, 4:
+			mask := byte((1 << uint(bpc)) - 1)
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				bitOffset := 0
+				for x := 0; x < width; x++ {
+					byteIdx := rowStart + (bitOffset >> 3)
+					var sample byte
+					if byteIdx < len(data) {
+						sample = (data[byteIdx] >> uint(8-bpc-(bitOffset&7))) & mask
+					}
+					pix[dstRow+x] = lut[sample]
+					bitOffset += bpc
 				}
-				pix[dstRow+x] = v
-				bitOffset += bpc
+			}
+		case 16:
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				for x := 0; x < width; x++ {
+					byteIdx := rowStart + x*2
+					var sample byte
+					if byteIdx < len(data) {
+						sample = data[byteIdx]
+					}
+					pix[dstRow+x] = lut[sample]
+				}
+			}
+		default:
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				bitOffset := 0
+				for x := 0; x < width; x++ {
+					sample := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					pix[dstRow+x] = lut[sample]
+					bitOffset += bpc
+				}
 			}
 		}
 	}
@@ -832,38 +920,90 @@ func (d *Decoder) decodeRGBImage(
 			}
 		}
 	} else {
-		// Other bit depths
+		// Precompute per-channel sample->byte LUTs for non-8-bit RGB images
+		// (1/2/4/16-bit and uncommon bpc).
 		maxValue := rawImageComponentMaxValue(bpc)
-		for y := 0; y < height; y++ {
-			rowStart := y * bytesPerRow
-			dstRow := y * stride
-			bitOffset := 0
-			for x := 0; x < width; x++ {
-				var r, g, b float64
-				for c := 0; c < 3; c++ {
-					value := float64(readRawImageComponent(data, rowStart, bitOffset, bpc))
-					value = decodeSample(value, decode, c, maxValue, false)
-					switch c {
-					case 0:
-						r = value
-					case 1:
-						g = value
-					case 2:
-						b = value
-					}
-					bitOffset += bpc
+		lutLen := 256
+		if bpc > 0 && bpc < 8 {
+			lutLen = 1 << uint(bpc)
+		}
+		var lut [3][256]byte
+		for ch := 0; ch < 3; ch++ {
+			for i := 0; i < lutLen; i++ {
+				value := decodeSample(float64(i), decode, ch, maxValue, false)
+				v := scaleSampleToByte(value, maxValue)
+				lut[ch][i] = applyCurvesToByte(v, ch, curves)
+			}
+		}
+		switch bpc {
+		case 1, 2, 4:
+			mask := byte((1 << uint(bpc)) - 1)
+			readSubByte := func(rowStart, bitOffset int) byte {
+				byteIdx := rowStart + (bitOffset >> 3)
+				if byteIdx >= len(data) {
+					return 0
 				}
-				dst := dstRow + x*4
-				rb := scaleSampleToByte(r, maxValue)
-				gb := scaleSampleToByte(g, maxValue)
-				bb := scaleSampleToByte(b, maxValue)
-				rb = applyCurvesToByte(rb, 0, curves)
-				gb = applyCurvesToByte(gb, 1, curves)
-				bb = applyCurvesToByte(bb, 2, curves)
-				pix[dst] = rb
-				pix[dst+1] = gb
-				pix[dst+2] = bb
-				pix[dst+3] = 255
+				return (data[byteIdx] >> uint(8-bpc-(bitOffset&7))) & mask
+			}
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				bitOffset := 0
+				for x := 0; x < width; x++ {
+					rs := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					gs := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					bs := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					dst := dstRow + x*4
+					pix[dst] = lut[0][rs]
+					pix[dst+1] = lut[1][gs]
+					pix[dst+2] = lut[2][bs]
+					pix[dst+3] = 255
+				}
+			}
+		case 16:
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				for x := 0; x < width; x++ {
+					baseIdx := rowStart + x*6
+					var rs, gs, bs byte
+					if baseIdx < len(data) {
+						rs = data[baseIdx]
+					}
+					if baseIdx+2 < len(data) {
+						gs = data[baseIdx+2]
+					}
+					if baseIdx+4 < len(data) {
+						bs = data[baseIdx+4]
+					}
+					dst := dstRow + x*4
+					pix[dst] = lut[0][rs]
+					pix[dst+1] = lut[1][gs]
+					pix[dst+2] = lut[2][bs]
+					pix[dst+3] = 255
+				}
+			}
+		default:
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				bitOffset := 0
+				for x := 0; x < width; x++ {
+					rs := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					gs := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					bs := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					dst := dstRow + x*4
+					pix[dst] = lut[0][rs]
+					pix[dst+1] = lut[1][gs]
+					pix[dst+2] = lut[2][bs]
+					pix[dst+3] = 255
+				}
 			}
 		}
 	}
@@ -921,41 +1061,99 @@ func (d *Decoder) decodeCMYKImage(
 			}
 		}
 	} else {
-		// Other bit depths
+		// Precompute per-channel sample->byte LUTs for non-8-bit CMYK images.
 		maxValue := rawImageComponentMaxValue(bpc)
-		for y := 0; y < height; y++ {
-			rowStart := y * bytesPerRow
-			dstRow := y * stride
-			bitOffset := 0
-			for x := 0; x < width; x++ {
-				var c, m, yComponent, k float64
-				for ch := 0; ch < 4; ch++ {
-					value := float64(readRawImageComponent(data, rowStart, bitOffset, bpc))
-					value = decodeSample(value, decode, ch, maxValue, false)
-					switch ch {
-					case 0:
-						c = value
-					case 1:
-						m = value
-					case 2:
-						yComponent = value
-					case 3:
-						k = value
-					}
-					bitOffset += bpc
+		lutLen := 256
+		if bpc > 0 && bpc < 8 {
+			lutLen = 1 << uint(bpc)
+		}
+		var lut [4][256]byte
+		for ch := 0; ch < 4; ch++ {
+			for i := 0; i < lutLen; i++ {
+				value := decodeSample(float64(i), decode, ch, maxValue, false)
+				v := scaleSampleToByte(value, maxValue)
+				lut[ch][i] = applyCurvesToByte(v, ch, curves)
+			}
+		}
+		switch bpc {
+		case 1, 2, 4:
+			mask := byte((1 << uint(bpc)) - 1)
+			readSubByte := func(rowStart, bitOffset int) byte {
+				byteIdx := rowStart + (bitOffset >> 3)
+				if byteIdx >= len(data) {
+					return 0
 				}
-				rgba := convertCMYKToRGBA(
-					applyCurvesToByte(scaleSampleToByte(c, maxValue), 0, curves),
-					applyCurvesToByte(scaleSampleToByte(m, maxValue), 1, curves),
-					applyCurvesToByte(scaleSampleToByte(yComponent, maxValue), 2, curves),
-					applyCurvesToByte(scaleSampleToByte(k, maxValue), 3, curves),
-					cmykConversionMode,
-				)
-				dst := dstRow + x*4
-				pix[dst] = rgba.R
-				pix[dst+1] = rgba.G
-				pix[dst+2] = rgba.B
-				pix[dst+3] = rgba.A
+				return (data[byteIdx] >> uint(8-bpc-(bitOffset&7))) & mask
+			}
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				bitOffset := 0
+				for x := 0; x < width; x++ {
+					cs := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					ms := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					ys := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					ks := readSubByte(rowStart, bitOffset)
+					bitOffset += bpc
+					rgba := convertCMYKToRGBA(lut[0][cs], lut[1][ms], lut[2][ys], lut[3][ks], cmykConversionMode)
+					dst := dstRow + x*4
+					pix[dst] = rgba.R
+					pix[dst+1] = rgba.G
+					pix[dst+2] = rgba.B
+					pix[dst+3] = rgba.A
+				}
+			}
+		case 16:
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				for x := 0; x < width; x++ {
+					baseIdx := rowStart + x*8
+					var cs, ms, ys, ks byte
+					if baseIdx < len(data) {
+						cs = data[baseIdx]
+					}
+					if baseIdx+2 < len(data) {
+						ms = data[baseIdx+2]
+					}
+					if baseIdx+4 < len(data) {
+						ys = data[baseIdx+4]
+					}
+					if baseIdx+6 < len(data) {
+						ks = data[baseIdx+6]
+					}
+					rgba := convertCMYKToRGBA(lut[0][cs], lut[1][ms], lut[2][ys], lut[3][ks], cmykConversionMode)
+					dst := dstRow + x*4
+					pix[dst] = rgba.R
+					pix[dst+1] = rgba.G
+					pix[dst+2] = rgba.B
+					pix[dst+3] = rgba.A
+				}
+			}
+		default:
+			for y := 0; y < height; y++ {
+				rowStart := y * bytesPerRow
+				dstRow := y * stride
+				bitOffset := 0
+				for x := 0; x < width; x++ {
+					cs := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					ms := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					ys := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					ks := readRawImageComponent(data, rowStart, bitOffset, bpc)
+					bitOffset += bpc
+					rgba := convertCMYKToRGBA(lut[0][cs], lut[1][ms], lut[2][ys], lut[3][ks], cmykConversionMode)
+					dst := dstRow + x*4
+					pix[dst] = rgba.R
+					pix[dst+1] = rgba.G
+					pix[dst+2] = rgba.B
+					pix[dst+3] = rgba.A
+				}
 			}
 		}
 	}

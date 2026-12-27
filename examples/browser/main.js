@@ -21,6 +21,67 @@ let documentID = 0;
 let pageCount = 0;
 let busy = false;
 let viewMode = "fit-width";
+let pendingCacheKey = "";
+
+const MAX_BITMAP_CACHE_ENTRIES = 8;
+const MAX_LOG_LINES = 200;
+const bitmapCache = new Map();
+const logLines = [];
+
+function clearBitmapCache() {
+  for (const entry of bitmapCache.values()) {
+    if (entry && entry.bitmap && typeof entry.bitmap.close === "function") {
+      entry.bitmap.close();
+    }
+  }
+  bitmapCache.clear();
+}
+
+function getCachedBitmap(key) {
+  const entry = bitmapCache.get(key);
+  if (!entry) {
+    return null;
+  }
+  bitmapCache.delete(key);
+  bitmapCache.set(key, entry);
+  return entry;
+}
+
+function putCachedBitmap(key, entry) {
+  if (bitmapCache.has(key)) {
+    const prev = bitmapCache.get(key);
+    if (prev && prev.bitmap && typeof prev.bitmap.close === "function") {
+      prev.bitmap.close();
+    }
+    bitmapCache.delete(key);
+  }
+  bitmapCache.set(key, entry);
+  while (bitmapCache.size > MAX_BITMAP_CACHE_ENTRIES) {
+    const oldestKey = bitmapCache.keys().next().value;
+    const oldest = bitmapCache.get(oldestKey);
+    if (oldest && oldest.bitmap && typeof oldest.bitmap.close === "function") {
+      oldest.bitmap.close();
+    }
+    bitmapCache.delete(oldestKey);
+  }
+}
+
+function paintCanvasFromEntry(entry, pageIndex) {
+  const renderDPR = Number(entry.dpr) > 1 ? Number(entry.dpr) : 1;
+  const logicalWidth = Math.max(1, Math.round(entry.width / renderDPR));
+  canvas.width = entry.width;
+  canvas.height = entry.height;
+  canvas.style.setProperty("--canvas-logical-width", `${logicalWidth}px`);
+  canvasWrap.dataset.rendered = "true";
+  if (entry.bitmap) {
+    context.drawImage(entry.bitmap, 0, 0);
+  } else if (entry.imageData) {
+    context.putImageData(entry.imageData, 0, 0);
+  }
+  canvas.setAttribute("aria-label", `Rendered PDF page ${pageIndex + 1} of ${pageCount}`);
+  const hidpiSuffix = renderDPR > 1 ? ` · ${renderDPR}× HiDPI` : "";
+  setStatus(`Page ${pageIndex + 1} of ${pageCount} · ${entry.width} × ${entry.height} px${hidpiSuffix}`, "ready");
+}
 
 worker.addEventListener("message", (event) => {
   const message = event.data;
@@ -47,15 +108,17 @@ worker.addEventListener("message", (event) => {
   if (message.type === "rendered") {
     const pixels = new Uint8ClampedArray(message.buffer);
     const renderDPR = Number(message.dpr) > 1 ? Number(message.dpr) : 1;
-    const logicalWidth = Math.max(1, Math.round(message.width / renderDPR));
-    canvas.width = message.width;
-    canvas.height = message.height;
-    canvas.style.setProperty("--canvas-logical-width", `${logicalWidth}px`);
-    canvasWrap.dataset.rendered = "true";
-    context.putImageData(new ImageData(pixels, message.width, message.height), 0, 0);
-    canvas.setAttribute("aria-label", `Rendered PDF page ${message.pageIndex + 1} of ${pageCount}`);
-    const hidpiSuffix = renderDPR > 1 ? ` · ${renderDPR}× HiDPI` : "";
-    setStatus(`Page ${message.pageIndex + 1} of ${pageCount} · ${message.width} × ${message.height} px${hidpiSuffix}`, "ready");
+    const imageData = new ImageData(pixels, message.width, message.height);
+    const cacheKey = pendingCacheKey;
+    pendingCacheKey = "";
+    paintCanvasFromEntry({ width: message.width, height: message.height, dpr: renderDPR, imageData }, message.pageIndex);
+    if (cacheKey && typeof createImageBitmap === "function") {
+      createImageBitmap(imageData)
+        .then((bitmap) => {
+          putCachedBitmap(cacheKey, { width: message.width, height: message.height, dpr: renderDPR, bitmap });
+        })
+        .catch(() => {});
+    }
     busy = false;
     updateRenderState();
     return;
@@ -83,6 +146,11 @@ fileInput.addEventListener("change", async () => {
     return;
   }
   busy = true;
+  if (documentID > 0) {
+    worker.postMessage({ type: "close", id: documentID });
+  }
+  clearBitmapCache();
+  pendingCacheKey = "";
   documentID = 0;
   pageCount = 0;
   canvasWrap.dataset.rendered = "false";
@@ -171,6 +239,14 @@ function renderCurrentPage() {
   const requestedDPI = Number(dpiInput.value || 144);
   const requestedScale = Number(scaleInput.value || 1);
   const renderDPR = computeRenderDPR(requestedDPI, requestedScale);
+  const cacheKey = `${documentID}:${pageNumber - 1}:${requestedDPI}:${requestedScale}:${renderDPR}`;
+  const cached = getCachedBitmap(cacheKey);
+  if (cached) {
+    paintCanvasFromEntry(cached, pageNumber - 1);
+    updateRenderState();
+    return;
+  }
+  pendingCacheKey = cacheKey;
   busy = true;
   updateRenderState();
   setStatus(`Rendering page ${pageNumber}…`, "busy");
@@ -191,7 +267,7 @@ function renderCurrentPage() {
       scale: requestedScale * renderDPR,
       timeoutMs: 0,
       maxPagePixels: 80000000,
-      enableCache: true,
+      enableCache: false,
     },
   });
 }
@@ -253,6 +329,10 @@ function appendLog(message, detail) {
   const suffix = detail === undefined ? "" : ` ${JSON.stringify(detail)}`;
   const line = `[${timestamp}] ${message}${suffix}`;
   console.log("[pdf-go]", message, detail || "");
-  logNode.textContent += `${line}\n`;
+  logLines.push(line);
+  if (logLines.length > MAX_LOG_LINES) {
+    logLines.splice(0, logLines.length - MAX_LOG_LINES);
+  }
+  logNode.textContent = `${logLines.join("\n")}\n`;
   logNode.scrollTop = logNode.scrollHeight;
 }

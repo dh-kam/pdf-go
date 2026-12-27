@@ -3,7 +3,6 @@ package renderer
 import (
 	"fmt"
 	"math"
-	"os"
 	"strings"
 )
 
@@ -580,11 +579,11 @@ func (e *Evaluator) tryRenderStrokePathInPopplerOrder() bool {
 }
 
 func (e *Evaluator) shouldUsePopplerOrderStrokePath() bool {
-	return os.Getenv("PDF_DISABLE_SPLASH_POPPLER_ORDER_STROKE_PATH") != "1"
+	return e.envPopplerOrderStroke
 }
 
 func (e *Evaluator) shouldUsePopplerOrderFillPath() bool {
-	return os.Getenv("PDF_DISABLE_SPLASH_POPPLER_ORDER_FILL_PATH") != "1"
+	return e.envPopplerOrderFill
 }
 
 func popplerOrderFillPathCandidate(path *Path) bool {

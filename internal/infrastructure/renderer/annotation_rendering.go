@@ -480,6 +480,7 @@ func renderLinkAnnotation(page *entity.Page, c domaincanvas.Canvas, initial [6]f
 	// formatting coordinates through a text content stream round-trip.
 	evaluator := domainrenderer.NewEvaluator(page.Document().XRef())
 	evaluator.SetOperatorRecording(false)
+	evaluator.SetTextExtraction(false)
 	evaluator.SetCanvas(c)
 	evaluator.SetInitialTransform(initial)
 	evaluator.ExecuteOperators([]domainrenderer.Operator{
@@ -1117,6 +1118,12 @@ func renderAnnotationAppearanceStream(page *entity.Page, c domaincanvas.Canvas, 
 
 	evaluator := domainrenderer.NewEvaluator(page.Document().XRef())
 	evaluator.SetOperatorRecording(false)
+	evaluator.SetTextExtraction(false)
+	if docCache, _ := page.Document().GetOrInitRenderCache(func() any {
+		return domainrenderer.NewDocumentRenderCache()
+	}).(*domainrenderer.DocumentRenderCache); docCache != nil {
+		evaluator.SetDocumentCache(docCache)
+	}
 	evaluator.SetCanvas(c)
 	evaluator.SetInitialTransform(initial)
 	if err := evaluator.EvaluateFormXObject(cloned, entity.Name("AnnotAP")); err != nil {

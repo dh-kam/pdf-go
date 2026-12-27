@@ -1,6 +1,18 @@
 package splash
 
-import "github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
+import (
+	"sync"
+
+	"github.com/dh-kam/pdf-go/internal/infrastructure/splash/xpath"
+)
+
+var splashStatePool sync.Pool
+
+const (
+	blendKindNormal uint8 = iota
+	blendKindMultiply
+	blendKindOther
+)
 
 // state mirrors SplashState (SplashState.h:53-129).
 type state struct {
@@ -21,11 +33,13 @@ type state struct {
 	lineDash             []float64
 	strokeAdjust         bool
 	clip                 any // TODO(phase2): retype to *xpath.Clip once xpath subpkg lands.
+	clipShared           bool
 	next                 *state
 	*transferTables
 	// blendFunc mirrors SplashState::blendFunc (SplashState.h:117). Per-pixel
 	// blend formula installed by SetBlendFunc; nil means default Normal blend.
 	blendFunc BlendFunc
+	blendKind uint8
 	// softMask mirrors SplashState::softMask (SplashState.h:121, Splash.cc:475-485).
 	// Single-channel (ModeMono8) alpha bitmap multiplied into aSrc per pixel.
 	softMask       *Bitmap
@@ -61,6 +75,7 @@ func (s *state) copy() *state {
 		c.transferTables = &identityTransferTables
 	}
 	c.next = nil
+	c.clipShared = false
 	if clip, ok := s.clip.(*xpath.Clip); ok && clip != nil {
 		c.clip = clip.Clone()
 	}
@@ -68,6 +83,41 @@ func (s *state) copy() *state {
 		c.lineDash = append([]float64(nil), s.lineDash...)
 	}
 	return &c
+}
+
+// copyPooledCoW returns a pooled shallow clone of s that shares s.clip via
+// copy-on-write until a clip mutation clones it. Used by SaveState/RestoreState.
+func (s *state) copyPooledCoW() *state {
+	if s == nil {
+		return nil
+	}
+	var c *state
+	if v := splashStatePool.Get(); v != nil {
+		c = v.(*state)
+	} else {
+		c = new(state)
+	}
+	*c = *s
+	if c.transferTables == nil {
+		c.transferTables = &identityTransferTables
+	}
+	c.next = nil
+	if c.clip != nil {
+		s.clipShared = true
+		c.clipShared = true
+	}
+	if s.lineDash != nil {
+		c.lineDash = append([]float64(nil), s.lineDash...)
+	}
+	return c
+}
+
+func releaseSplashState(s *state) {
+	if s == nil {
+		return
+	}
+	*s = state{}
+	splashStatePool.Put(s)
 }
 
 type transferTables struct {

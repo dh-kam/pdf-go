@@ -62,16 +62,26 @@ func fillGlyph2(s *Splash, x0, y0 int, g *GlyphBitmap) {
 	}
 
 	clip, _ := s.state.clip.(*xpath.Clip)
-	p := &s.scratchPipe
 	aInput := byte(Round(s.state.fillAlpha * 255))
 
 	if g.AA {
-		s.pipeInit(p, xStart, yStart, s.state.fillPattern, nil, aInput, true, false)
-		if s.bitmap.mode == ModeRGB8 && p.pattern == nil && p.blendFunc == nil && p.softMask == nil && p.alpha0 == nil {
-			fillGlyph2AARGB8Fast(s, clip, xStart, yStart, xxLimit, yyLimit, srcOff, g, p.cSrc, aInput)
-			*p = pipe{}
+		// Pre-check RGB8 solid-pattern AA fast path before pipeInit to skip
+		// 200B pipe setup/zeroing on the hot text path.
+		pat := s.state.fillPattern
+		if s.bitmap.mode == ModeRGB8 &&
+			(pat == nil || pat.IsStatic()) &&
+			s.state.blendFunc == nil &&
+			s.state.softMask == nil &&
+			!(s.state.inNonIsolatedGroup && s.nonIsoAlpha0 != nil && s.nonIsoAlpha0.alpha != nil) {
+			s.scratchPipe.cSrc = Color{}
+			if pat != nil {
+				pat.GetColor(xStart, yStart, &s.scratchPipe.cSrc)
+			}
+			fillGlyph2AARGB8Fast(s, clip, xStart, yStart, xxLimit, yyLimit, srcOff, g, s.scratchPipe.cSrc, aInput)
 			return
 		}
+		p := &s.scratchPipe
+		s.pipeInit(p, xStart, yStart, pat, nil, aInput, true, false)
 		for yy := 0; yy < yyLimit; yy++ {
 			dstY := yStart + yy
 			clipRes := glyphRowClipResult(clip, xStart, xStart+xxLimit-1, dstY)
@@ -96,6 +106,7 @@ func fillGlyph2(s *Splash, x0, y0 int, g *GlyphBitmap) {
 		}
 		*p = pipe{}
 	} else {
+		p := &s.scratchPipe
 		widthEight := (g.W + 7) / 8
 		s.pipeInit(p, xStart, yStart, s.state.fillPattern, nil, aInput, false, false)
 		for yy := 0; yy < yyLimit; yy++ {
@@ -133,10 +144,20 @@ func fillGlyph2(s *Splash, x0, y0 int, g *GlyphBitmap) {
 	}
 }
 
-// fillGlyph2AARGB8Fast is the inlined, zero-allocation fast path of fillGlyph2
-// for AA glyphs on ModeRGB8 with solid fill pattern and no blend/softMask/alpha0.
-// Its arithmetic is bit-for-bit identical to pipeRunAARGB8NoPat.
+// fillGlyph2AARGB8Fast is the inlined, zero-allocation, division-free fast path
+// of fillGlyph2 for AA glyphs on ModeRGB8 with solid fill pattern and no
+// blend/softMask/alpha0. Its arithmetic is bit-for-bit identical to pipeRunAARGB8NoPat.
 func fillGlyph2AARGB8Fast(s *Splash, clip *xpath.Clip, xStart, yStart, xxLimit, yyLimit, srcOff int, g *GlyphBitmap, src Color, aInput byte) {
+	// Single glyph-bbox clip rejection / all-inside fast path avoids per-row TestSpan.
+	allInsideClip := clip == nil
+	if !allInsideClip {
+		rectRes := clip.TestRect(xStart, yStart, xStart+xxLimit-1, yStart+yyLimit-1)
+		if rectRes == xpath.ClipAllOutside {
+			return
+		}
+		allInsideClip = rectRes == xpath.ClipAllInside
+	}
+
 	bm := s.bitmap
 	data := bm.data
 	alphaPlane := bm.alpha
@@ -149,20 +170,30 @@ func fillGlyph2AARGB8Fast(s *Splash, clip *xpath.Clip, xStart, yStart, xxLimit, 
 	srcR := int(src[0])
 	srcG := int(src[1])
 	srcB := int(src[2])
+	identTransfer := s.state.transferTables == nil || s.state.transferTables == &identityTransferTables
 	trR := &s.state.rgbTransferR
 	trG := &s.state.rgbTransferG
 	trB := &s.state.rgbTransferB
-	opaqueR := trR[src[0]]
-	opaqueG := trG[src[1]]
-	opaqueB := trB[src[2]]
+	opaqueR := src[0]
+	opaqueG := src[1]
+	opaqueB := src[2]
+	if !identTransfer {
+		opaqueR = trR[src[0]]
+		opaqueG = trG[src[1]]
+		opaqueB = trB[src[2]]
+	}
 	aIn := int(aInput)
 	fullAlpha := aInput == 255
 
 	for yy := 0; yy < yyLimit; yy++ {
 		dstY := yStart + yy
-		clipRes := glyphRowClipResult(clip, xStart, xStart+xxLimit-1, dstY)
-		if clipRes == xpath.ClipAllOutside {
-			continue
+		partialClip := false
+		if !allInsideClip {
+			clipRes := clip.TestSpan(xStart, xStart+xxLimit-1, dstY)
+			if clipRes == xpath.ClipAllOutside {
+				continue
+			}
+			partialClip = clipRes == xpath.ClipPartial
 		}
 		srcRow := gData[srcOff+yy*gW : srcOff+yy*gW+xxLimit]
 		dstRow := data[dstY*rowSize+xStart*3 : dstY*rowSize+(xStart+xxLimit)*3]
@@ -170,7 +201,6 @@ func fillGlyph2AARGB8Fast(s *Splash, clip *xpath.Clip, xStart, yStart, xxLimit, 
 		if hasAlpha {
 			aRow = alphaPlane[dstY*bmW+xStart : dstY*bmW+xStart+xxLimit]
 		}
-		partialClip := clipRes == xpath.ClipPartial
 		di := 0
 		for xx := 0; xx < xxLimit; xx++ {
 			shape := srcRow[xx]
@@ -193,29 +223,70 @@ func fillGlyph2AARGB8Fast(s *Splash, clip *xpath.Clip, xStart, yStart, xxLimit, 
 				if hasAlpha {
 					aRow[xx] = 255
 				}
-			} else {
-				aDest := byte(0xFF)
-				if hasAlpha {
-					aDest = aRow[xx]
+			} else if !hasAlpha {
+				// aDest == 255 constant: aResult = 255, alpha2 = 255, no IDIV needed.
+				alphaSrc := int(aSrc)
+				alphaDestWeight := 255 - alphaSrc
+				c0 := div255Trunc(alphaDestWeight*int(dstRow[di]) + alphaSrc*srcR)
+				c1 := div255Trunc(alphaDestWeight*int(dstRow[di+1]) + alphaSrc*srcG)
+				c2 := div255Trunc(alphaDestWeight*int(dstRow[di+2]) + alphaSrc*srcB)
+				if !identTransfer {
+					c0 = trR[c0]
+					c1 = trG[c1]
+					c2 = trB[c2]
 				}
-				if aSrc == 0 && aDest == 0 {
-					dstRow[di] = 0
-					dstRow[di+1] = 0
-					dstRow[di+2] = 0
-					if hasAlpha {
+				dstRow[di] = c0
+				dstRow[di+1] = c1
+				dstRow[di+2] = c2
+			} else {
+				aDest := aRow[xx]
+				if aDest == 0 {
+					if aSrc == 0 {
+						dstRow[di] = 0
+						dstRow[di+1] = 0
+						dstRow[di+2] = 0
 						aRow[xx] = 0
+					} else {
+						// Paper background (90%+ of body text AA pixels): alphaDestWeight==0,
+						// so (aSrc*src)/aSrc == src with zero destination reads or divisions.
+						dstRow[di] = opaqueR
+						dstRow[di+1] = opaqueG
+						dstRow[di+2] = opaqueB
+						aRow[xx] = aSrc
 					}
+				} else if aDest == 255 {
+					alphaSrc := int(aSrc)
+					alphaDestWeight := 255 - alphaSrc
+					c0 := div255Trunc(alphaDestWeight*int(dstRow[di]) + alphaSrc*srcR)
+					c1 := div255Trunc(alphaDestWeight*int(dstRow[di+1]) + alphaSrc*srcG)
+					c2 := div255Trunc(alphaDestWeight*int(dstRow[di+2]) + alphaSrc*srcB)
+					if !identTransfer {
+						c0 = trR[c0]
+						c1 = trG[c1]
+						c2 = trB[c2]
+					}
+					dstRow[di] = c0
+					dstRow[di+1] = c1
+					dstRow[di+2] = c2
+					aRow[xx] = 255
 				} else {
 					aResult := aSrc + aDest - byte(Div255(int(aSrc)*int(aDest)))
 					alpha2 := int(aResult)
 					alphaSrc := int(aSrc)
 					alphaDestWeight := alpha2 - alphaSrc
-					dstRow[di] = trR[byte((alphaDestWeight*int(dstRow[di])+alphaSrc*srcR)/alpha2)]
-					dstRow[di+1] = trG[byte((alphaDestWeight*int(dstRow[di+1])+alphaSrc*srcG)/alpha2)]
-					dstRow[di+2] = trB[byte((alphaDestWeight*int(dstRow[di+2])+alphaSrc*srcB)/alpha2)]
-					if hasAlpha {
-						aRow[xx] = aResult
+					r24 := uint64(recip24Table[alpha2])
+					c0 := byte((uint64(alphaDestWeight*int(dstRow[di])+alphaSrc*srcR) * r24) >> 24)
+					c1 := byte((uint64(alphaDestWeight*int(dstRow[di+1])+alphaSrc*srcG) * r24) >> 24)
+					c2 := byte((uint64(alphaDestWeight*int(dstRow[di+2])+alphaSrc*srcB) * r24) >> 24)
+					if !identTransfer {
+						c0 = trR[c0]
+						c1 = trG[c1]
+						c2 = trB[c2]
 					}
+					dstRow[di] = c0
+					dstRow[di+1] = c1
+					dstRow[di+2] = c2
+					aRow[xx] = aResult
 				}
 			}
 			di += 3
